@@ -189,6 +189,15 @@ def _open_pdf(path: Path) -> pdfium.PdfDocument:
         raise DocumentError("PDF could not be read.") from None
 
 
+def _file_version(path: Path) -> tuple[int, ...] | None:
+    """What changes when a file is replaced or rewritten; None if it cannot be read."""
+    try:
+        status = os.stat(path)
+    except OSError:
+        return None
+    return status.st_dev, status.st_ino, status.st_size, status.st_mtime_ns
+
+
 def _bound_scale(
     width_pts: float,
     height_pts: float,
@@ -310,6 +319,12 @@ def extract_pages(path: Path, pages: str | None = None) -> tuple[int, dict[int, 
 
 
 def _extract_pages(path: Path, pages: str | None) -> tuple[tuple[int, dict[int, str]], bytes]:
+    version = _file_version(path)
+
+    def check_unchanged() -> None:
+        if _file_version(path) != version:
+            raise DocumentError("The PDF changed while it was being read. Try again.")
+
     doc = _open_pdf(path)
     try:
         total = len(doc)
@@ -319,6 +334,7 @@ def _extract_pages(path: Path, pages: str | None) -> tuple[tuple[int, dict[int, 
         for index, num in enumerate(selected):
             if index and index % interval == 0:
                 doc.close()
+                check_unchanged()
                 doc = _open_pdf(path)
             pdf_page = doc[num - 1]
             try:
@@ -330,6 +346,7 @@ def _extract_pages(path: Path, pages: str | None) -> tuple[tuple[int, dict[int, 
             finally:
                 pdf_page.close()
             extracted[num] = "" if not text.strip() else text
+        check_unchanged()
         return (total, extracted), b""
     except DocumentError:
         raise

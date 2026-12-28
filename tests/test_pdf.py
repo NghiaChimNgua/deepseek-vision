@@ -468,3 +468,26 @@ def test_long_documents_are_reopened_to_free_memory(tmp_path: Path, monkeypatch:
     assert texts == {number: f"Synthetic Page {number} of 45" for number in range(2, 45)}
     assert len(opened) == 3
     assert all(document.raw is None for document in opened)  # closed
+
+
+@pytest.mark.parametrize(("pages", "replace_after"), [("1-45", 1), ("1-45", 3), ("1-5", 1)])
+def test_file_replaced_during_a_read_is_an_error(
+    pages: str, replace_after: int, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Pages of two versions must not be mixed, also when the file changes after the last time it is opened.
+    path = _make_multipage_pdf(tmp_path / "long.pdf", 45)
+    newer = _make_multipage_pdf(tmp_path / "newer.pdf", 46)
+    opened = []
+    original = pdf._open_pdf
+
+    def open_then_replace(path: Path) -> pdfium.PdfDocument:
+        opened.append(original(path))
+        if len(opened) == replace_after:
+            newer.replace(path)
+        return opened[-1]
+
+    monkeypatch.setattr(pdf, "_open_pdf", open_then_replace)
+    with pytest.raises(DocumentError, match="changed while it was being read"):
+        pdf._extract_pages(path, pages)
+    assert len(opened) == replace_after
+    assert all(document.raw is None for document in opened)  # closed
