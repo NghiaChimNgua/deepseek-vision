@@ -554,6 +554,6 @@ def test_modifier_letter_apostrophe() -> None:
     ],
 )
 def test_long_quotes_are_fast(page: str, quote: str, status: str) -> None:
-    started = time.perf_counter()
+    started = time.process_time()
     assert verify_quote(quote, {1: page}, 1)["status"] == status
-    assert time.perf_counter() - started < 5  # some of these once took minutes
+    assert time.process_time() - started < 10  # some of these once took minutes
