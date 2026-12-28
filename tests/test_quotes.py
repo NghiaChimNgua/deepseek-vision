@@ -1,0 +1,262 @@
+"""Tests for deepseek_vision.quotes."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from deepseek_vision.pdf import extract_pages
+from deepseek_vision.quotes import verify_quote
+from fixtures import make_contract_pdf, make_finance_pdf
+
+
+# ---------------------------------------------------------------------------
+# Status tests: verified, wrong_page, not_found, no_text
+# ---------------------------------------------------------------------------
+
+
+def test_verify_quote_all_statuses() -> None:
+    pages = {
+        1: "Payment is due within 30 days (Net 30).",
+        2: "Late interest applies after 45 days.",
+        3: "",
+    }
+
+    # verified without claimed page
+    res = verify_quote("Net 30", pages)
+    assert res["quote"] == "Net 30"
+    assert res["status"] == "verified"
+    assert res["claimed_page"] is None
+    assert len(res["matches"]) == 1
+    m = res["matches"][0]
+    assert m["page"] == 1
+    assert pages[1][m["start"] : m["end"]] == "Net 30"
+
+    # verified with matching claimed page
+    res_claimed = verify_quote("Net 30", pages, page=1)
+    assert res_claimed["status"] == "verified"
+    assert res_claimed["claimed_page"] == 1
+    assert len(res_claimed["matches"]) == 1
+    assert res_claimed["matches"][0]["page"] == 1
+
+    # wrong_page when found on a different page
+    res_wrong = verify_quote("45 days", pages, page=1)
+    assert res_wrong["status"] == "wrong_page"
+    assert res_wrong["claimed_page"] == 1
+    assert len(res_wrong["matches"]) == 1
+    assert res_wrong["matches"][0]["page"] == 2
+    assert (
+        pages[2][res_wrong["matches"][0]["start"] : res_wrong["matches"][0]["end"]]
+        == "45 days"
+    )
+
+    # wrong_page even when claimed page has empty text, if found elsewhere
+    res_wrong_from_empty = verify_quote("45 days", pages, page=3)
+    assert res_wrong_from_empty["status"] == "wrong_page"
+    assert res_wrong_from_empty["claimed_page"] == 3
+    assert res_wrong_from_empty["matches"][0]["page"] == 2
+
+    # no_text when claimed page is empty and not found elsewhere
+    res_no_text_claimed = verify_quote("nonexistent phrase", pages, page=3)
+    assert res_no_text_claimed == {
+        "quote": "nonexistent phrase",
+        "status": "no_text",
+        "claimed_page": 3,
+        "matches": [],
+    }
+
+    # no_text when claimed page is absent from dict and not found elsewhere
+    res_no_text_missing_page = verify_quote("nonexistent phrase", pages, page=99)
+    assert res_no_text_missing_page["status"] == "no_text"
+    assert res_no_text_missing_page["matches"] == []
+
+    # no_text when all pages are empty (or pages dict is empty) and no page claimed
+    assert verify_quote("anything", {1: "", 2: "   \n\t"})["status"] == "no_text"
+    assert verify_quote("anything", {})["status"] == "no_text"
+
+    # not_found when searchable text exists
+    res_nf = verify_quote("90 days", pages, page=1)
+    assert res_nf == {
+        "quote": "90 days",
+        "status": "not_found",
+        "claimed_page": 1,
+        "matches": [],
+    }
+
+
+def test_verify_quote_empty_or_whitespace_quote_is_not_found() -> None:
+    pages = {1: "Some text"}
+    empty_pages = {1: ""}
+    for q in ("", "   ", "\n\t  ", "\u00ad"):
+        for pg_map in (pages, empty_pages):
+            res = verify_quote(q, pg_map)
+            assert res["status"] == "not_found"
+            assert res["matches"] == []
+
+
+# ---------------------------------------------------------------------------
+# Normalization & exact offsets into original page text
+# ---------------------------------------------------------------------------
+
+
+def test_offsets_into_original_text_with_normalizations() -> None:
+    # Whitespace runs
+    p_ws = "Subtotal:\n   $21,000.00  total"
+    res = verify_quote("Subtotal: $21,000.00", {1: p_ws}, page=1)
+    assert res["status"] == "verified"
+    m = res["matches"][0]
+    assert p_ws[m["start"] : m["end"]] == "Subtotal:\n   $21,000.00"
+
+    # Unicode compatibility forms: ligatures, fullwidth, decomposed accent
+    p_uni = "The \ufb01nal \ufb02ow at caf\u0065\u0301 costs \uff11\uff10\uff10."
+    res_uni = verify_quote("final flow at caf\u00e9 costs 100", {1: p_uni}, page=1)
+    assert res_uni["status"] == "verified"
+    m = res_uni["matches"][0]
+    assert p_uni[m["start"] : m["end"]] == "\ufb01nal \ufb02ow at caf\u0065\u0301 costs \uff11\uff10\uff10"
+
+    # Curly single and double quotes
+    p_quotes = "Provider\u2019s \u201cNet 30\u201d \u2018standard\u2019 clause"
+    res_q = verify_quote('Provider\'s "Net 30" \'standard\' clause', {1: p_quotes})
+    assert res_q["status"] == "verified"
+    m = res_q["matches"][0]
+    assert p_quotes[m["start"] : m["end"]] == p_quotes
+
+    # Dash variants (en-dash, em-dash, figure dash, Unicode minus)
+    p_dash = "Term 2026\u20132028 \u2014 balance \u2212500.00"
+    res_d = verify_quote("Term 2026-2028 - balance -500.00", {1: p_dash})
+    assert res_d["status"] == "verified"
+    m = res_d["matches"][0]
+    assert p_dash[m["start"] : m["end"]] == p_dash
+
+    # Soft hyphens (mid-line and end-of-line)
+    p_shy = "Monthly pay\u00adment and ter\u00ad\nmination"
+    res_shy = verify_quote("Monthly payment and termination", {1: p_shy})
+    assert res_shy["status"] == "verified"
+    m = res_shy["matches"][0]
+    assert p_shy[m["start"] : m["end"]] == p_shy
+
+    # End-of-line hyphenation (LF and CRLF with indentation)
+    p_eol = "The agree-\nment permits early termi-\r\n  nation."
+    res_eol = verify_quote("agreement permits early termination", {1: p_eol})
+    assert res_eol["status"] == "verified"
+    m = res_eol["matches"][0]
+    assert p_eol[m["start"] : m["end"]] == "agree-\nment permits early termi-\r\n  nation"
+
+
+def test_eol_hyphen_between_digits_does_not_merge_numbers() -> None:
+    text = "Range is 100-\n200 units."
+    assert verify_quote("100200", {1: text})["status"] == "not_found"
+
+
+def test_multiple_matches_sorted_with_exact_offsets() -> None:
+    pages = {
+        2: "Net 30 applies here.",
+        1: "First Net 30 and second Net 30.",
+    }
+    res = verify_quote("Net 30", pages)
+    assert res["status"] == "verified"
+    assert [(m["page"], pages[m["page"]][m["start"] : m["end"]]) for m in res["matches"]] == [
+        (1, "Net 30"),
+        (1, "Net 30"),
+        (2, "Net 30"),
+    ]
+    assert res["matches"][0]["start"] < res["matches"][1]["start"]
+
+    # Claiming page 2 returns verified with page-2 matches
+    res_p2 = verify_quote("Net 30", pages, page=2)
+    assert res_p2["status"] == "verified"
+    assert res_p2["claimed_page"] == 2
+    assert [m["page"] for m in res_p2["matches"]] == [2]
+
+
+# ---------------------------------------------------------------------------
+# Case-sensitivity, non-fuzziness, and word/number boundaries
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "quote,page_text",
+    [
+        # Case sensitivity
+        ("Net 30", "net 30"),
+        ("Net 30", "NET 30"),
+        ("Delaware", "delaware"),
+        # Changed digit, sign, decimal point, word
+        ("$23,480.00", "Total Due: $23,481.00"),
+        ("100", "Balance: -100"),
+        ("100", "Balance: +100"),
+        ("100", "Credit: -$100"),
+        ("$100", "Credit: -$100"),
+        ("-100", "Balance: +100"),
+        ("100.50", "Total: 10050"),
+        ("100.50", "Total: 100.55"),
+        ("30 days", "45 days"),
+        # Middle of a number
+        ("100", "Amount: 1,100"),
+        ("100", "Amount: 100.50"),
+        ("100", "Amount: 1000"),
+        ("100", "Amount: 2100"),
+        ("100", "Amount: 100,000"),
+        ("100", "Factor: 0.100"),
+        ("50", "Amount: 100.50"),
+        ("50", "Rate: .50"),
+        ("100.", "Amount: 100.50"),
+        (".50", "Amount: 100.50"),
+        ("1", "Amount: 1,100"),
+        ("1,000", "Amount: 1,000,000"),
+        # Middle of a word / identifier
+        ("Net", "Network outage"),
+        ("cat", "concatenate"),
+        ("cat", "cats"),
+        ("cat", "cat_1"),
+        ("100", "Model A100"),
+        ("100", "100px"),
+    ],
+)
+def test_near_misses_and_mid_token_matches_fail(quote: str, page_text: str) -> None:
+    res = verify_quote(quote, {1: page_text}, page=1)
+    assert res["status"] == "not_found", f"Expected not_found for {quote!r} in {page_text!r}, got {res}"
+    assert res["matches"] == []
+
+
+@pytest.mark.parametrize(
+    "quote,page_text,expected_slice",
+    [
+        ("100", "Total is 100.", "100"),
+        ("100", "Qty: 100, price: 200", "100"),
+        ("100", "Items (100) shipped", "100"),
+        ("100", "Cost: $100 each", "100"),
+        ("100", "First 1,100 then 100 exact", "100"),
+        ("$1,250.00", "Unit Price: $1,250.00.", "$1,250.00"),
+        ("-100", "Adjustment: -100.", "-100"),
+    ],
+)
+def test_valid_number_boundary_matches(quote: str, page_text: str, expected_slice: str) -> None:
+    res = verify_quote(quote, {1: page_text}, page=1)
+    assert res["status"] == "verified"
+    assert len(res["matches"]) == 1
+    m = res["matches"][0]
+    assert page_text[m["start"] : m["end"]] == expected_slice
+    if "1,100" in page_text:
+        assert m["start"] > page_text.index("1,100")
+
+
+def test_verify_quote_against_extracted_fixture_pdfs(tmp_path: Path) -> None:
+    fin = make_finance_pdf(tmp_path / "fin.pdf")
+    _, fin_pages = extract_pages(fin)
+    res_fin = verify_quote("Total Due: $23,480.00", fin_pages, page=2)
+    assert res_fin["status"] == "verified"
+    m = res_fin["matches"][0]
+    assert fin_pages[2][m["start"] : m["end"]] == "Total Due: $23,480.00"
+
+    # Wrong page check on real extracted PDF
+    res_wrong = verify_quote("Total Due: $23,480.00", fin_pages, page=1)
+    assert res_wrong["status"] == "wrong_page"
+    assert res_wrong["matches"][0]["page"] == 2
+
+    # Contract fixture
+    con = make_contract_pdf(tmp_path / "con.pdf")
+    _, con_pages = extract_pages(con)
+    assert verify_quote("within 30 days of the invoice date (Net 30)", con_pages, page=1)["status"] == "verified"
+    assert verify_quote("payable on Net 45 terms", con_pages, page=2)["status"] == "verified"
