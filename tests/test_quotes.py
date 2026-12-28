@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from deepseek_vision import quotes
 from deepseek_vision.pdf import extract_pages
 from deepseek_vision.quotes import verify_quote
 from fixtures import make_contract_pdf, make_finance_pdf
@@ -277,3 +278,82 @@ def test_eol_hyphen_may_belong_to_the_word(quote: str, status: str) -> None:
     assert result["status"] == status
     for match in result["matches"]:
         assert page[match["start"] : match["end"]] == "a long-\r\nterm plan"
+
+
+@pytest.mark.parametrize(
+    "quote",
+    [
+        "this agreement on long-term and well-known terms",
+        "this agreement on longterm and wellknown terms",
+        "this agree-ment on longterm and well-known terms",
+        "agree-\nment on long-term",
+    ],
+)
+def test_several_line_end_hyphens_of_mixed_kinds(quote: str) -> None:
+    page = "sign this agree-\r\nment on long-\r\nterm and well-\r\nknown terms"
+    assert verify_quote(quote, {1: page}, 1)["status"] == "verified"
+
+
+@pytest.mark.parametrize(
+    ("page", "quote"),
+    [
+        ("a well-known term", "a wellknown term"),
+        ("a wellknown term", "a well-known term"),
+        ("from 10-\n20 people", "1020"),
+        ("from 10-\n20 people", "10-20"),
+        ("sign this agree-\nment", "this agree"),
+        ("sign this agree-\nment", "ment"),
+    ],
+)
+def test_hyphens_are_exact_except_at_line_ends_between_letters(page: str, quote: str) -> None:
+    assert verify_quote(quote, {1: page}, 1)["status"] == "not_found"
+
+
+@pytest.mark.parametrize(
+    ("page", "quote"),
+    [
+        ("area 10\u00b2 total", "102"),
+        ("area 10\u00b2 total", "10"),
+        ("rate 10\u207b\u00b2 total", "10-2"),
+        ("rate 10\u207b\u00b2 total", "10"),
+        ("water H\u2082O", "H2O"),
+        ("item \u2460 here", "item 1 here"),
+        ("about 1\u00bd cups", "11/2"),
+        ("about 1\u00bd cups", "11\u20442"),
+        ("about 1\u00bd cups", "1"),
+        ("floor 30 \u33a1 total", "30 m2"),
+    ],
+)
+def test_superscripts_and_fractions_are_not_ordinary_digits(page: str, quote: str) -> None:
+    assert verify_quote(quote, {1: page}, 1)["status"] == "not_found"
+    assert verify_quote(page, {1: page}, 1)["status"] == "verified"
+
+
+def test_fullwidth_digits_still_match_ascii() -> None:
+    assert verify_quote("Total 1,234", {1: "Total \uff11,\uff12\uff13\uff14"}, 1)["status"] == "verified"
+
+
+def test_each_page_is_normalized_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[str] = []
+    original = quotes._group_and_fold
+    monkeypatch.setattr(quotes, "_group_and_fold", lambda text: calls.append(text) or original(text))
+    page = "a page that only this caching test uses"
+    for number in range(5):
+        verify_quote(f"absent {number}", {1: page}, 1)
+    assert calls.count(page) == 1
+
+
+@pytest.mark.parametrize(
+    ("quote", "status"),
+    [("\ufffe", "not_found"), (" \ufffe\ufffe ", "not_found"), ("this agree\ufffement", "verified")],
+)
+def test_marker_character_in_a_quote_is_ignored(quote: str, status: str) -> None:
+    # Such a quote once matched the empty string and searched forever.
+    assert verify_quote(quote, {1: "sign this agreement"}, 1)["status"] == status
+
+
+def test_ordinary_line_break_is_only_whitespace() -> None:
+    page = "any invoice\nremaining unpaid"
+    assert verify_quote("any invoice remaining", {1: page}, 1)["status"] == "verified"
+    assert verify_quote("any invoice-remaining", {1: page}, 1)["status"] == "not_found"
+    assert verify_quote("any invoiceremaining", {1: page}, 1)["status"] == "not_found"

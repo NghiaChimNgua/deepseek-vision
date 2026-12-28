@@ -117,6 +117,12 @@ def test_parse_number(text, value, places):
         "-(5)",
         ".5",
         "5 bps",
+        "10²",
+        "10⁻²",
+        "1½",
+        "1 ½",
+        "1⁄2",
+        "10 万",
         "(5)%",
         "Sales Tax (8%)",  # a rate in brackets is not negative
         "5 percent",

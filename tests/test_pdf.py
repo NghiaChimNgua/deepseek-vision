@@ -423,3 +423,20 @@ def test_pdfium_thread_safety(tmp_path: Path) -> None:
 def test_parse_pages_rejects_huge_numbers(spec: str) -> None:
     with pytest.raises(DocumentError):
         parse_pages(spec, 3)
+
+
+def test_extract_pages_restores_line_end_hyphens(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    pdf = tmp_path / "hyphens.pdf"
+    c = canvas.Canvas(str(pdf))
+    c.drawString(72, 700, "sign this agree-")
+    c.drawString(72, 686, "ment on 10-")
+    c.drawString(72, 672, "20 May")
+    c.save()
+    expected = "sign this agree-\r\nment on 10-\r\n20 May"
+    assert extract_pages(pdf)[1] == {1: expected}
+
+    # Some PDFium versions report U+0002 instead of U+FFFE.
+    monkeypatch.setattr(
+        "pypdfium2.PdfTextPage.get_text_range", lambda self: "sign this agree\x02ment on 10-\r\n20 May"
+    )
+    assert extract_pages(pdf)[1] == {1: expected}

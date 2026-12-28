@@ -157,15 +157,25 @@ async def test_scanned_document(extract, root):
         assert [block.mime_type for block in rendered.content if block.type == "image"] == ["image/png"]
 
 
-async def test_quotes_across_hyphenated_line_ends(root):
+async def test_quotes_across_hyphenated_line_ends(extract, root):
     page = canvas.Canvas(str(root / "hyphens.pdf"))
-    for index, line in enumerate(["The parties sign this agree-", "ment in the long-", "term interest."]):
+    lines = ["The parties sign this agree-", "ment on long-", "term and well-", "known terms for 10-", "20 people."]
+    for index, line in enumerate(lines):
         page.drawString(72, 700 - 14 * index, line)
     page.save()
-    quotes = [{"quote": text} for text in ("sign this agreement in", "the long-term interest", "sign this agree")]
-    result = await call("verify_quotes", path="hyphens.pdf", quotes=quotes)
-    statuses = [item["status"] for item in result.structured_content["results"]]
-    assert statuses == ["verified", "verified", "not_found"]
+    expected = {
+        "this agreement on": "verified",
+        "this agreement on long-term and wellknown terms": "verified",
+        "long-term and well-known": "verified",
+        "sign this agree": "not_found",
+        "1020": "not_found",
+    }
+    result = await call("verify_quotes", path="hyphens.pdf", quotes=[{"quote": quote} for quote in expected])
+    assert {item["quote"]: item["status"] for item in result.structured_content["results"]} == expected
+
+    _, prompts = await extract({"fields": []}, path="hyphens.pdf")
+    assert "agree-\r\nment" in prompts[0]
+    assert "\ufffe" not in prompts[0] and "\x02" not in prompts[0]
 
 
 async def test_path_outside_root_is_refused(root):

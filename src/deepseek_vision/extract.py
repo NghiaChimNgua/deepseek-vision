@@ -293,6 +293,9 @@ def _read(text: str, run: re.Match) -> Number | None:
     after = _AFTER.match(line)
     if _CHANGES_VALUE.match(line, after.end()):
         return None
+    following = line[after.end() :].lstrip()[:1]
+    if following in tuple("⁺⁻⁄∕") or (following.isnumeric() and not following.isascii()):
+        return None  # "10²", "1 ½", "10 万"
     bracketed = bool(before["open"])
     if bracketed != bool(after["close"]) or (bracketed and (signs or after["percent"])):
         return None  # "Tax (8%)" is a rate, not a negative

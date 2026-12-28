@@ -106,7 +106,7 @@ Returns one page as a PNG, at 72 to 400 dpi. Example: `{"path": "scan.pdf", "pag
 
 ## Privacy
 
-`extract_document` sends the text of the selected pages to DeepSeek. Do not use it on documents you may not share with them. The other tools run locally, but their results go to your AI host. The server does not log keys or document text.
+`extract_document` sends the text of the selected pages to DeepSeek. Do not use it on documents you may not share with them. The other tools run locally, but their results go to your AI host. The server does not log keys or document text. It keeps the text of recently checked pages in memory until it exits.
 
 ## Limitations
 
@@ -114,7 +114,7 @@ Returns one page as a PNG, at 72 to 400 dpi. Example: `{"path": "scan.pdf", "pag
 - A verified quote proves that the text is on the page, not that DeepSeek understood it or found everything.
 - A `match` covers only the numbers the model cited. A missing line item can cause a false `mismatch`.
 - Numbers use `1,234.56` notation. Ambiguous forms such as `1.234`, `1.234,56`, `1 234`, `1.2 million` and a bracketed rate like `(8%)` are reported as `unverifiable`.
-- Checking many quotes that are absent from a very long PDF is slow, at roughly a second per quote for 500 pages.
+- If a PDF's text layer stores a superscript as an ordinary digit, `10²` reads as `102`. Check such values with `render_page_zoom`.
 - One request accepts up to 200,000 characters. Larger selections are refused, never truncated.
 - Failed requests are not retried, because a retry can cost money. DeepSeek's thinking mode is turned off to limit cost.
 
