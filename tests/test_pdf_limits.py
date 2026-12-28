@@ -6,7 +6,7 @@ import sys
 import time
 
 import pytest
-from fixtures import make_finance_pdf, make_hostile_pdf
+from fixtures import make_finance_pdf, make_hostile_pdf, make_trade_pdf
 from mcp import Client, StdioServerParameters
 
 from deepseek_vision import pdf
@@ -48,7 +48,7 @@ def replace_child(monkeypatch, code):
 
 
 def test_limits():
-    assert (pdf.MAX_SECONDS, pdf.MAX_MEMORY) == (20, 2**30)
+    assert (pdf.MAX_SECONDS, pdf.MAX_MEMORY, pdf.MAX_TEXT_CHARS) == (20, 2**30, 20_000_000)
 
 
 @pytest.mark.skipif(pdf.resource is None, reason="no memory limit on this platform")
@@ -173,4 +173,52 @@ async def test_the_real_server_survives_hostile_files(tmp_path):
             assert result.is_error
             assert "was stopped" in result.content[0].text
         result = await client.call_tool("verify_quotes", {"path": "good.pdf", "quotes": quotes})
+    assert result.structured_content["results"][0]["status"] == "verified"
+
+
+def test_text_over_the_limit_is_refused_and_never_cut(tmp_path, monkeypatch, children):
+    path = make_trade_pdf(tmp_path / "trade.pdf")
+    _, texts = extract_pages(path)
+    size = sum(map(len, texts.values()))
+    monkeypatch.setattr(pdf, "MAX_TEXT_CHARS", size)
+    assert extract_pages(path) == (3, texts)  # exactly at the limit
+    monkeypatch.setattr(pdf, "MAX_TEXT_CHARS", size - 1)
+    with pytest.raises(DocumentError, match=f"more than {size - 1:,} characters.*fewer pages.*split the PDF"):
+        extract_pages(path)
+    assert extract_pages(path, "1-2") == (3, {1: texts[1], 2: texts[2]})  # only the selected pages count
+    assert_usable(tmp_path, monkeypatch, children)
+
+
+def test_extraction_stops_at_the_page_that_passes_the_text_limit(tmp_path, monkeypatch):
+    path = make_trade_pdf(tmp_path / "trade.pdf")
+    limit = len(extract_pages(path, "1")[1][1])
+    read = []
+    original = pdf.pdfium.PdfTextPage.get_text_range
+    monkeypatch.setattr(
+        pdf.pdfium.PdfTextPage, "get_text_range", lambda self: read.append(original(self)) or read[-1]
+    )
+    with pytest.raises(DocumentError, match="characters of text"):
+        pdf._extract_pages(path, None, limit)  # in this process, where the patch applies
+    assert len(read) == 2  # of 3 pages
+
+
+@pytest.mark.anyio
+async def test_the_real_server_refuses_too_much_text(tmp_path):
+    limit = sum(map(len, extract_pages(make_finance_pdf(tmp_path / "at_limit.pdf"))[1].values()))
+    trade = extract_pages(make_trade_pdf(tmp_path / "over.pdf"))[1]
+    assert len(trade[1]) <= limit < sum(map(len, trade.values()))
+    code = f"from deepseek_vision import pdf, server; pdf.MAX_TEXT_CHARS = {limit}; server.main()"
+    parameters = StdioServerParameters(
+        command=sys.executable, args=["-c", code], env={"DEEPSEEK_VISION_ROOT": str(tmp_path)}
+    )
+    quotes = [{"quote": "Total Due: $23,480.00", "page": 2}]
+    async with Client(parameters) as client:
+        for tool, arguments in (("verify_quotes", {"quotes": quotes}), ("extract_document", {})):
+            result = await client.call_tool(tool, {"path": "over.pdf"} | arguments)
+            assert result.is_error
+            assert f"more than {limit:,} characters of text" in result.content[0].text
+        # Fewer pages pass this limit and reach the check of the missing key, before any request.
+        result = await client.call_tool("extract_document", {"path": "over.pdf", "pages": "1"})
+        assert "DEEPSEEK_API_KEY" in result.content[0].text
+        result = await client.call_tool("verify_quotes", {"path": "at_limit.pdf", "quotes": quotes})
     assert result.structured_content["results"][0]["status"] == "verified"
