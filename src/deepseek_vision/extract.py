@@ -23,7 +23,11 @@ MODE_FOCUS: dict[str, str] = {
     "finance": "Focus on parties, dates, currencies, line items, subtotals, taxes, totals and balances. "
     "Report every total as a calculation.",
     "contract": "Focus on parties, effective and end dates, term, renewal, termination, payment terms, amounts, "
-    "liability, governing law, and clauses that conflict with each other.",
+    "liability, governing law, and clauses that conflict with each other. "
+    "Also go through every clause and report each obligation, restriction, exclusion and exception as its own field, "
+    "even if it has no amount or date. For these, and for any amount or date that a clause limits or makes "
+    'conditional, "quote" is the whole sentence with every condition and exception in it, however long, and "value" '
+    "is the operative wording copied from that sentence, not only the amount or date.",
     "trade_docs": "Focus on shipper, consignee, document numbers and dates, Incoterms, ports, HS codes, quantities, "
     "weights, packages, unit prices and totals. Report values that differ between documents or pages.",
     "general": "Focus on the key facts, names, dates, amounts and conclusions.",

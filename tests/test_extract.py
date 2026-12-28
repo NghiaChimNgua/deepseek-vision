@@ -1,3 +1,4 @@
+import hashlib
 import json
 import logging
 from decimal import Decimal
@@ -334,6 +335,31 @@ async def test_prompt(run, mode):
     assert '<page number="1">\nfirst\n</page>' in user
     assert '<page number="3">\nthird\n</page>' in user
     assert 'number="2"' not in user
+
+
+@pytest.mark.parametrize(
+    ("mode", "digest"),
+    [
+        ("finance", "7c366f029436a992"),
+        ("trade_docs", "cf4af6aee8be565c"),
+        ("general", "6e4376130832392e"),
+    ],
+)
+@pytest.mark.anyio
+async def test_live_tested_prompts_change_only_on_purpose(run, mode, digest):
+    requests = []
+    await run({"fields": []}, mode=mode, requests=requests)
+    system = requests[0]["messages"][0]["content"]
+    assert hashlib.sha256(system.encode()).hexdigest()[:16] == digest
+
+
+@pytest.mark.anyio
+async def test_contract_prompt_asks_for_whole_clauses(run):
+    requests = []
+    await run({"fields": []}, mode="contract", requests=requests)
+    system = requests[0]["messages"][0]["content"]
+    assert "each obligation, restriction, exclusion and exception as its own field" in system
+    assert "whole sentence" in system and "operative wording" in system
 
 
 @pytest.mark.anyio
