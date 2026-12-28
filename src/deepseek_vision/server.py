@@ -64,9 +64,11 @@ async def extract_document(path: str, mode: extract.Mode = "general", pages: str
 
     Sends the text of the selected pages to the DeepSeek API, which costs money. Every quote is then checked
     against the PDF locally (quote_status) and arithmetic is recomputed locally (match, mismatch or unverifiable).
-    Rely only on items whose quote_status is "verified". That means the words are on the page, not that their
-    meaning, or a "not" or "except" just outside the quote, was kept. Field names and descriptions come from the
-    model unchecked. Pages without text are listed in pages_without_text; view those with the render tools.
+    Rely only on items whose quote_status is "verified". For fields, check any item with value_in_quote false:
+    the value is not written literally in its quote (reformatted dates or numbers also trigger this). Verified
+    means the words are on the page, not that their meaning, or a "not" or "except" just outside the quote, was
+    kept. Field names and descriptions come from the model unchecked. Pages without text are listed in
+    pages_without_text; view those with the render tools.
     Reads one PDF per call: to compare related documents, merge them into one PDF first.
 
     path: PDF path, absolute or relative to the document root.

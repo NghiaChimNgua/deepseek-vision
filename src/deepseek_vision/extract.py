@@ -270,6 +270,12 @@ def _check(items: dict[str, list], texts: dict[int, str], result: dict[str, Any]
             f"{unverified} of {len(statuses)} quotes were not found on the page they cite. "
             "Do not rely on those items (see quote_status)."
         )
+    not_in_quote = sum(not field["value_in_quote"] for field in result["fields"])
+    if not_in_quote:
+        result["warnings"].append(
+            f"{not_in_quote} of {len(result['fields'])} field values are not written literally in their quote. "
+            "Check them against the quote (see value_in_quote); reformatted dates or numbers also trigger this."
+        )
 
 
 # --- numbers ----------------------------------------------------------------

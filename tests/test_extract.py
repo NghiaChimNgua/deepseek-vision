@@ -241,6 +241,26 @@ async def test_fields_carry_local_quote_checks(run):
     assert result["fields"][2]["found_on_pages"] == [1]
     assert result["fields"][3]["value_in_quote"] is False
     assert any("2 of 4 quotes" in warning for warning in result["warnings"])
+    assert any("1 of 4" in warning and "value_in_quote" in warning for warning in result["warnings"])
+
+
+@pytest.mark.anyio
+async def test_field_value_not_in_quote_emits_neutral_warning(run):
+    page = {1: "Laws of New York govern.\nEffective: 2026-01-15"}
+    fields = [
+        {"name": "governing law", **cite("Delaware", "Laws of New York govern.")},
+        {"name": "effective", **cite("2026-01-15", "Effective: 2026-01-15")},
+    ]
+    result = await run({"fields": fields}, pages=page)
+    assert result["fields"][0]["quote_status"] == "verified"
+    assert result["fields"][0]["value_in_quote"] is False
+    assert result["fields"][1]["value_in_quote"] is True
+    (warning,) = result["warnings"]
+    assert "1 of 2" in warning and "value_in_quote" in warning
+    assert "check" in warning.lower() and "wrong" not in warning.lower()
+
+    clean = await run({"fields": [fields[1]]}, pages=page)
+    assert clean["warnings"] == []
 
 
 @pytest.mark.anyio

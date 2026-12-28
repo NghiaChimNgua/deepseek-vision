@@ -47,6 +47,7 @@ async def test_registers_exactly_four_described_tools():
     assert tools["render_page_zoom"].input_schema["properties"]["dpi"]["default"] == 200
     assert tools["verify_quotes"].input_schema["required"] == ["path", "quotes"]
     assert "DeepSeek" in tools["extract_document"].description
+    assert "value_in_quote" in tools["extract_document"].description
 
 
 async def test_extract_document(document, monkeypatch):
