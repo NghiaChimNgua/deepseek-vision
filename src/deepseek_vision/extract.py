@@ -2,12 +2,14 @@
 
 import asyncio
 import re
+import unicodedata
+from bisect import bisect_left
 from decimal import Context, Decimal, localcontext
 from math import prod
-from typing import Any, Literal, NamedTuple
+from typing import Annotated, Any, Literal, NamedTuple
 
 import httpx2
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field
 
 from .deepseek import DeepSeekError, complete_json
 from .pdf import DocumentError, extract_pages, resolve_document
@@ -42,14 +44,23 @@ Answer in exactly this json shape:
                                                                     {"page": 2, "quote": "Due 9 May"}]}]}
 
 Rules:
-- "quote" is a short passage copied character for character from that page. Never paraphrase or join passages.
+- "quote" is a short passage copied character for character from that page. Never paraphrase or join passages. \
+Include any "not", "no", "unless", "except" or "without" that governs the statement.
 - "value" is copied as printed in its quote, including currency symbols, separators, parentheses and percent signs.
 - "operation" is "sum", "difference" (first operand minus the others) or "product". List only numbers printed in the \
-document and the result printed in the document. Do not judge whether the arithmetic is right.
+document and the result printed in the document. Do not judge whether the arithmetic is right. \
+When deductions are already printed as negatives, use "sum", not "difference".
 - "discrepancies" lists statements in the document that contradict each other.
 - Leave out anything the document does not state. Use empty lists when there is nothing to report.
 
 """
+
+
+# Page text could close its own block and open a false one, so its "<" is shown as "‹" there. Quotes are changed back.
+_TAG = re.compile(r"<(?=\W{0,9}page)", re.IGNORECASE)
+_SHOWN_TAG = re.compile(r"‹(?=\W{0,9}page)", re.IGNORECASE)
+
+_PageText = Annotated[str, AfterValidator(lambda text: _SHOWN_TAG.sub("<", text))]
 
 
 class _Model(BaseModel):
@@ -59,11 +70,11 @@ class _Model(BaseModel):
 
 class _Evidence(_Model):
     page: int
-    quote: str
+    quote: _PageText
 
 
 class _Value(_Evidence):
-    value: str
+    value: _PageText
 
 
 class _Field(_Value):
@@ -79,7 +90,7 @@ class _Calculation(_Model):
 
 class _Discrepancy(_Model):
     description: str
-    evidence: list[_Evidence]
+    evidence: list[_Evidence] = Field(min_length=1)
 
 
 _SECTIONS: dict[str, type[_Model]] = {
@@ -119,7 +130,7 @@ async def extract_document(
     if len(missing) == len(texts):
         return result
 
-    prompt = "\n".join(f'<page number="{page}">\n{text}\n</page>' for page, text in texts.items() if text)
+    prompt = "\n".join(f'<page number="{page}">\n{_TAG.sub("‹", text)}\n</page>' for page, text in texts.items() if text)
     if len(prompt) > MAX_INPUT_CHARS:
         raise DocumentError(
             f"The selected pages hold {len(prompt)} characters; the limit is {MAX_INPUT_CHARS}. "
@@ -146,15 +157,17 @@ def _normalize(content: Any) -> tuple[dict[str, list], list[str]]:
         items[section] = []
         for index, item in enumerate(raw):
             try:
-                items[section].append(model.model_validate(item))
-            except ValidationError:
+                checked = model.model_validate(item)
+                checked.model_dump_json()  # half an emoji is a valid str but cannot be sent
+                items[section].append(checked)
+            except ValueError:  # validation or serialization
                 warnings.append(f"{section}[{index}] in the model's answer was malformed and was dropped.")
     return items, warnings
 
 
 def _check(items: dict[str, list], texts: dict[int, str], result: dict[str, Any]) -> None:
     statuses: list[str] = []
-    numbers: dict[int, list] = {}  # page: its find_numbers result
+    numbers: dict[int, tuple[list, list[int]]] = {}  # page: its find_numbers result, and the start of each
 
     def cite(evidence: _Evidence) -> tuple[dict[str, Any], list[dict]]:
         """The item as output, and where its verified quote is on the claimed page."""
@@ -166,27 +179,34 @@ def _check(items: dict[str, list], texts: dict[int, str], result: dict[str, Any]
         verified = check["status"] == "verified"
         return output, [match for match in check["matches"] if verified and match["page"] == evidence.page]
 
-    def cite_number(evidence: _Value) -> tuple[dict[str, Any], Number | None]:
+    def cite_number(evidence: _Value) -> tuple[dict[str, Any], Number | None, set[tuple[int, int]]]:
+        """The item as output, the printed number that its value names, and where that is printed."""
         output, matches = cite(evidence)
         claimed = parse_number(evidence.value)
         if claimed is None or not matches:
-            return output, None
+            return output, None, set()
         # Read the number from the page, not the quote: the quote may cut off a sign, bracket or "million".
         if evidence.page not in numbers:
-            numbers[evidence.page] = find_numbers(texts[evidence.page])
-        printed = None
+            found = find_numbers(texts[evidence.page])
+            numbers[evidence.page] = found, [start for start, _, _ in found]
+        found, starts = numbers[evidence.page]
+        places: dict[tuple[int, int], Number] = {}
         for match in matches:
-            printed = next(
-                (
-                    number
-                    for start, end, number in numbers[evidence.page]
-                    if number and match["start"] <= start and end <= match["end"] and number.value == claimed.value
-                ),
-                None,
-            )
-            if printed is None:
-                return output, None
-        return output, printed
+            candidates = {}
+            for index in range(bisect_left(starts, match["start"]), len(found)):
+                start, end, number = found[index]
+                if end > match["end"]:
+                    break
+                if number and number[:3] == claimed[:3] and not _mixed([number, claimed]):
+                    candidates[evidence.page, start] = number
+            if not candidates:
+                return output, None, set()
+            # "$2" names the "$2", not the "2", in "Qty 2 | $2".
+            same = {place: number for place, number in candidates.items() if number.currency == claimed.currency}
+            places |= same or candidates
+        if _mixed(list(places.values())):
+            return output, None, set()
+        return output, max(places.values(), key=lambda number: number.currency or ""), set(places)
 
     for field in items["fields"]:
         output, _ = cite(field)
@@ -195,8 +215,8 @@ def _check(items: dict[str, list], texts: dict[int, str], result: dict[str, Any]
 
     for item in items["calculations"]:
         cited = [cite_number(operand) for operand in item.operands]
-        stated, stated_number = cite_number(item.result)
-        operands = [output for output, _ in cited]
+        stated, stated_number, _ = cite_number(item.result)
+        operands = [output for output, _, _ in cited]
         calculation = {
             "name": item.name,
             "operation": item.operation,
@@ -206,10 +226,14 @@ def _check(items: dict[str, list], texts: dict[int, str], result: dict[str, Any]
             "status": "unverifiable",
         }
         result["calculations"].append(calculation)
-        values = [number.value for _, number in cited if number]
+        values = [number for _, number, _ in cited if number]
         if stated_number is None or len(values) < len(cited):
             continue
-        computed, matches = _recompute(item.operation, values, stated_number)
+        if item.operation != "product" and (
+            _mixed([*values, stated_number]) or not _distinct([places for _, _, places in cited])
+        ):
+            continue
+        computed, matches, rounding = _recompute(item.operation, values, stated_number)
         calculation["computed"] = computed
         calculation["status"] = "match" if matches else "mismatch"
         if not matches:
@@ -217,7 +241,8 @@ def _check(items: dict[str, list], texts: dict[int, str], result: dict[str, Any]
                 {
                     "source": "computed",
                     "description": f"{item.name}: the document states {item.result.value}, "
-                    f"but the {item.operation} of the cited values is {computed}",
+                    f"but the {item.operation} of the cited values is {computed}"
+                    + (". The difference may be rounding of the printed values" if rounding else ""),
                     "evidence": [*operands, stated],
                 }
             )
@@ -240,27 +265,75 @@ def _check(items: dict[str, list], texts: dict[int, str], result: dict[str, Any]
 class Number(NamedTuple):
     value: Decimal
     places: int  # decimal places as printed; two more for a percentage
+    percent: bool
+    currency: str | None  # as printed next to the number
 
 
 # A run also takes in separators we cannot interpret, so that "1.234,56" or a date is rejected whole.
 _RUN = re.compile(r"\d(?:[\d.,'’/:\u00a0\u2009\u202f−–-]*\d)?", re.ASCII)
 _PLAIN = re.compile(r"(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d+))?", re.ASCII)
 _DOT_THOUSANDS = re.compile(r"[1-9]\d{0,2}\.\d{3}", re.ASCII)
-_CURRENCY = (
-    r"(?:[A-Z]{0,3}[$€£¥₫₹₩฿]|\b(?:USD|EUR|GBP|JPY|CNY|RMB|VND|AUD|CAD|NZD|SGD|HKD|TWD|CHF|SEK|NOK|DKK|INR|KRW"
-    r"|THB|MYR|IDR|PHP|AED))"
+_MAX_DIGITS = 30
+
+# The text around a number is matched after _tidy: one kind of line break, single spaces, "-" for a minus
+# and "—" for a dash that may be either a minus or punctuation.
+_CONTEXT = 200
+_LINE_BREAK = re.compile(r"\r\n|[\n\r\v\f\x85\u2028\u2029]")
+_DASHES = str.maketrans("‐‑‒−﹣－–―", "------——")
+
+_CODES = (
+    "(?:AED|AFN|ALL|AMD|ANG|AOA|ARS|AUD|AWG|AZN|BAM|BBD|BDT|BGN|BHD|BIF|BMD|BND|BOB|BRL|BSD|BTN|BWP|BYN|BZD|CAD|CDF"
+    "|CHF|CLP|CNH|CNY|COP|CRC|CUP|CVE|CZK|DJF|DKK|DOP|DZD|EGP|ERN|ETB|EUR|FJD|FKP|GBP|GEL|GHS|GIP|GMD|GNF|GTQ|GYD"
+    "|HKD|HNL|HTG|HUF|IDR|ILS|INR|IQD|IRR|ISK|JMD|JOD|JPY|KES|KGS|KHR|KMF|KPW|KRW|KWD|KYD|KZT|LAK|LBP|LKR|LRD|LSL"
+    "|LYD|MAD|MDL|MGA|MKD|MMK|MNT|MOP|MRU|MUR|MVR|MWK|MXN|MYR|MZN|NAD|NGN|NIO|NOK|NPR|NZD|OMR|PAB|PEN|PGK|PHP|PKR"
+    "|PLN|PYG|QAR|RMB|RON|RSD|RUB|RWF|SAR|SBD|SCR|SDG|SEK|SGD|SHP|SLE|SOS|SRD|SSP|STN|SVC|SYP|SZL|THB|TJS|TMT|TND"
+    "|TOP|TRY|TTD|TWD|TZS|UAH|UGX|USD|UYU|UZS|VED|VES|VND|VNĐ|VUV|WST|XAF|XCD|XOF|XPF|YER|ZAR|ZMW|ZWG)"
 )
+_SIGNS = "$£¥฿\u20a0-\u20cf"
 _BEFORE = re.compile(
-    rf"(?P<sign>-\s*)?(?:{_CURRENCY}\s?)?(?P<open>\(\s?)?(?:{_CURRENCY}\s?)?(?P<sign2>-\s*)?$"
+    rf"(?P<sign>[-+] ?)?(?P<currency>(?:[A-Z]{{0,3}}[{_SIGNS}]|\b{_CODES}) ?)?(?P<open>\( ?)?"
+    rf"(?P<currency2>(?:[A-Z]{{0,3}}[{_SIGNS}]|\b{_CODES}) ?)?(?P<sign2>[-+] ?)?\Z"
 )
-_AFTER = re.compile(r"(?P<percent>\s?%)?(?P<close>\s?\))?")
-# A scale word, a credit/debit mark, an exponent, or a trailing minus changes the value.
-_CHANGES_VALUE = re.compile(
-    r"\s?(?:k|m|mm|mn|mio|b|bn|tn|tr|percent|per cent|pct|dozens?|hundreds?|thousands?|millions?"
-    r"|billions?|trillions?|lakhs?|crores?|nghìn|ngàn|triệu|tỷ|tỉ|bps|cr|dr)\b|\s?[%‰]|[A-Za-z]+\d|-",
+# In "10 $240.00" the currency belongs to the next number.
+_TRAILING_CURRENCY = (
+    rf"(?:[A-Z]{{0,3}}[{_SIGNS}](?! ?-? ?\(? ?\d)|{_CODES}(?![^\W_])(?! ?-? ?\d)|(?:đ|đồng)(?!\w))"
+)
+_AFTER = re.compile(
+    rf"(?P<percent> ?%)?(?: ?(?P<currency>{_TRAILING_CURRENCY}))?(?P<close> ?\))?(?: ?(?P<currency2>{_TRAILING_CURRENCY}))?"
+)
+
+# What may stand before a number: nothing, a column mark, or a space after a word or ordinary punctuation.
+_HARMLESS_BEFORE = re.compile(rf"(?:^|[:|=\"“]|\.\.|…|(?:[^\W_]|[:|=.…,;)\]%\"'”’&×*@+/•<>#†‡{_SIGNS}])\s|^\s)\Z")
+_SIGN_BEFORE = re.compile(
+    r"(?:^|\W)(?:cr|dr|db|minus|negative|âm)\.?\s\Z"  # "CR 5"
+    r"|(?:^|[\s(:|])[-—] ?[^\s\d]{1,4}\s\Z"  # "-Rs. 5": an unknown currency after a minus
+    r"|\d[.,'’]\n\Z",  # a number wrapped at its separator
     re.IGNORECASE,
 )
-_MAX_DIGITS = 30
+# What may stand after it: nothing, punctuation, a common unit, or a space or line break before harmless text.
+_HARMLESS_AFTER = re.compile(
+    rf"\Z|[|;:]|(?:[.,\"'”’\]*†‡…]|\.\.+)(?=[\s\"'”’).,;:…]|\Z)|/(?=[A-Za-z])|(?:kg|lbs?|pcs|km|cm)\b"
+    rf"| (?:[A-Za-z0-9\u00c0-\u024f\u1e00-\u1eff|(=+×*@/&\[•,;:.…#<>\"“'‘†‡{_SIGNS}]"
+    rf"|-(?=(?:[A-Z]{{0,3}}[{_SIGNS}]|{_CODES})? ?\(?\d))"
+    r"|\n(?!-\Z|[—^%‰])"
+)
+# A scale word, a credit or debit mark or a power changes the value.
+_CHANGES_VALUE = re.compile(
+    r"[\s(\"'”’*]*(?:(?:in|US|euros?|dollars?|pounds?|yen|pesos?|dong) )?"
+    r"(?:mm|mn|mi?ln|mio|mil|mille|mila|mill[ioó]\w*|milj\w*|mr[dj]|bl?n|bil|bill[ioó]\w*|tn|tr|trn|trln|tril\w*"
+    r"|percent|per cent|per mille|pct|bps?|pp[mbt]?|basis points?|dozens?|hundreds?|thousands?|tausend"
+    r"|lakhs?|lacs?|crores?|cents?|pence|cr|dr|db|trăm|chục|nghìn|ngàn|triệu|vạn|tỷ|tỉ"
+    r"|тыс\w*|млн|млрд|миллион\w*|миллиард\w*)(?![^\W_])"
+    r"| \(?(?:[kmbt]|credit|debit)(?![^\W_])"
+    rf"|\n[kmbt](?![^\W_])(?! ?[-(\d.):|{_SIGNS}])"  # on the next line, "B $5" is a label
+    r"|\s?[x×*·] ?10|\s?e ?[-+]?\d",
+    re.IGNORECASE,
+)
+_CURRENCY_NAMES = {
+    "$": "USD", "US$": "USD", "€": "EUR", "£": "GBP", "¥": "JPY", "₫": "VND", "đ": "VND", "đồng": "VND", "VNĐ": "VND",
+    "₹": "INR", "₩": "KRW", "฿": "THB", "₱": "PHP", "₪": "ILS", "RMB": "CNY",
+}  # fmt: skip
+_SHARED_SIGNS = {"$": re.compile(r"..D|MXN|[A-Z]+\$"), "¥": re.compile("JPY|CNY|RMB")}
 
 
 def parse_number(text: str) -> Number | None:
@@ -275,45 +348,102 @@ def find_numbers(text: str) -> list[tuple[int, int, Number | None]]:
 
 
 def _read(text: str, run: re.Match) -> Number | None:
+    """The number, if the text on both sides of it, up to one line break away, is known to be harmless."""
     plain = _PLAIN.fullmatch(run[0])
-    if not plain or len(run[0]) > _MAX_DIGITS or _DOT_THOUSANDS.fullmatch(run[0]):
+    if not plain or len(run[0]) > _MAX_DIGITS:
         return None
 
-    dashes = str.maketrans("−–—", "---")
-    line = text[max(0, run.start() - 24) : run.start()].rpartition("\n")[2].translate(dashes)
-    before = _BEFORE.search(line)
-    lead = line[: before.start()]
-    if re.search(r"[\w,'’/-]$", lead) or re.search(r"(?<!\.)\.$", lead):
-        return None  # part of an identifier or of a longer number; dot leaders are fine
+    window = text[max(0, run.start() - _CONTEXT) : run.start()]
+    lines = _LINE_BREAK.split(window)
+    left = _tidy(lines[-2:])[-40:]  # longer than any sign, currency and bracket; the searches below stay fast
+    if len(lines) <= 2 and run.start() > _CONTEXT and len(left) < 20:
+        return None  # a wide gap hides what comes before
+    window = text[run.end() : run.end() + _CONTEXT]
+    lines = _LINE_BREAK.split(window)
+    right = _tidy(lines[:2])
+    if len(lines) <= 2 and len(text) - run.end() > _CONTEXT and len(right) < 20:
+        return None
+
+    before, after = _BEFORE.search(left), _AFTER.match(right)
+    lead, rest = left[: before.start()], right[after.end() :]
+    if not _HARMLESS_BEFORE.search(lead) or _SIGN_BEFORE.search(lead):
+        return None
+    if not _HARMLESS_AFTER.match(rest) or _CHANGES_VALUE.match(rest):
+        return None
+    if not plain[1] and re.match(r"[.,'’]\n\d", rest):
+        return None  # "1,234" wrapped after its comma
+    following = rest.lstrip()[:1]
+    if following.isnumeric() and not following.isascii():
+        return None  # "1 ½", "10 万"
+
+    percent, bracketed = bool(after["percent"]), bool(before["open"])
     signs = [sign for sign in (before["sign"], before["sign2"]) if sign]
-    if len(signs) > 1 or any(sign != "-" for sign in signs):
+    if len(signs) > 1 or any(sign.endswith(" ") for sign in signs):
         return None  # "Total - 100": a minus or a separator?
-
-    line = text[run.end() : run.end() + 24].partition("\n")[0].translate(dashes)
-    after = _AFTER.match(line)
-    if _CHANGES_VALUE.match(line, after.end()):
-        return None
-    following = line[after.end() :].lstrip()[:1]
-    if following in tuple("⁺⁻⁄∕") or (following.isnumeric() and not following.isascii()):
-        return None  # "10²", "1 ½", "10 万"
-    bracketed = bool(before["open"])
-    if bracketed != bool(after["close"]) or (bracketed and (signs or after["percent"])):
+    if bracketed != bool(after["close"]) or (bracketed and (signs or percent)):
         return None  # "Tax (8%)" is a rate, not a negative
+    if _DOT_THOUSANDS.fullmatch(run[0]) and not percent:
+        return None
+
+    printed = {
+        match[group].strip() for match in (before, after) for group in ("currency", "currency2") if match[group]
+    }
+    for sign, codes in _SHARED_SIGNS.items():
+        if any(codes.fullmatch(name) for name in printed):
+            printed.discard(sign)  # "$5 AUD"
+    currencies = {_CURRENCY_NAMES.get(name, name) for name in printed}
+    if len(currencies) > 1:
+        return None
 
     value, places = Decimal(run[0].replace(",", "")), len(plain[1] or "")
-    if after["percent"]:
+    if percent:
         value, places = value.scaleb(-2), places + 2
-    return Number(-value if signs or bracketed else value, places)
+    return Number(-value if signs == ["-"] or bracketed else value, places, percent, next(iter(currencies), None))
 
 
-def _recompute(operation: str, values: list[Decimal], stated: Number) -> tuple[str, bool]:
+def _tidy(lines: list[str]) -> str:
+    # NFC, because PDFs may store "triệu" with separate accents.
+    text = unicodedata.normalize("NFC", "\n".join(lines)).translate(_DASHES)
+    return re.sub(r" ?\n ?", "\n", re.sub(r"[^\S\n]+", " ", text))
+
+
+def _recompute(operation: str, values: list[Number], stated: Number) -> tuple[str, bool, bool]:
+    """The result, whether it matches, and whether rounding of the printed values could explain a mismatch."""
+    numbers = [number.value for number in values]
     with localcontext(Context(prec=1000)):
-        if operation == "sum":
-            computed = sum(values, Decimal(0))
-        elif operation == "difference":
-            computed = values[0] - sum(values[1:], Decimal(0))
+        halves = [_half_unit(number) for number in values]
+        if operation == "product":
+            computed = prod(numbers, start=Decimal(1))
+            # Whole factors are usually exact counts.
+            halves = [half if number.places else Decimal(0) for half, number in zip(halves, values, strict=True)]
+            largest = prod((abs(n) + half for n, half in zip(numbers, halves, strict=True)), start=Decimal(1))
+            slack = largest - abs(computed)
         else:
-            computed = prod(values, start=Decimal(1))
+            rest = sum(numbers[1:], Decimal(0))
+            computed = numbers[0] + (rest if operation == "sum" else -rest)
+            slack = sum(halves, Decimal(0))
         # Half a unit in the last printed place, i.e. ordinary rounding.
-        tolerance = Decimal(5).scaleb(-stated.places - 1)
-        return f"{computed:f}", abs(computed - stated.value) <= tolerance
+        tolerance = _half_unit(stated)
+        difference = abs(computed - stated.value)
+        return f"{computed:f}", difference <= tolerance, difference <= tolerance + slack
+
+
+def _half_unit(number: Number) -> Decimal:
+    return Decimal(5).scaleb(-number.places - 1)
+
+
+def _mixed(numbers: list[Number]) -> bool:
+    """Whether the numbers have different explicit currencies, or only some are percentages."""
+    currencies = {number.currency for number in numbers if number.currency}
+    return len(currencies) > 1 or len({number.percent for number in numbers}) > 1
+
+
+def _distinct(options: list[set]) -> bool:
+    """Whether each operand can have a printed number of its own. May say no in rare tangled cases, never a wrong yes."""
+    used: set = set()
+    for places in sorted(options, key=len):
+        free = places - used
+        if not free:
+            return False
+        used.add(min(free))
+    return True

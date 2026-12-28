@@ -219,7 +219,7 @@ async def test_number_cut_from_its_scale_word_is_unverifiable(run):
 
 @pytest.mark.anyio
 async def test_json_numbers_are_accepted_as_values(run):
-    answer = json.dumps(calculation()).replace('"$1,000.00"', "1000.00").replace('"$250.50"', "250.5")
+    answer = json.dumps(calculation()).replace('"$1,000.00"', "1000.00").replace('"$250.50"', "250.50")
     assert (await run(answer))["calculations"][0]["status"] == "match"
 
 
