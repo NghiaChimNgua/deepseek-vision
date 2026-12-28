@@ -41,6 +41,8 @@ MAX_RENDER_DIM = 8192
 # interrupted, so each call runs in a child process, which ends itself at the first limit it reaches.
 MAX_SECONDS = 20
 MAX_MEMORY = 2**30
+# Quotes are matched in the server, outside those limits, so the text handed to it is limited too.
+MAX_TEXT_CHARS = 20_000_000
 # The parent kills a child that has not ended this long after its time limit.
 _GRACE_SECONDS = 5
 # PDFium keeps what it read of every page until the document is closed, which is over 1 GB for some scans.
@@ -305,9 +307,10 @@ def extract_pages(path: Path, pages: str | None = None) -> tuple[int, dict[int, 
     """Extract text for selected pages.
 
     Returns ``(total_page_count, {page_number: text})``. Scanned or
-    whitespace-only pages return ``""``.
+    whitespace-only pages return ``""``. More than ``MAX_TEXT_CHARS`` in
+    total raise ``DocumentError``.
     """
-    result, _ = _run("extract_pages", path, pages)
+    result, _ = _run("extract_pages", path, pages, MAX_TEXT_CHARS)
     try:
         total, texts = result
         extracted = {int(number): text for number, text in texts.items()}
@@ -318,7 +321,9 @@ def extract_pages(path: Path, pages: str | None = None) -> tuple[int, dict[int, 
     raise DocumentError(_FAILED)
 
 
-def _extract_pages(path: Path, pages: str | None) -> tuple[tuple[int, dict[int, str]], bytes]:
+def _extract_pages(
+    path: Path, pages: str | None, max_chars: int = MAX_TEXT_CHARS
+) -> tuple[tuple[int, dict[int, str]], bytes]:
     version = _file_version(path)
 
     def check_unchanged() -> None:
@@ -330,6 +335,7 @@ def _extract_pages(path: Path, pages: str | None) -> tuple[tuple[int, dict[int, 
         total = len(doc)
         selected = parse_pages(pages, total)
         extracted: dict[int, str] = {}
+        chars = 0
         interval = max(_REOPEN_PAGES, len(selected) // 100)  # opening a very long document is slow
         for index, num in enumerate(selected):
             if index and index % interval == 0:
@@ -346,6 +352,12 @@ def _extract_pages(path: Path, pages: str | None) -> tuple[tuple[int, dict[int, 
             finally:
                 pdf_page.close()
             extracted[num] = "" if not text.strip() else text
+            chars += len(extracted[num])
+            if chars > max_chars:
+                raise DocumentError(
+                    f"The PDF holds more than {max_chars:,} characters of text, which is the limit. "
+                    "Select fewer pages if the tool has a pages argument, or split the PDF."
+                )
         check_unchanged()
         return (total, extracted), b""
     except DocumentError:
