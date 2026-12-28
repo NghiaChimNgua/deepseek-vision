@@ -455,3 +455,16 @@ def test_render_is_identical_to_a_plain_pdfium_render(tmp_path: Path, builder) -
         ours = Image.open(io.BytesIO(render_page(path, number, dpi=150)))
         assert (ours.mode, ours.size, ours.tobytes()) == (plain.mode, plain.size, plain.tobytes())
     document.close()
+
+
+def test_long_documents_are_reopened_to_free_memory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # PDFium keeps what it read of every page until the document is closed: over 1 GB for 275 scanned pages.
+    path = _make_multipage_pdf(tmp_path / "long.pdf", 45)
+    opened = []
+    original = pdf._open_pdf
+    monkeypatch.setattr(pdf, "_open_pdf", lambda path: opened.append(original(path)) or opened[-1])
+    (total, texts), _ = pdf._extract_pages(path, "2-44")
+    assert total == 45
+    assert texts == {number: f"Synthetic Page {number} of 45" for number in range(2, 45)}
+    assert len(opened) == 3
+    assert all(document.raw is None for document in opened)  # closed

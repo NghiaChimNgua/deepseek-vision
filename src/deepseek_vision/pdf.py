@@ -43,6 +43,8 @@ MAX_SECONDS = 20
 MAX_MEMORY = 2**30
 # The parent kills a child that has not ended this long after its time limit.
 _GRACE_SECONDS = 5
+# PDFium keeps what it read of every page until the document is closed, which is over 1 GB for some scans.
+_REOPEN_PAGES = 20
 _TIME_EXIT, _MEMORY_EXIT = 71, 72
 _FAILED = "The PDF could not be processed."
 # -P keeps the working directory, which may hold downloaded files, off the child's import path.
@@ -233,7 +235,7 @@ def _run(operation: str, path: Path, *arguments: Any) -> tuple[Any, bytes]:
         except OSError:
             raise DocumentError(_FAILED) from None
 
-    advice = "and was stopped. Try fewer pages or a smaller PDF."
+    advice = "and was stopped. Try fewer pages, a lower dpi or a smaller PDF."
     if status == _TIME_EXIT:
         raise DocumentError(f"The PDF took longer than {MAX_SECONDS} seconds to process {advice}")
     if status == _MEMORY_EXIT:
@@ -313,7 +315,11 @@ def _extract_pages(path: Path, pages: str | None) -> tuple[tuple[int, dict[int, 
         total = len(doc)
         selected = parse_pages(pages, total)
         extracted: dict[int, str] = {}
-        for num in selected:
+        interval = max(_REOPEN_PAGES, len(selected) // 100)  # opening a very long document is slow
+        for index, num in enumerate(selected):
+            if index and index % interval == 0:
+                doc.close()
+                doc = _open_pdf(path)
             pdf_page = doc[num - 1]
             try:
                 textpage = pdf_page.get_textpage()
