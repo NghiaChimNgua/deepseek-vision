@@ -134,4 +134,4 @@ Returns one page as a PNG, at 72 to 400 dpi. Example: `{"path": "scan.pdf", "pag
 uv run pytest
 ```
 
-Tests use mocked responses and block network access. The server has not been tested against the live DeepSeek API.
+The automated tests use mocked responses, block network access and never call the DeepSeek API. Separately, all four modes were tried by hand against the live API (`deepseek-flash`, December 2026) with a few short synthetic PDFs, not with real-world documents.

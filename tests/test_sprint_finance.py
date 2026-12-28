@@ -270,7 +270,7 @@ async def test_a_mismatch_says_when_it_may_be_rounding(calculate, page, operatio
     assert ("rounding" in result["discrepancies"][0]["description"]) is rounding
 
 
-# Page lines and citations from a live DeepSeek run, which used "difference" although the deductions are negatives.
+# Text of synthetic test PDFs. DeepSeek was seen to report the operation "difference" for deductions like these.
 STATEMENT = """Total Revenue $535,000.00 $485,000.00
 Cost of Goods Sold ($285,400.00) ($260,000.00)
 Gross Profit $249,600.00 $225,000.00
