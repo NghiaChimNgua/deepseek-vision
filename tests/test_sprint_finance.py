@@ -216,9 +216,9 @@ def test_table_cells_are_still_read():
             "sum",
             [("$1,000.00", "Widgets $1,000.00"), ("$1,000.00", "$1,000.00"), ("$2,000.00", "Total $2,000.00")],
         ),
-        # a bare quote that fits a credit as well as a debit
+        # a bare quote that fits a payment as well as a refund
         (
-            "Credit $100.00\nDebit ($100.00)\nOther $50.00\nTotal $150.00",
+            "Paid $100.00\nRefund $100.00 CR\nOther $50.00\nTotal $150.00",
             "sum",
             [("$100.00", "$100.00"), ("$50.00", "Other $50.00"), ("$150.00", "Total $150.00")],
         ),
@@ -229,6 +229,14 @@ async def test_doubtful_calculations_are_unverifiable(calculate, page, operation
     calculation, result = await calculate(page, operation, *citations)
     assert calculation["status"] == "unverifiable"
     assert result["discrepancies"] == []
+
+
+@pytest.mark.anyio
+async def test_a_bare_quote_does_not_fit_a_bracketed_negative(calculate):
+    page = "Credit $100.00\nDebit ($100.00)\nOther $50.00\nTotal $150.00"
+    citations = [("$100.00", "$100.00"), ("$50.00", "Other $50.00"), ("$150.00", "Total $150.00")]
+    calculation, _ = await calculate(page, "sum", *citations)
+    assert calculation["status"] == "match"
 
 
 @pytest.mark.anyio
