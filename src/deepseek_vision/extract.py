@@ -233,7 +233,14 @@ def _check(items: dict[str, list], texts: dict[int, str], result: dict[str, Any]
             _mixed([*values, stated_number]) or not _distinct([places for _, _, places in cited])
         ):
             continue
-        computed, matches, rounding = _recompute(item.operation, values, stated_number)
+        operation = item.operation
+        if operation == "difference" and any(number.value < 0 for number in values[1:]):
+            # A deduction printed as a negative is meant to be added, although models often call this a difference.
+            operation = "sum"
+        computed, matches, rounding = _recompute(operation, values, stated_number)
+        if not matches and operation != item.operation and _recompute(item.operation, values, stated_number)[1]:
+            continue  # only subtracting the negative fits: an error in the document, or meant literally?
+        calculation["operation"] = operation
         calculation["computed"] = computed
         calculation["status"] = "match" if matches else "mismatch"
         if not matches:
@@ -241,7 +248,7 @@ def _check(items: dict[str, list], texts: dict[int, str], result: dict[str, Any]
                 {
                     "source": "computed",
                     "description": f"{item.name}: the document states {item.result.value}, "
-                    f"but the {item.operation} of the cited values is {computed}"
+                    f"but the {operation} of the cited values is {computed}"
                     + (". The difference may be rounding of the printed values" if rounding else ""),
                     "evidence": [*operands, stated],
                 }

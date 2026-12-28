@@ -122,6 +122,7 @@ Returns one page as a PNG, at 72 to 400 dpi. Example: `{"path": "scan.pdf", "pag
 - Numbers use `1,234.56` notation. Ambiguous forms such as `1.234`, `1.234,56`, `1 234`, `1.2 million` and a bracketed rate like `(8%)` are reported as `unverifiable`.
 - A number is also `unverifiable` when the text next to it is unrecognized or doubtful, such as `200.00 -` or `— $500.00`.
 - So is a sum or difference that mixes currencies, mixes percentages with amounts, or cites the same printed number twice.
+- A difference whose deductions are printed as negatives is checked, and reported, as a `sum`. If only the literal subtraction fits, it is `unverifiable`.
 - A small `mismatch` may only be rounding of the printed values; its description then says so.
 - If a PDF's text layer stores a superscript as an ordinary digit, `10²` reads as `102`. Check such values with `render_page_zoom`.
 - One request accepts up to 200,000 characters. Larger selections are refused, never truncated.

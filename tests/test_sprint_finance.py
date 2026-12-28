@@ -270,6 +270,76 @@ async def test_a_mismatch_says_when_it_may_be_rounding(calculate, page, operatio
     assert ("rounding" in result["discrepancies"][0]["description"]) is rounding
 
 
+# Page lines and citations from a live DeepSeek run, which used "difference" although the deductions are negatives.
+STATEMENT = """Total Revenue $535,000.00 $485,000.00
+Cost of Goods Sold ($285,400.00) ($260,000.00)
+Gross Profit $249,600.00 $225,000.00
+Total Operating Expenses ($161,100.00) ($130,000.00)
+Operating Income $88,500.00 $95,000.00
+Income Before Taxes $71,500.00 $81,000.00
+Income Tax Provision ($15,015.00) ($17,010.00)
+Net Income $58,485.00 $63,990.00
+Line Items Subtotal (USD) $4,000.00
+Volume Discount at 10% -$400.00
+Taxable Subtotal (USD) $3,600.00"""
+
+
+def from_statement(*values):
+    return [(value, next(line for line in STATEMENT.splitlines() if value in line)) for value in values]
+
+
+@pytest.mark.parametrize(
+    ("values", "computed"),
+    [
+        (("$535,000.00", "($285,400.00)", "$249,600.00"), "249600.00"),
+        (("$485,000.00", "($260,000.00)", "$225,000.00"), "225000.00"),
+        (("$249,600.00", "($161,100.00)", "$88,500.00"), "88500.00"),
+        (("$225,000.00", "($130,000.00)", "$95,000.00"), "95000.00"),
+        (("$4,000.00", "-$400.00", "$3,600.00"), "3600.00"),
+    ],
+)
+@pytest.mark.anyio
+async def test_a_difference_with_printed_negatives_is_a_sum(calculate, values, computed):
+    calculation, result = await calculate(STATEMENT, "difference", *from_statement(*values))
+    assert (calculation["status"], calculation["operation"], calculation["computed"]) == ("match", "sum", computed)
+    assert result["discrepancies"] == []
+
+
+@pytest.mark.parametrize("operation", ["sum", "difference"])
+@pytest.mark.anyio
+async def test_a_wrong_total_with_printed_negatives_is_still_found(calculate, operation):
+    citations = from_statement("$71,500.00", "($15,015.00)", "$58,485.00")
+    calculation, result = await calculate(STATEMENT, operation, *citations)
+    assert (calculation["status"], calculation["operation"], calculation["computed"]) == ("mismatch", "sum", "56485.00")
+    assert "the sum of the cited values is 56485.00" in result["discrepancies"][0]["description"]
+
+
+@pytest.mark.parametrize(
+    ("page", "citations"),
+    [
+        ("A 100\nB (50)\nC 150", [("100", "A 100"), ("(50)", "B (50)"), ("150", "C 150")]),
+        (
+            STATEMENT.replace("$249,600.00", "$820,400.00"),
+            [*from_statement("$535,000.00", "($285,400.00)"), ("$820,400.00", "Gross Profit $820,400.00")],
+        ),
+    ],
+)
+@pytest.mark.anyio
+async def test_only_the_literal_difference_fits(calculate, page, citations):
+    calculation, result = await calculate(page, "difference", *citations)
+    assert (calculation["status"], calculation["operation"], calculation["computed"]) == (
+        "unverifiable", "difference", None,
+    )  # fmt: skip
+    assert result["discrepancies"] == []
+
+
+@pytest.mark.anyio
+async def test_a_negative_first_operand_does_not_change_a_difference(calculate):
+    citations = [("(100)", "A (100)"), ("50", "B 50"), ("(150)", "C (150)")]
+    calculation, _ = await calculate("A (100)\nB 50\nC (150)", "difference", *citations)
+    assert (calculation["status"], calculation["operation"]) == ("match", "difference")
+
+
 @pytest.mark.anyio
 async def test_many_numbers_on_a_page_are_checked_quickly(calculate):
     page = "1 " * 10_000 + "\nTotal 2"
