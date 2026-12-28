@@ -93,3 +93,37 @@ async def test_quote_length_limit(sent):
     result = await call("verify_quotes", quotes=[QUOTE, {"quote": "x" * 2001}])
     assert result.is_error
     assert "Quote 2 has 2001 characters; the limit is 2000." in result.content[0].text
+
+
+async def test_quote_count_limit(sent):
+    ok = await call("verify_quotes", quotes=[{"quote": "absent"}] * 200)
+    assert not ok.is_error
+    assert len(ok.structured_content["results"]) == 200
+    too_many = await call("verify_quotes", quotes=[{"quote": "absent"}] * 201)
+    assert too_many.is_error
+    assert "201" in too_many.content[0].text and "200" in too_many.content[0].text
+
+
+async def test_matches_per_quote_capped_in_server_only(monkeypatch, tmp_path):
+    from deepseek_vision.quotes import verify_quote
+
+    pages = {1: "the " * 35, 2: "other " * 25}
+    monkeypatch.setattr(server, "resolve_document", lambda path: tmp_path / path)
+    monkeypatch.setattr(server, "extract_pages", lambda path, spec=None: (2, pages))
+
+    # verify_quote itself stays uncapped for extract.py
+    assert len(verify_quote("the", pages, 1)["matches"]) == 35
+
+    result = await call(
+        "verify_quotes",
+        quotes=[
+            {"quote": "the", "page": 1},
+            {"quote": "other", "page": 1},
+            {"quote": "absent", "page": 1},
+        ],
+    )
+    assert not result.is_error
+    verified, wrong_page, missing = result.structured_content["results"]
+    assert (verified["status"], len(verified["matches"]), verified["match_count"]) == ("verified", 20, 35)
+    assert (wrong_page["status"], len(wrong_page["matches"]), wrong_page["match_count"]) == ("wrong_page", 20, 25)
+    assert (missing["status"], len(missing["matches"]), missing["match_count"]) == ("not_found", 0, 0)

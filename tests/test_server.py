@@ -46,6 +46,8 @@ async def test_registers_exactly_four_described_tools():
     assert tools["render_page_zoom"].input_schema["required"] == ["path", "page"]
     assert tools["render_page_zoom"].input_schema["properties"]["dpi"]["default"] == 200
     assert tools["verify_quotes"].input_schema["required"] == ["path", "quotes"]
+    assert "200" in tools["verify_quotes"].description
+    assert "20" in tools["verify_quotes"].description
     assert "DeepSeek" in tools["extract_document"].description
     assert "value_in_quote" in tools["extract_document"].description
 
@@ -92,6 +94,7 @@ async def test_verify_quotes(document):
     assert not result.is_error, text_of(result)
     data = result.structured_content
     assert [item["status"] for item in data["results"]] == ["verified", "wrong_page", "not_found"]
+    assert [item["match_count"] for item in data["results"]] == [1, 1, 0]
     assert data["page_count"] == 2
     assert data["pages_without_text"] == [2]
 

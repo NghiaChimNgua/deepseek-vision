@@ -100,7 +100,7 @@ Returns one page as a PNG, at 72 to 400 dpi. Example: `{"path": "scan.pdf", "pag
 {
   "document": "invoice.pdf", "page_count": 2, "pages_without_text": [2],
   "results": [{"quote": "Total due $1,350.50", "status": "verified", "claimed_page": 1,
-               "matches": [{"page": 1, "start": 45, "end": 64}]}]
+               "match_count": 1, "matches": [{"page": 1, "start": 45, "end": 64}]}]
 }
 ```
 
@@ -114,7 +114,7 @@ Returns one page as a PNG, at 72 to 400 dpi. Example: `{"path": "scan.pdf", "pag
 - A verified quote proves that the words are on the page. It does not prove that DeepSeek understood them, found everything, or kept a governing "not" or "except" just outside the quote. Text that is invisible on the page also counts.
 - Field names and descriptions come from DeepSeek unchecked.
 - Each call reads one PDF. To compare related documents, such as an invoice and its packing list, merge them into one PDF first.
-- A quote cannot cross a page break, and `verify_quotes` accepts at most 2,000 characters per quote.
+- A quote cannot cross a page break. `verify_quotes` accepts at most 200 quotes per call and 2,000 characters per quote, and returns at most 20 matches per quote (with `match_count` giving the total).
 - Two-column pages can be read in mixed order, which breaks quotes that span lines. Check them with `render_page_zoom`.
 - A quote that leaves out a leading or trailing minus sign or accounting brackets of its amount is usually `not_found` (quote `($500.00)`, not `$500.00`). Deliberate exceptions are bracketed rates (`(8%)`), plain counts before a lowercase word (`thirty (30) days`), ranges (`10 - 100`), and list bullets (`- 500 units`).
 - Rendering stops after 20 seconds per call. PDFium cannot be interrupted inside an embedded form object, so a hostile PDF can still take longer and hold up the other tools.
