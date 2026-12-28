@@ -43,6 +43,8 @@ MAX_SECONDS = 20
 MAX_MEMORY = 2**30
 # Quotes are matched in the server, outside those limits, so the text handed to it is limited too.
 MAX_TEXT_CHARS = 20_000_000
+# One page needs far more memory to match than the same text on many pages.
+MAX_PAGE_CHARS = 200_000
 # The parent kills a child that has not ended this long after its time limit.
 _GRACE_SECONDS = 5
 # PDFium keeps what it read of every page until the document is closed, which is over 1 GB for some scans.
@@ -307,10 +309,10 @@ def extract_pages(path: Path, pages: str | None = None) -> tuple[int, dict[int, 
     """Extract text for selected pages.
 
     Returns ``(total_page_count, {page_number: text})``. Scanned or
-    whitespace-only pages return ``""``. More than ``MAX_TEXT_CHARS`` in
-    total raise ``DocumentError``.
+    whitespace-only pages return ``""``. More than ``MAX_PAGE_CHARS`` on one
+    page or ``MAX_TEXT_CHARS`` in total raise ``DocumentError``.
     """
-    result, _ = _run("extract_pages", path, pages, MAX_TEXT_CHARS)
+    result, _ = _run("extract_pages", path, pages, MAX_TEXT_CHARS, MAX_PAGE_CHARS)
     try:
         total, texts = result
         extracted = {int(number): text for number, text in texts.items()}
@@ -322,7 +324,7 @@ def extract_pages(path: Path, pages: str | None = None) -> tuple[int, dict[int, 
 
 
 def _extract_pages(
-    path: Path, pages: str | None, max_chars: int = MAX_TEXT_CHARS
+    path: Path, pages: str | None, max_chars: int = MAX_TEXT_CHARS, max_page_chars: int = MAX_PAGE_CHARS
 ) -> tuple[tuple[int, dict[int, str]], bytes]:
     version = _file_version(path)
 
@@ -352,6 +354,11 @@ def _extract_pages(
             finally:
                 pdf_page.close()
             extracted[num] = "" if not text.strip() else text
+            if len(extracted[num]) > max_page_chars:
+                raise DocumentError(
+                    f"Page {num} holds more than {max_page_chars:,} characters of text, which is the limit for one "
+                    "page. Leave it out with the pages argument if the tool has one, or remove it from the PDF."
+                )
             chars += len(extracted[num])
             if chars > max_chars:
                 raise DocumentError(
