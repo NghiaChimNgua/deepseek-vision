@@ -30,8 +30,8 @@ _LABEL_HEIGHT = 28
 _CELL_PAD = 12
 _GRID_MAX_COLS = 4
 
-_SINGLE_PAGE_RE = re.compile(r"[0-9]+")
-_PAGE_RANGE_RE = re.compile(r"([0-9]+)\s*-\s*([0-9]+)")
+_SINGLE_PAGE_RE = re.compile(r"[0-9]{1,9}")
+_PAGE_RANGE_RE = re.compile(r"([0-9]{1,9})\s*-\s*([0-9]{1,9})")
 
 # PDFium is not thread-safe; guard all library usage with one module-level lock.
 _PDFIUM_LOCK = threading.Lock()
@@ -211,7 +211,8 @@ def extract_pages(path: Path, pages: str | None = None) -> tuple[int, dict[int, 
                 try:
                     textpage = pdf_page.get_textpage()
                     try:
-                        text = textpage.get_text_range()
+                        # PDFium replaces a line-end hyphen and its line break with U+FFFE.
+                        text = textpage.get_text_range().replace("\ufffe", "-\r\n")
                     finally:
                         textpage.close()
                 finally:

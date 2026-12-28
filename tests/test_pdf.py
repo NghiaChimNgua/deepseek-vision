@@ -417,3 +417,9 @@ def test_pdfium_thread_safety(tmp_path: Path) -> None:
         results = list(pool.map(worker, range(12)))
 
     assert all(total == 2 and size > 1000 for total, size in results)
+
+
+@pytest.mark.parametrize("spec", ["9" * 5000, "1-" + "9" * 5000])
+def test_parse_pages_rejects_huge_numbers(spec: str) -> None:
+    with pytest.raises(DocumentError):
+        parse_pages(spec, 3)

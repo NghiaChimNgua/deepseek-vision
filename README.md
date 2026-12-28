@@ -113,7 +113,8 @@ Returns one page as a PNG, at 72 to 400 dpi. Example: `{"path": "scan.pdf", "pag
 - No OCR. Scanned pages have no text to extract or verify; use the render tools.
 - A verified quote proves that the text is on the page, not that DeepSeek understood it or found everything.
 - A `match` covers only the numbers the model cited. A missing line item can cause a false `mismatch`.
-- Numbers use `1,234.56` notation. Forms such as `1.234`, `1.234,56`, `1 234` and `1.2 million` are reported as `unverifiable`.
+- Numbers use `1,234.56` notation. Ambiguous forms such as `1.234`, `1.234,56`, `1 234`, `1.2 million` and a bracketed rate like `(8%)` are reported as `unverifiable`.
+- Checking many quotes that are absent from a very long PDF is slow, at roughly a second per quote for 500 pages.
 - One request accepts up to 200,000 characters. Larger selections are refused, never truncated.
 - Failed requests are not retried, because a retry can cost money. DeepSeek's thinking mode is turned off to limit cost.
 

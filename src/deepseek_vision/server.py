@@ -27,7 +27,7 @@ class Quote(BaseModel):
 
 @contextmanager
 def _safe_errors() -> Iterator[None]:
-    """Turn every failure into a tool error. The SDK logs other exceptions with their text, which may quote a document."""
+    """Turn every failure into a tool error: the SDK logs other exceptions with text that may quote a document."""
     try:
         yield
     except (DocumentError, DeepSeekError) as error:

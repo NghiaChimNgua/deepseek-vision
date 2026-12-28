@@ -294,8 +294,8 @@ def _read(text: str, run: re.Match) -> Number | None:
     if _CHANGES_VALUE.match(line, after.end()):
         return None
     bracketed = bool(before["open"])
-    if bracketed != bool(after["close"]) or (bracketed and signs):
-        return None
+    if bracketed != bool(after["close"]) or (bracketed and (signs or after["percent"])):
+        return None  # "Tax (8%)" is a rate, not a negative
 
     value, places = Decimal(run[0].replace(",", "")), len(plain[1] or "")
     if after["percent"]:

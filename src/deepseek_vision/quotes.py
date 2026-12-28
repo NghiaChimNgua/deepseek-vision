@@ -56,7 +56,9 @@ def _skip_one_linebreak(tokens: list[tuple[str, int, int]], idx: int) -> int | N
     return j
 
 
-def _normalize_with_spans(text: str) -> tuple[str, list[tuple[int, int]]]:
+def _normalize_with_spans(
+    text: str, keep_eol_hyphens: bool = False
+) -> tuple[str, list[tuple[int, int]]]:
     """Normalize text while mapping every output character back to original (start, end) spans."""
     if not text:
         return "", []
@@ -92,6 +94,8 @@ def _normalize_with_spans(text: str) -> tuple[str, list[tuple[int, int]]]:
         if ch in _EOL_HYPHENS and dehyphenated and dehyphenated[-1][0].isalpha():
             after_lb = _skip_one_linebreak(nfkc_tokens, i + 1)
             if after_lb is not None and after_lb < m and nfkc_tokens[after_lb][0].isalpha():
+                if keep_eol_hyphens:
+                    dehyphenated.append((ch, start, end))
                 i = after_lb
                 continue
 
@@ -193,9 +197,28 @@ def _has_valid_boundaries(text: str, start: int, end: int) -> bool:
 def _find_matches_on_page(
     norm_quote: str, page_num: int, page_text: str
 ) -> list[dict[str, int]]:
-    norm_text, spans = _normalize_with_spans(page_text)
-    if not norm_text:
-        return []
+    # A line-end hyphen may be a word break ("agree-/ment") or part of the word ("long-/term").
+    matches = _find_matches(norm_quote, page_num, *_normalize_with_spans(page_text))
+    if not matches and "-" in norm_quote:
+        kept = _normalize_with_spans(page_text, keep_eol_hyphens=True)
+        matches = _find_matches(norm_quote, page_num, *kept)
+    return matches
+
+
+def _is_kept_eol_hyphen(
+    norm_text: str, spans: list[tuple[int, int]], idx: int
+) -> bool:
+    """A hyphen whose line break was skipped leaves a gap before the next character's span."""
+    return (
+        0 <= idx < len(spans) - 1
+        and norm_text[idx] == "-"
+        and spans[idx][1] < spans[idx + 1][0]
+    )
+
+
+def _find_matches(
+    norm_quote: str, page_num: int, norm_text: str, spans: list[tuple[int, int]]
+) -> list[dict[str, int]]:
 
     matches: list[dict[str, int]] = []
     q_len = len(norm_quote)
@@ -205,7 +228,11 @@ def _find_matches_on_page(
         if idx == -1:
             break
         end_idx = idx + q_len
-        if _has_valid_boundaries(norm_text, idx, end_idx):
+        if (
+            _has_valid_boundaries(norm_text, idx, end_idx)
+            and not _is_kept_eol_hyphen(norm_text, spans, idx - 1)
+            and not _is_kept_eol_hyphen(norm_text, spans, end_idx)
+        ):
             orig_start = spans[idx][0]
             orig_end = spans[end_idx - 1][1]
             matches.append({"page": page_num, "start": orig_start, "end": orig_end})

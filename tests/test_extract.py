@@ -76,7 +76,6 @@ def calculation(operation="sum", operands=(WIDGETS, FREIGHT), result=TOTAL, **ex
         ("$(1,234)", "-1234", 0),
         ("10%", "0.10", 2),
         ("7.5 %", "0.075", 3),
-        ("(5%)", "-0.05", 2),
         ("10 kg", "10", 0),
         ("Subtotal.....100.00", "100.00", 2),
         ("Total:100", "100", 0),
@@ -119,6 +118,7 @@ def test_parse_number(text, value, places):
         ".5",
         "5 bps",
         "(5)%",
+        "Sales Tax (8%)",  # a rate in brackets is not negative
         "5 percent",
         "5 hundred",
         "5 dozen",

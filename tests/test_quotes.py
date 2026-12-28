@@ -260,3 +260,20 @@ def test_verify_quote_against_extracted_fixture_pdfs(tmp_path: Path) -> None:
     _, con_pages = extract_pages(con)
     assert verify_quote("within 30 days of the invoice date (Net 30)", con_pages, page=1)["status"] == "verified"
     assert verify_quote("payable on Net 45 terms", con_pages, page=2)["status"] == "verified"
+
+
+@pytest.mark.parametrize(
+    ("quote", "status"),
+    [
+        ("a long-term plan", "verified"),
+        ("a longterm plan", "verified"),
+        ("a well-known, long", "not_found"),
+        ("term plan-B", "not_found"),
+    ],
+)
+def test_eol_hyphen_may_belong_to_the_word(quote: str, status: str) -> None:
+    page = "a well-known, long-\nterm plan-B, a long-\r\nterm plan"
+    result = verify_quote(quote, {1: page}, 1)
+    assert result["status"] == status
+    for match in result["matches"]:
+        assert page[match["start"] : match["end"]] == "a long-\r\nterm plan"
