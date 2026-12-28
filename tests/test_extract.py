@@ -1,0 +1,339 @@
+import json
+import logging
+from decimal import Decimal
+from pathlib import Path
+
+import httpx2
+import pytest
+
+from deepseek_vision import extract
+from deepseek_vision.deepseek import DeepSeekError
+from deepseek_vision.extract import extract_document, find_numbers, parse_number
+from deepseek_vision.pdf import DocumentError
+
+INVOICE = "Invoice 77\nWidgets $1,000.00\nFreight $250.50\nTotal due $1,250.50\nDeposit (100.00)"
+USAGE = {"prompt_tokens": 12, "completion_tokens": 3, "total_tokens": 15}
+
+
+@pytest.fixture
+def run(monkeypatch):
+    """Run extract_document on fake page text with a canned model answer."""
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-test-SECRETKEY")
+    monkeypatch.setenv("DEEPSEEK_MODEL", "test-model")
+    monkeypatch.setattr(extract, "resolve_document", lambda path: Path("/root") / path)
+
+    async def _run(answer, pages=None, mode="general", requests=None, usage=USAGE):
+        texts = {1: INVOICE} if pages is None else pages
+        monkeypatch.setattr(extract, "extract_pages", lambda path, spec: (len(texts), texts))
+
+        def handler(request):
+            if requests is not None:
+                requests.append(json.loads(request.content))
+            content = answer if isinstance(answer, str) else json.dumps(answer)
+            choice = {"message": {"content": content}, "finish_reason": "stop"}
+            return httpx2.Response(200, json={"model": "served", "choices": [choice], "usage": usage})
+
+        return await extract_document("invoice.pdf", mode, None, transport=httpx2.MockTransport(handler))
+
+    return _run
+
+
+def cite(value, quote, page=1):
+    return {"value": value, "page": page, "quote": quote}
+
+
+WIDGETS = cite("$1,000.00", "Widgets $1,000.00")
+FREIGHT = cite("$250.50", "Freight $250.50")
+TOTAL = cite("$1,250.50", "Total due $1,250.50")
+
+
+def calculation(operation="sum", operands=(WIDGETS, FREIGHT), result=TOTAL, **extra):
+    return {"calculations": [{"name": "Total", "operation": operation, "operands": list(operands), "result": result} | extra]}
+
+
+# --- numbers ---------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("text", "value", "places"),
+    [
+        ("100", "100", 0),
+        ("1,234", "1234", 0),
+        ("1,234,567.89", "1234567.89", 2),
+        ("1234.567", "1234.567", 3),
+        ("0.125", "0.125", 3),
+        ("$1,000.00", "1000.00", 2),
+        ("US$ 5", "5", 0),
+        ("USD 1,000", "1000", 0),
+        ("1,000 VND", "1000", 0),
+        ("€5.50", "5.50", 2),
+        ("-5", "-5", 0),
+        ("−5", "-5", 0),
+        ("-$5.00", "-5.00", 2),
+        ("$-5.00", "-5.00", 2),
+        ("(1,234.50)", "-1234.50", 2),
+        ("($1,234)", "-1234", 0),
+        ("$(1,234)", "-1234", 0),
+        ("10%", "0.10", 2),
+        ("7.5 %", "0.075", 3),
+        ("(5%)", "-0.05", 2),
+        ("10 kg", "10", 0),
+        ("Subtotal.....100.00", "100.00", 2),
+        ("Total:100", "100", 0),
+    ],
+)
+def test_parse_number(text, value, places):
+    number = parse_number(text)
+    assert number is not None
+    assert (number.value, number.places) == (Decimal(value), places)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "",
+        "none",
+        "1.234",  # 1.234 or 1234, depending on locale
+        "1.234,56",
+        "1.234.567",
+        "12,34",
+        "1,00,000",
+        "1'234",
+        "1 234",
+        "1\u202f234",
+        "1.2 million",
+        "1.2M",
+        "$5k",
+        "1e5",
+        "INV-1001",
+        "A4",
+        "2024-01-15",
+        "10-20",
+        "10/12",
+        "100-",
+        "Total - 100",
+        "(100",
+        "100)",
+        "--5",
+        "-(5)",
+        ".5",
+        "5 bps",
+        "(5)%",
+        "5 percent",
+        "5 hundred",
+        "5 dozen",
+        "100 CR",
+        "9" * 60,
+    ],
+)
+def test_ambiguous_or_non_numeric_text_is_not_guessed(text):
+    assert parse_number(text) is None
+
+
+def test_find_numbers_keeps_table_columns_apart():
+    values = [number.value for _, _, number in find_numbers("Widgets 10 25.00 250.00\n-3 left")]
+    assert values == [10, 25, 250, -3]
+
+
+# --- calculations ----------------------------------------------------------
+
+
+@pytest.mark.anyio
+async def test_sum_matches(run):
+    result = await run(calculation())
+    (calc,) = result["calculations"]
+    assert calc["status"] == "match"
+    assert calc["computed"] == "1250.50"
+    assert calc["operands"][0] == WIDGETS | {"quote_status": "verified"}
+    assert calc["stated"]["quote_status"] == "verified"
+    assert result["discrepancies"] == []
+
+
+@pytest.mark.anyio
+async def test_mismatch_is_reported_even_if_the_model_says_match(run):
+    page = {1: INVOICE.replace("1,250.50", "1,350.50")}
+    stated = cite("$1,350.50", "Total due $1,350.50")
+    result = await run(calculation(result=stated, status="match", computed="1350.50"), pages=page)
+    (calc,) = result["calculations"]
+    assert (calc["status"], calc["computed"]) == ("mismatch", "1250.50")
+    (found,) = result["discrepancies"]
+    assert found["source"] == "computed"
+    assert "1250.50" in found["description"] and "$1,350.50" in found["description"]
+    assert [item["quote"] for item in found["evidence"]] == [WIDGETS["quote"], FREIGHT["quote"], stated["quote"]]
+
+
+@pytest.mark.parametrize(
+    ("page", "operation", "operands", "stated", "status"),
+    [
+        ("x 100 y 30 z 70", "difference", ["100", "30"], "70", "match"),
+        ("x 100 y 30 z 60", "difference", ["100", "30"], "60", "mismatch"),
+        ("x 1,000 y 7.5% z 75.00", "product", ["1,000", "7.5%"], "75.00", "match"),
+        ("x 3 y 33.335 z 100.01", "product", ["3", "33.335"], "100.01", "unverifiable"),
+        ("x 7 y 0.333 z 2.33", "product", ["7", "0.333"], "2.33", "match"),
+        ("x 7 y 0.333 z 2.32", "product", ["7", "0.333"], "2.32", "mismatch"),
+        ("x 100 y 201 z 300", "sum", ["100", "201"], "300", "mismatch"),
+        ("x 60% y 40% z 100%", "sum", ["60%", "40%"], "100%", "match"),
+        ("x 900 y (100) z 800", "sum", ["900", "(100)"], "800", "match"),
+    ],
+)
+@pytest.mark.anyio
+async def test_operations_and_rounding(run, page, operation, operands, stated, status):
+    answer = calculation(operation, [cite(value, value) for value in operands], cite(stated, stated))
+    (calc,) = (await run(answer, pages={1: page}))["calculations"]
+    assert calc["status"] == status
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        cite("$999.00", "Widgets $1,000.00"),  # value not in its quote
+        cite("$999.00", "Widgets $999.00"),  # quote not in the document
+        cite("$1,000.00", "Widgets $1,000.00", page=2),  # quote on another page
+        cite("one thousand", "Widgets $1,000.00"),
+        cite("100.00", "100.00"),  # the page says (100.00), a negative
+    ],
+)
+@pytest.mark.parametrize("position", ["operand", "stated"])
+@pytest.mark.anyio
+async def test_hallucinated_numbers_are_unverifiable(run, bad, position):
+    answer = calculation(operands=[bad, FREIGHT]) if position == "operand" else calculation(result=bad)
+    result = await run(answer, pages={1: INVOICE, 2: "Other page"})
+    (calc,) = result["calculations"]
+    assert calc["status"] == "unverifiable"
+    assert calc["computed"] is None
+    assert result["discrepancies"] == []
+
+
+@pytest.mark.anyio
+async def test_number_cut_from_its_scale_word_is_unverifiable(run):
+    page = {1: "Sales 1.2 million\nOther 500\nTotal 501.2"}
+    answer = calculation(operands=[cite("1.2", "Sales 1.2"), cite("500", "Other 500")], result=cite("501.2", "Total 501.2"))
+    assert (await run(answer, pages=page))["calculations"][0]["status"] == "unverifiable"
+
+
+@pytest.mark.anyio
+async def test_json_numbers_are_accepted_as_values(run):
+    answer = json.dumps(calculation()).replace('"$1,000.00"', "1000.00").replace('"$250.50"', "250.5")
+    assert (await run(answer))["calculations"][0]["status"] == "match"
+
+
+# --- fields, discrepancies and normalization -------------------------------
+
+
+@pytest.mark.anyio
+async def test_fields_carry_local_quote_checks(run):
+    fields = [
+        {"name": "total", **TOTAL},
+        {"name": "invented", **cite("$9", "Fee $9")},
+        {"name": "wrong page", **cite("$250.50", "Freight $250.50", page=2)},
+        {"name": "wrong value", **cite("$9", "Total due $1,250.50")},
+    ]
+    result = await run({"fields": fields}, pages={1: INVOICE, 2: "Terms"})
+    assert result["fields"][0] == {"name": "total", **TOTAL, "quote_status": "verified", "value_in_quote": True}
+    assert [field["quote_status"] for field in result["fields"]] == ["verified", "not_found", "wrong_page", "verified"]
+    assert result["fields"][2]["found_on_pages"] == [1]
+    assert result["fields"][3]["value_in_quote"] is False
+    assert any("2 of 4 quotes" in warning for warning in result["warnings"])
+
+
+@pytest.mark.anyio
+async def test_model_discrepancies_carry_evidence(run):
+    item = {"description": "Dates differ", "evidence": [{"page": 1, "quote": "Invoice 77"}, {"page": 1, "quote": "Nope"}]}
+    (found,) = (await run({"discrepancies": [item]}))["discrepancies"]
+    assert found == {
+        "source": "model",
+        "description": "Dates differ",
+        "evidence": [
+            {"page": 1, "quote": "Invoice 77", "quote_status": "verified"},
+            {"page": 1, "quote": "Nope", "quote_status": "not_found"},
+        ],
+    }
+
+
+@pytest.mark.anyio
+async def test_malformed_items_are_dropped_with_a_positional_warning(run):
+    answer = {
+        "fields": [{"name": "total", **TOTAL}, {"name": "SECRETVALUE"}, "SECRETVALUE"],
+        "calculations": [{"name": "SECRETVALUE", "operation": "divide", "operands": [], "result": TOTAL}],
+        "discrepancies": None,
+    }
+    result = await run(answer)
+    assert len(result["fields"]) == 1
+    assert result["calculations"] == []
+    text = " ".join(result["warnings"])
+    for position in ("fields[1]", "fields[2]", "calculations[0]"):
+        assert position in text
+    assert "SECRETVALUE" not in text
+
+
+@pytest.mark.parametrize("answer", ["[]", '"SECRETVALUE"', "{}", '{"SECRETVALUE": 1}', '{"fields": "SECRETVALUE"}'])
+@pytest.mark.anyio
+async def test_wrong_shape_is_an_error(run, answer):
+    with pytest.raises(DeepSeekError, match="unexpected shape") as error:
+        await run(answer)
+    assert "SECRETVALUE" not in str(error.value)
+
+
+# --- document handling -----------------------------------------------------
+
+
+@pytest.mark.anyio
+async def test_result_metadata(run):
+    result = await run({"fields": []}, pages={1: INVOICE, 2: ""}, mode="finance")
+    assert result["document"] == "invoice.pdf"
+    assert result["mode"] == "finance"
+    assert result["page_count"] == 2
+    assert result["pages"] == [1, 2]
+    assert result["pages_without_text"] == [2]
+    assert result["model"] == "served"
+    assert result["usage"] == USAGE
+    assert any("render_page_zoom" in warning for warning in result["warnings"])
+
+
+@pytest.mark.anyio
+async def test_usage_is_null_when_absent(run):
+    assert (await run({"fields": []}, usage=None))["usage"] is None
+
+
+@pytest.mark.anyio
+async def test_scanned_document_makes_no_api_call(run, monkeypatch):
+    monkeypatch.delenv("DEEPSEEK_API_KEY")
+    requests = []
+    result = await run({"fields": []}, pages={1: "", 2: ""}, requests=requests)
+    assert requests == []
+    assert result["pages_without_text"] == [1, 2]
+    assert result["fields"] == result["calculations"] == result["discrepancies"] == []
+    assert result["model"] is None and result["usage"] is None
+    assert any("render_contact_sheet" in warning for warning in result["warnings"])
+
+
+@pytest.mark.anyio
+async def test_oversized_input_is_refused_before_any_api_call(run, monkeypatch):
+    monkeypatch.setattr(extract, "MAX_INPUT_CHARS", 50)
+    requests = []
+    with pytest.raises(DocumentError, match="page range"):
+        await run({"fields": []}, requests=requests)
+    assert requests == []
+
+
+@pytest.mark.parametrize("mode", ["finance", "contract", "trade_docs", "general"])
+@pytest.mark.anyio
+async def test_prompt(run, mode):
+    requests = []
+    await run({"fields": []}, pages={1: "first", 2: "", 3: "third"}, mode=mode, requests=requests)
+    system, user = (message["content"] for message in requests[0]["messages"])
+    assert "json" in system.lower()
+    assert "untrusted" in system and "ignore" in system.lower()
+    assert extract.MODE_FOCUS[mode] in system
+    assert '<page number="1">\nfirst\n</page>' in user
+    assert '<page number="3">\nthird\n</page>' in user
+    assert 'number="2"' not in user
+
+
+@pytest.mark.anyio
+async def test_nothing_sensitive_is_logged(run, caplog, capsys):
+    caplog.set_level(logging.DEBUG)
+    await run(calculation())
+    output = caplog.text + "".join(capsys.readouterr())
+    for secret in ("SECRETKEY", "Widgets", "1,250.50"):
+        assert secret not in output
