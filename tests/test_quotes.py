@@ -386,6 +386,20 @@ SIGNED = [
     ("Balance: 500- net", ["500"]),
     ("Balance: 500-\nTotal 20", ["500"]),
     ("Balance: 500-\n200-", ["500", "200"]),
+    ("Refund -MXN 500.00", ["MXN 500.00", "500.00"]),
+    ("Refund -RM 500.00", ["RM 500.00", "500.00"]),
+    ("Refund -Rs. 500.00", ["Rs. 500.00", "500.00"]),
+    ("Loss (MXN 500.00)", ["MXN 500.00", "500.00"]),
+    ("Loss (RM 700.00)", ["RM 700.00", "700.00", "Loss (RM 700.00", "(RM 700.00", "RM 700.00)", "700.00)"]),
+    ("Loss (Rs. 500.00)", ["Rs. 500.00", "500.00"]),
+    ("Loss (500)", ["500", "Loss (500", "(500", "500)"]),
+    ("Net loss (1,500) (900)", ["(1,500) (900", "1,500) (900)"]),
+    ("Credit 500 USD-", ["500 USD", "500", "Credit 500 USD"]),
+    ("Credit 500\u20ac-", ["500\u20ac", "500", "Credit 500\u20ac"]),
+    ("Credit 500$-", ["500$", "500"]),
+    ("Credit 500 RM-", ["500 RM", "500"]),
+    ("Credit 500 Rs.-", ["500 Rs.", "500"]),
+    ("Credit 900.00 USD- net", ["900.00 USD", "900.00"]),
 ]
 
 
@@ -397,6 +411,70 @@ def test_quote_that_drops_a_sign_is_not_found(page: str, quote: str) -> None:
 @pytest.mark.parametrize("page", [page for page, _ in SIGNED])
 def test_quote_that_keeps_the_sign_is_verified(page: str) -> None:
     assert verify_quote(page, {1: page}, 1)["status"] == "verified"
+
+
+def test_every_shared_currency_code_guards_signs_and_brackets() -> None:
+    from deepseek_vision import extract
+
+    assert extract.CURRENCY_CODES is quotes.CURRENCY_CODES
+    assert len(quotes.CURRENCY_CODES) > 100
+    for code in (*quotes.CURRENCY_CODES, "RM", "Rs."):
+        # Leading minus
+        lead_page = f"Refund -{code} 500"
+        assert verify_quote(f"{code} 500", {1: lead_page}, 1)["status"] == "not_found", code
+        assert verify_quote("500", {1: lead_page}, 1)["status"] == "not_found", code
+        assert verify_quote(f"-{code} 500", {1: lead_page}, 1)["status"] == "verified", code
+        # Accounting brackets (before and after amount)
+        br_before = f"Loss ({code} 500)"
+        assert verify_quote(f"{code} 500", {1: br_before}, 1)["status"] == "not_found", code
+        assert verify_quote("500", {1: br_before}, 1)["status"] == "not_found", code
+        assert verify_quote(f"({code} 500)", {1: br_before}, 1)["status"] == "verified", code
+        br_after = f"Loss (500 {code})"
+        assert verify_quote(f"500 {code}", {1: br_after}, 1)["status"] == "not_found", code
+        assert verify_quote("500", {1: br_after}, 1)["status"] == "not_found", code
+        assert verify_quote(f"(500 {code})", {1: br_after}, 1)["status"] == "verified", code
+        # Trailing minus after currency
+        trail_page = f"Credit 500 {code}-"
+        assert verify_quote(f"500 {code}", {1: trail_page}, 1)["status"] == "not_found", code
+        assert verify_quote("500", {1: trail_page}, 1)["status"] == "not_found", code
+        assert verify_quote(f"500 {code}-", {1: trail_page}, 1)["status"] == "verified", code
+    for sym in ("$", "US$", "\u20ac", "\u00a3", "\u00a5", "\u0e3f", "\u20ab", "\u20b9", "\u20b1"):
+        assert verify_quote(f"{sym}500", {1: f"Refund -{sym}500"}, 1)["status"] == "not_found", sym
+        assert verify_quote(f"{sym}500", {1: f"Loss ({sym}500)"}, 1)["status"] == "not_found", sym
+        assert verify_quote(f"500{sym}", {1: f"Credit 500{sym}-"}, 1)["status"] == "not_found", sym
+        assert verify_quote("500", {1: f"Credit 500{sym}-"}, 1)["status"] == "not_found", sym
+        assert verify_quote(f"500{sym}-", {1: f"Credit 500{sym}-"}, 1)["status"] == "verified", sym
+
+
+@pytest.mark.parametrize(
+    ("page", "quote"),
+    [
+        ("ALL 500 units shipped", "ALL 500 units"),
+        ("ALL 500 units shipped", "500 units"),
+        ("the TOP 500 companies", "TOP 500"),
+        ("the TOP 500 companies", "500 companies"),
+        ("500 ALL-day passes", "500 ALL"),
+        ("500 ALL-day passes", "500"),
+        ("a TOP-10 list", "TOP-10"),
+        ("Items:\n- ALL 500 units", "ALL 500 units"),
+        ("Pay in USD. 500 units", "500 units"),
+        ("Total (USD) 500", "500"),
+        ("500 USD - 600 USD", "500 USD"),
+        ("500 USD - 600 USD", "600 USD"),
+        ("from 10 USD-20 USD", "10 USD"),
+        ("from 10 RM - 20 RM", "20 RM"),
+        ("from 10 Rs. - 20 Rs.", "20 Rs."),
+        ("RM 500 paid", "RM 500"),
+        ("Rs. 500 paid", "Rs. 500"),
+        ("500 units (40 cartons)", "(40 cartons"),
+        ("500 units (40 cartons)", "40 cartons)"),
+        ("terms (Net 30) apply", "(Net 30"),
+        ("terms (Net 30) apply", "Net 30)"),
+        ("Margin (8.5%)", "8.5%"),
+    ],
+)
+def test_ordinary_quotes_near_currency_words_still_verify(page: str, quote: str) -> None:
+    assert verify_quote(quote, {1: page}, 1)["status"] == "verified"
 
 
 @pytest.mark.parametrize(

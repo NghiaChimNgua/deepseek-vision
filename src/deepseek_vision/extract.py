@@ -13,7 +13,7 @@ from pydantic import AfterValidator, BaseModel, ConfigDict, Field
 
 from .deepseek import DeepSeekError, complete_json
 from .pdf import DocumentError, extract_pages, resolve_document
-from .quotes import verify_quote
+from .quotes import CURRENCY_CODES, verify_quote
 
 Mode = Literal["finance", "contract", "trade_docs", "general"]
 
@@ -294,14 +294,7 @@ _CONTEXT = 200
 _LINE_BREAK = re.compile(r"\r\n|[\n\r\v\f\x85\u2028\u2029]")
 _DASHES = str.maketrans("‐‑‒−﹣－–―", "------——")
 
-_CODES = (
-    "(?:AED|AFN|ALL|AMD|ANG|AOA|ARS|AUD|AWG|AZN|BAM|BBD|BDT|BGN|BHD|BIF|BMD|BND|BOB|BRL|BSD|BTN|BWP|BYN|BZD|CAD|CDF"
-    "|CHF|CLP|CNH|CNY|COP|CRC|CUP|CVE|CZK|DJF|DKK|DOP|DZD|EGP|ERN|ETB|EUR|FJD|FKP|GBP|GEL|GHS|GIP|GMD|GNF|GTQ|GYD"
-    "|HKD|HNL|HTG|HUF|IDR|ILS|INR|IQD|IRR|ISK|JMD|JOD|JPY|KES|KGS|KHR|KMF|KPW|KRW|KWD|KYD|KZT|LAK|LBP|LKR|LRD|LSL"
-    "|LYD|MAD|MDL|MGA|MKD|MMK|MNT|MOP|MRU|MUR|MVR|MWK|MXN|MYR|MZN|NAD|NGN|NIO|NOK|NPR|NZD|OMR|PAB|PEN|PGK|PHP|PKR"
-    "|PLN|PYG|QAR|RMB|RON|RSD|RUB|RWF|SAR|SBD|SCR|SDG|SEK|SGD|SHP|SLE|SOS|SRD|SSP|STN|SVC|SYP|SZL|THB|TJS|TMT|TND"
-    "|TOP|TRY|TTD|TWD|TZS|UAH|UGX|USD|UYU|UZS|VED|VES|VND|VNĐ|VUV|WST|XAF|XCD|XOF|XPF|YER|ZAR|ZMW|ZWG)"
-)
+_CODES = "(?:" + "|".join(CURRENCY_CODES) + ")"
 _SIGNS = "$£¥฿\u20a0-\u20cf"
 _BEFORE = re.compile(
     rf"(?P<sign>[-+] ?)?(?P<currency>(?:[A-Z]{{0,3}}[{_SIGNS}]|\b{_CODES}) ?)?(?P<open>\( ?)?"

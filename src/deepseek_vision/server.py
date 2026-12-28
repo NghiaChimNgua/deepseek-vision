@@ -108,7 +108,9 @@ def verify_quotes(path: str, quotes: list[Quote]) -> dict[str, Any]:
     Matching ignores differences in whitespace, quote marks, dashes and line-end hyphenation, but never in words or
     digits. Status is verified, wrong_page (found on another page), not_found or no_text (nothing to search).
     Verified means the words are on the page, not that a "not" or "except" just outside the quote was kept.
-    A quote that leaves out the minus sign or accounting brackets of its amount is not_found.
+    A quote that leaves out a leading or trailing minus sign or accounting brackets of its amount is usually
+    not_found (exceptions include bracketed rates like "(8%)", plain counts like "thirty (30) days", ranges,
+    and list bullets like "- 500 units").
 
     path: PDF path, absolute or relative to the document root.
     quotes: list of {"quote": text, "page": optional page number}. At most 2,000 characters each, from one page.
