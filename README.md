@@ -111,7 +111,13 @@ Returns one page as a PNG, at 72 to 400 dpi. Example: `{"path": "scan.pdf", "pag
 ## Limitations
 
 - No OCR. Scanned pages have no text to extract or verify; use the render tools.
-- A verified quote proves that the text is on the page, not that DeepSeek understood it or found everything.
+- A verified quote proves that the words are on the page. It does not prove that DeepSeek understood them, found everything, or kept a governing "not" or "except" just outside the quote. Text that is invisible on the page also counts.
+- Field names and descriptions come from DeepSeek unchecked.
+- Each call reads one PDF. To compare related documents, such as an invoice and its packing list, merge them into one PDF first.
+- A quote cannot cross a page break, and `verify_quotes` accepts at most 2,000 characters per quote.
+- Two-column pages can be read in mixed order, which breaks quotes that span lines. Check them with `render_page_zoom`.
+- A quote that leaves out the minus sign or accounting brackets of its amount is `not_found`: quote `($500.00)`, not `$500.00`.
+- Rendering stops after 20 seconds per call. PDFium cannot be interrupted inside an embedded form object, so a hostile PDF can still take longer and hold up the other tools.
 - A `match` covers only the numbers the model cited. A missing line item can cause a false `mismatch`.
 - Numbers use `1,234.56` notation. Ambiguous forms such as `1.234`, `1.234,56`, `1 234`, `1.2 million` and a bracketed rate like `(8%)` are reported as `unverifiable`.
 - If a PDF's text layer stores a superscript as an ordinary digit, `10²` reads as `102`. Check such values with `render_page_zoom`.

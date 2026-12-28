@@ -8,9 +8,11 @@ import os
 import re
 import stat
 import threading
+import time
 from pathlib import Path
 
 import pypdfium2 as pdfium
+import pypdfium2.raw as pdfium_c
 from PIL import Image, ImageDraw, ImageFont
 
 ROOT_ENV_VAR = "DEEPSEEK_VISION_ROOT"
@@ -23,6 +25,10 @@ MAX_CONTACT_SHEET_PAGES = 20
 # US Letter and A4 at 400 DPI (~15.0-15.5 MP) stay uncapped.
 MAX_RENDER_PIXELS = 16_000_000
 MAX_RENDER_DIM = 8192
+
+# A tiny file can hold a page that takes hours to draw. This is the total for one tool call.
+# shortcut: PDFium does not pause inside a form XObject; render in a killable subprocess if that matters.
+RENDER_SECONDS = 20
 
 _THUMB_MAX_W = 360
 _THUMB_MAX_H = 460
@@ -188,10 +194,26 @@ def _bound_scale(
     return max(scale, 1.0 / max(width_pts, height_pts))
 
 
-def _render_pdf_page_to_pil(pdf_page: pdfium.PdfPage, scale: float) -> Image.Image:
-    """Render one open PDFium page to an independent PIL Image (lock held)."""
-    bitmap = pdf_page.render(scale=scale)
+def _render_pdf_page_to_pil(pdf_page: pdfium.PdfPage, scale: float, end: float) -> Image.Image:
+    """Render one open PDFium page to an independent PIL Image (lock held).
+
+    Same output as ``PdfPage.render``, but gives up when ``time.monotonic()`` passes ``end``.
+    """
+    pause = pdfium_c.IFSDK_PAUSE(version=1)
+    pause.NeedToPauseNow = type(pause.NeedToPauseNow)(lambda _: time.monotonic() > end)
+
+    width, height = (math.ceil(size * scale) for size in pdf_page.get_size())
+    bitmap = pdfium.PdfBitmap.new_native(width, height, pdfium_c.FPDFBitmap_BGR)
     try:
+        bitmap.fill_rect((255, 255, 255, 255), 0, 0, width, height)
+        status = pdfium_c.FPDF_RenderPageBitmap_Start(
+            bitmap, pdf_page, 0, 0, width, height, 0, pdfium_c.FPDF_ANNOT, pause
+        )
+        pdfium_c.FPDF_RenderPage_Close(pdf_page)
+        if status == pdfium_c.FPDF_RENDER_TOBECONTINUED:
+            raise DocumentError(f"Rendering took too long and was stopped after {RENDER_SECONDS} seconds.")
+        if status != pdfium_c.FPDF_RENDER_DONE:
+            raise DocumentError("Failed to render PDF page.")
         return bitmap.to_pil().copy()
     finally:
         bitmap.close()
@@ -234,6 +256,7 @@ def render_contact_sheet(path: Path, pages: str | None = None) -> tuple[bytes, l
     thumbnails: list[tuple[int, Image.Image]] = []
 
     with _PDFIUM_LOCK:
+        end = time.monotonic() + RENDER_SECONDS
         doc = _open_pdf(path)
         try:
             total = len(doc)
@@ -260,7 +283,7 @@ def render_contact_sheet(path: Path, pages: str | None = None) -> tuple[bytes, l
                         max_dim=max(_THUMB_MAX_W, _THUMB_MAX_H),
                         max_pixels=_THUMB_MAX_W * _THUMB_MAX_H,
                     )
-                    thumb = _render_pdf_page_to_pil(pdf_page, scale)
+                    thumb = _render_pdf_page_to_pil(pdf_page, scale, end)
                     if thumb.width > _THUMB_MAX_W or thumb.height > _THUMB_MAX_H:
                         thumb.thumbnail((_THUMB_MAX_W, _THUMB_MAX_H))
                 finally:
@@ -312,6 +335,7 @@ def render_page(path: Path, page: int, dpi: int = 200) -> bytes:
         raise DocumentError("Page number must be a positive integer.")
 
     with _PDFIUM_LOCK:
+        end = time.monotonic() + RENDER_SECONDS
         doc = _open_pdf(path)
         try:
             total = len(doc)
@@ -329,7 +353,7 @@ def render_page(path: Path, page: int, dpi: int = 200) -> bytes:
                     max_dim=MAX_RENDER_DIM,
                     max_pixels=MAX_RENDER_PIXELS,
                 )
-                pil_image = _render_pdf_page_to_pil(pdf_page, scale)
+                pil_image = _render_pdf_page_to_pil(pdf_page, scale, end)
             finally:
                 pdf_page.close()
         except DocumentError:

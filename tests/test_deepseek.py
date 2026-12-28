@@ -195,3 +195,26 @@ async def test_unexpected_envelope(configured, body):
     with pytest.raises(DeepSeekError, match="unexpected response") as error:
         await call(httpx2.Response(200, content=body))
     assert "RAWBODY" not in str(error.value)
+
+
+@pytest.mark.parametrize("number", ["1e3000000", "-1e3000000", "1e-3000000", "0e3000000", "1.5E+999999999"])
+async def test_extreme_exponent_is_refused(configured, number):
+    # Converting such a number to an integer would write out every digit.
+    with pytest.raises(DeepSeekError, match="invalid JSON"):
+        await call(reply('{"fields": [{"page": %s}]}' % number))
+
+
+async def test_ordinary_exponents_are_accepted(configured):
+    completion = await call(reply('{"a": 1.5e3, "b": 2E-2}'))
+    assert completion.content == {"a": 1500, "b": Decimal("0.02")}
+
+
+async def test_usage_keeps_only_finite_numbers(configured):
+    body = """{"choices": [{"message": {"content": "{}"}, "finish_reason": "stop"}], "model": "\\ud800", "usage":
+        {"total_tokens": 9, "cost": 0.5, "details": {"cached": 3, "note": "x", "bad": NaN}, "nan": NaN, "inf": Infinity,
+         "text": "x", "list": [1], "flag": true, "none": null, "\\ud800": 1, "deep": %s}}"""
+    completion = await call(httpx2.Response(200, content=(body % ('{"a": ' * 500 + "1" + "}" * 500)).encode()))
+    deep = completion.usage.pop("deep")
+    assert completion.usage == {"total_tokens": 9, "cost": 0.5, "details": {"cached": 3}}
+    assert len(json.dumps(deep)) < 100
+    assert completion.model == "any-model-name"

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from pathlib import Path
 
 import pytest
@@ -67,10 +68,11 @@ def test_verify_quote_all_statuses() -> None:
         "matches": [],
     }
 
-    # no_text when claimed page is absent from dict and not found elsewhere
-    res_no_text_missing_page = verify_quote("nonexistent phrase", pages, page=99)
-    assert res_no_text_missing_page["status"] == "no_text"
-    assert res_no_text_missing_page["matches"] == []
+    # not_found, not no_text, when the claimed page is not one of the given pages
+    for missing_page in (99, 0, -1):
+        res_missing_page = verify_quote("nonexistent phrase", pages, page=missing_page)
+        assert res_missing_page["status"] == "not_found"
+        assert res_missing_page["matches"] == []
 
     # no_text when all pages are empty (or pages dict is empty) and no page claimed
     assert verify_quote("anything", {1: "", 2: "   \n\t"})["status"] == "no_text"
@@ -300,7 +302,6 @@ def test_several_line_end_hyphens_of_mixed_kinds(quote: str) -> None:
         ("a well-known term", "a wellknown term"),
         ("a wellknown term", "a well-known term"),
         ("from 10-\n20 people", "1020"),
-        ("from 10-\n20 people", "10-20"),
         ("sign this agree-\nment", "this agree"),
         ("sign this agree-\nment", "ment"),
     ],
@@ -357,3 +358,124 @@ def test_ordinary_line_break_is_only_whitespace() -> None:
     assert verify_quote("any invoice remaining", {1: page}, 1)["status"] == "verified"
     assert verify_quote("any invoice-remaining", {1: page}, 1)["status"] == "not_found"
     assert verify_quote("any invoiceremaining", {1: page}, 1)["status"] == "not_found"
+
+
+# A sign belongs to its amount: a quote that starts or ends inside a signed amount must not verify.
+SIGNED = [
+    ("Net Loss: ($500.00)", ["$500.00", "500.00"]),
+    ("Net Loss: ( $ 500.00 )", ["$ 500.00", "500.00"]),
+    ("Net Loss: (USD 500)", ["USD 500", "500"]),
+    ("Net Loss (500 USD)", ["500 USD", "500"]),
+    ("Net loss (1,500) (900)", ["1,500", "900"]),
+    ("Loss (500)\nof which tax", ["500"]),
+    ("Balance: -\u20ab500", ["\u20ab500", "500"]),
+    ("Balance: -\u20b9500", ["\u20b9500", "500"]),
+    ("Balance: -USD 500", ["USD 500", "500"]),
+    ("Balance: -USD 500 net", ["USD 500 net"]),
+    ("Balance: USD -500", ["500"]),
+    ("Balance: USD-500", ["500"]),
+    ("Balance: -US$500", ["$500", "500"]),
+    ("Balance: \u2212 $ 500", ["$ 500", "500"]),
+    ("Balance: - 500", ["500"]),
+    ("Balance - 500", ["500"]),
+    ("Balance: - 500 units", ["500", "500 units"]),
+    ("- 500", ["500"]),
+    ("Balance 100\n- 500\nTotal", ["500"]),
+    ("Balance: + 500", ["500"]),
+    ("Balance: 500-", ["500", "Balance: 500"]),
+    ("Balance: 500- net", ["500"]),
+    ("Balance: 500-\nTotal 20", ["500"]),
+    ("Balance: 500-\n200-", ["500", "200"]),
+]
+
+
+@pytest.mark.parametrize(("page", "quote"), [(page, quote) for page, quotes_ in SIGNED for quote in quotes_])
+def test_quote_that_drops_a_sign_is_not_found(page: str, quote: str) -> None:
+    assert verify_quote(quote, {1: page}, 1)["status"] == "not_found"
+
+
+@pytest.mark.parametrize("page", [page for page, _ in SIGNED])
+def test_quote_that_keeps_the_sign_is_verified(page: str) -> None:
+    assert verify_quote(page, {1: page}, 1)["status"] == "verified"
+
+
+@pytest.mark.parametrize(
+    ("page", "quote"),
+    [
+        ("from 10 - 100 units", "100"),
+        ("from 10 - 100 units", "10"),
+        ("from 10-100 units", "100"),
+        ("from 10-100 units", "10"),
+        ("from $10 - $100 each", "$100"),
+        ("from 10% - 20% off", "20%"),
+        ("from 10 USD - 20 USD", "20 USD"),
+        ("Items:\n- 500 units\n- 20 boxes", "500 units"),
+        ("Items:\n- 500 units\n- 20 boxes", "20"),
+        ("Fees:\n- $500 per month", "$500"),
+        ("terms (Net 30) apply", "Net 30"),
+        ("terms (Net 30) apply", "30"),
+        ("500 units (40 cartons)", "40 cartons"),
+        ("500 units (40 cartons)", "40"),
+        ("within thirty (30) days", "30"),
+        ("Sales Tax (8%): $1,680.00", "8%"),
+        ("invoice CI-2026-4410", "4410"),
+        ("a 30-day period", "30"),
+        ("Total ($500.00) and $500.00", "$500.00"),
+    ],
+)
+def test_dashes_and_brackets_that_are_not_signs(page: str, quote: str) -> None:
+    result = verify_quote(quote, {1: page}, 1)
+    assert result["status"] == "verified"
+    assert [page[match["start"] : match["end"]] for match in result["matches"]] == [quote]
+
+
+@pytest.mark.parametrize(
+    ("page", "quote"),
+    [
+        ("a 30-\nday period", "30-day"),
+        ("a 30-\r\n  day period", "a 30-day period"),
+        ("a 30-\nday period", "30- day"),
+        ("a 30-\nday period", "30-\nday"),
+        ("the COVID-\n19 clause", "COVID-19"),
+        ("invoice CI-2026-\n4410", "CI-2026-4410"),
+        ("invoice CI-\n2026-4410", "CI-2026-4410"),
+        ("from 10-\n20 people", "10-20"),
+    ],
+)
+def test_line_end_hyphen_next_to_a_digit_is_kept(page: str, quote: str) -> None:
+    (match,) = verify_quote(quote, {1: page}, 1)["matches"]
+    assert "".join(page[match["start"] : match["end"]].split()) == "".join(quote.split())
+
+
+@pytest.mark.parametrize("quote", ["1020", "10 20", "30day", "30 day", "-20"])
+def test_line_end_hyphen_next_to_a_digit_is_never_dropped(quote: str) -> None:
+    assert verify_quote(quote, {1: "from 10-\n20 people in a 30-\nday period"}, 1)["status"] == "not_found"
+
+
+@pytest.mark.parametrize("char", ["\u200b", "\u200c", "\u200d", "\u2060", "\ufeff"])
+def test_zero_width_characters_are_ignored(char: str) -> None:
+    page = f"{char}The Sup{char}plier pays{char} within a 30-{char}\nday period"
+    (match,) = verify_quote("Supplier pays within a 30-day", {1: page}, 1)["matches"]
+    assert page[match["start"] : match["end"]] == page[page.index("Sup") : page.index(" period")]
+    assert verify_quote(f"The Supp{char}lier", {1: page}, 1)["status"] == "verified"
+    assert verify_quote("Sup", {1: page}, 1)["status"] == "not_found"
+    assert verify_quote(char, {1: page}, 1)["status"] == "not_found"
+
+
+def test_modifier_letter_apostrophe() -> None:
+    assert verify_quote("Supplier's fee", {1: "Supplier\u02bcs fee"}, 1)["status"] == "verified"
+
+
+@pytest.mark.parametrize(
+    ("page", "quote", "status"),
+    [
+        ("a" * 200_000, "a" * 100_000, "not_found"),
+        ("aa " * 60_000, "aa " * 30_000 + "b", "not_found"),
+        ("aa " * 60_000, "aa " * 30_000, "verified"),
+        ("short page", "lorem ipsum " * 10_000, "not_found"),
+    ],
+)
+def test_long_quotes_are_fast(page: str, quote: str, status: str) -> None:
+    started = time.perf_counter()
+    assert verify_quote(quote, {1: page}, 1)["status"] == status
+    assert time.perf_counter() - started < 5  # some of these once took minutes
