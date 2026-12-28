@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import io
-import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -429,57 +428,20 @@ def test_parse_pages_rejects_huge_numbers(spec: str) -> None:
 
 
 def test_extract_pages_restores_line_end_hyphens(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    pdf = tmp_path / "hyphens.pdf"
-    c = canvas.Canvas(str(pdf))
+    path = tmp_path / "hyphens.pdf"
+    c = canvas.Canvas(str(path))
     c.drawString(72, 700, "sign this agree-")
     c.drawString(72, 686, "ment on 10-")
     c.drawString(72, 672, "20 May")
     c.save()
     expected = "sign this agree-\r\nment on 10-\r\n20 May"
-    assert extract_pages(pdf)[1] == {1: expected}
+    assert extract_pages(path)[1] == {1: expected}
 
     # Some PDFium versions report U+0002 instead of U+FFFE.
     monkeypatch.setattr(
         "pypdfium2.PdfTextPage.get_text_range", lambda self: "sign this agree\x02ment on 10-\r\n20 May"
     )
-    assert extract_pages(pdf)[1] == {1: expected}
-
-
-def _slow_pdf(path: Path) -> Path:
-    """A tiny file whose page takes more than a minute to render: 200,000 page-size fills."""
-    page = canvas.Canvas(str(path), pageCompression=1)
-    page.addLiteral("0 0 600 700 re f\n" * 200_000)
-    page.showPage()
-    page.drawString(72, 700, "second page")
-    page.save()
-    return path
-
-
-def test_slow_render_stops_at_the_deadline_and_releases_the_lock(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    slow = _slow_pdf(tmp_path / "slow.pdf")
-    normal = make_finance_pdf(tmp_path / "normal.pdf")
-    monkeypatch.setattr(pdf, "RENDER_SECONDS", 0.3)
-    for render in (lambda: render_page(slow, 1, dpi=400), lambda: render_contact_sheet(slow)):
-        started = time.monotonic()
-        with pytest.raises(DocumentError, match="took too long"):
-            render()
-        assert time.monotonic() - started < 10
-        assert not pdf._PDFIUM_LOCK.locked()
-    monkeypatch.undo()
-    assert render_page(normal, 1).startswith(b"\x89PNG")
-    assert extract_pages(slow, "2")[1] == {2: "second page"}
-
-
-def test_contact_sheet_pages_share_one_deadline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    deadlines = []
-    original = pdf._render_pdf_page_to_pil
-    monkeypatch.setattr(
-        pdf, "_render_pdf_page_to_pil", lambda page, scale, end: deadlines.append(end) or original(page, scale, end)
-    )
-    render_contact_sheet(make_trade_pdf(tmp_path / "trade.pdf"))
-    assert len(deadlines) == 3 and len(set(deadlines)) == 1
+    assert pdf._extract_pages(path, None)[0][1] == {1: expected}  # in this process, where the patch applies
 
 
 @pytest.mark.parametrize(

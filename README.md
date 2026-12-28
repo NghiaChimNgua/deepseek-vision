@@ -117,7 +117,7 @@ Returns one page as a PNG, at 72 to 400 dpi. Example: `{"path": "scan.pdf", "pag
 - A quote cannot cross a page break, and `verify_quotes` accepts at most 2,000 characters per quote.
 - Two-column pages can be read in mixed order, which breaks quotes that span lines. Check them with `render_page_zoom`.
 - A quote that leaves out the minus sign or accounting brackets of its amount is `not_found`: quote `($500.00)`, not `$500.00`.
-- Rendering stops after 20 seconds per call. PDFium cannot be interrupted inside an embedded form object, so a hostile PDF can still take longer and hold up the other tools.
+- Each PDF is read in a separate process that is stopped after 20 seconds or 1 GB of memory, so a very large or hostile PDF gives an error instead of blocking the server. Calls wait for each other, so parallel calls on slow files take longer. The limits do not protect against an unknown security hole in PDFium. On Windows, only the time limit applies.
 - A `match` covers only the numbers the model cited. A missing line item can cause a false `mismatch`.
 - Numbers use `1,234.56` notation. Ambiguous forms such as `1.234`, `1.234,56`, `1 234`, `1.2 million` and a bracketed rate like `(8%)` are reported as `unverifiable`.
 - A number is also `unverifiable` when the text next to it is unrecognized or doubtful, such as `200.00 -` or `— $500.00`.

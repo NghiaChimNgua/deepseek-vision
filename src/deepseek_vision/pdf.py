@@ -1,19 +1,30 @@
-"""Local PDF resolution, text extraction, and rendering powered by pypdfium2."""
+"""Local PDF resolution, text extraction, and rendering powered by pypdfium2.
+
+PDFium runs only in a child process, which is this module started as a program.
+"""
 
 from __future__ import annotations
 
 import io
+import json
 import math
 import os
 import re
 import stat
+import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
+from typing import Any
 
 import pypdfium2 as pdfium
-import pypdfium2.raw as pdfium_c
 from PIL import Image, ImageDraw, ImageFont
+
+try:
+    import resource
+except ImportError:  # Windows: only the time limit applies
+    resource = None
 
 ROOT_ENV_VAR = "DEEPSEEK_VISION_ROOT"
 
@@ -26,15 +37,23 @@ MAX_CONTACT_SHEET_PAGES = 20
 MAX_RENDER_PIXELS = 16_000_000
 MAX_RENDER_DIM = 8192
 
-# A tiny file can hold a page that takes hours to draw. This is the total for one tool call.
-# shortcut: PDFium does not pause inside a form XObject; render in a killable subprocess if that matters.
-RENDER_SECONDS = 20
+# A tiny file can hold a page that takes hours to load or draw, or many GB of memory. PDFium cannot be
+# interrupted, so each call runs in a child process, which ends itself at the first limit it reaches.
+MAX_SECONDS = 20
+MAX_MEMORY = 2**30
+# The parent kills a child that has not ended this long after its time limit.
+_GRACE_SECONDS = 5
+_TIME_EXIT, _MEMORY_EXIT = 71, 72
+_FAILED = "The PDF could not be processed."
+# -P keeps the working directory, which may hold downloaded files, off the child's import path.
+_CHILD = [sys.executable, "-P", "-m", "deepseek_vision.pdf"]
 
 _THUMB_MAX_W = 360
 _THUMB_MAX_H = 460
 _LABEL_HEIGHT = 28
 _CELL_PAD = 12
 _GRID_MAX_COLS = 4
+_PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
 _SINGLE_PAGE_RE = re.compile(r"[0-9]{1,9}")
 _PAGE_RANGE_RE = re.compile(r"([0-9]{1,9})\s*-\s*([0-9]{1,9})")
@@ -42,7 +61,7 @@ _PAGE_RANGE_RE = re.compile(r"([0-9]{1,9})\s*-\s*([0-9]{1,9})")
 # PDFium replaces a line-end hyphen and its line break with U+FFFE (U+0002 in some versions).
 _PDFIUM_HYPHEN_RE = re.compile(r"\ufffe|(?<=[^\W\d_])\x02(?=[^\W\d_])")
 
-# PDFium is not thread-safe; guard all library usage with one module-level lock.
+# One child at a time, so that parallel calls cannot use several times the memory limit.
 _PDFIUM_LOCK = threading.Lock()
 
 
@@ -152,7 +171,7 @@ def parse_pages(spec: str | None, page_count: int) -> list[int]:
 
 
 def _open_pdf(path: Path) -> pdfium.PdfDocument:
-    """Open a PDF with PDFium (caller must hold ``_PDFIUM_LOCK``)."""
+    """Open a PDF with PDFium."""
     pdf_path = Path(path)
     if not pdf_path.is_file():
         raise DocumentError("PDF file does not exist or is not a regular file.")
@@ -194,29 +213,81 @@ def _bound_scale(
     return max(scale, 1.0 / max(width_pts, height_pts))
 
 
-def _render_pdf_page_to_pil(pdf_page: pdfium.PdfPage, scale: float, end: float) -> Image.Image:
-    """Render one open PDFium page to an independent PIL Image (lock held).
+def _run(operation: str, path: Path, *arguments: Any) -> tuple[Any, bytes]:
+    """Run ``_<operation>`` in a child process and return its result, or raise ``DocumentError``."""
+    request = json.dumps([operation, MAX_SECONDS, MAX_MEMORY, str(path), *arguments])
+    environment = {name: value for name, value in os.environ.items() if name != "DEEPSEEK_API_KEY"}
+    with _PDFIUM_LOCK:
+        try:
+            child = subprocess.run(
+                [*_CHILD, request],
+                stdin=subprocess.DEVNULL,  # never the MCP protocol stream
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,  # may quote the document
+                env=environment,
+                timeout=MAX_SECONDS + _GRACE_SECONDS,
+            )
+            status = child.returncode
+        except subprocess.TimeoutExpired:
+            status = _TIME_EXIT
+        except OSError:
+            raise DocumentError(_FAILED) from None
 
-    Same output as ``PdfPage.render``, but gives up when ``time.monotonic()`` passes ``end``.
-    """
-    pause = pdfium_c.IFSDK_PAUSE(version=1)
-    pause.NeedToPauseNow = type(pause.NeedToPauseNow)(lambda _: time.monotonic() > end)
-
-    width, height = (math.ceil(size * scale) for size in pdf_page.get_size())
-    bitmap = pdfium.PdfBitmap.new_native(width, height, pdfium_c.FPDFBitmap_BGR)
+    advice = "and was stopped. Try fewer pages or a smaller PDF."
+    if status == _TIME_EXIT:
+        raise DocumentError(f"The PDF took longer than {MAX_SECONDS} seconds to process {advice}")
+    if status == _MEMORY_EXIT:
+        raise DocumentError(f"The PDF needed more than {MAX_MEMORY / 2**30:g} GB of memory {advice}")
+    if status != 0:
+        raise DocumentError(_FAILED)
+    # The child read an untrusted file, so its answer is only parsed as JSON and checked, never unpickled.
+    header, _, data = child.stdout.partition(b"\n")
     try:
-        bitmap.fill_rect((255, 255, 255, 255), 0, 0, width, height)
-        status = pdfium_c.FPDF_RenderPageBitmap_Start(
-            bitmap, pdf_page, 0, 0, width, height, 0, pdfium_c.FPDF_ANNOT, pause
-        )
-        pdfium_c.FPDF_RenderPage_Close(pdf_page)
-        if status == pdfium_c.FPDF_RENDER_TOBECONTINUED:
-            raise DocumentError(f"Rendering took too long and was stopped after {RENDER_SECONDS} seconds.")
-        if status != pdfium_c.FPDF_RENDER_DONE:
-            raise DocumentError("Failed to render PDF page.")
-        return bitmap.to_pil().copy()
-    finally:
-        bitmap.close()
+        answer = json.loads(header)
+        if "error" in answer:
+            raise DocumentError(str(answer["error"]))
+        return answer["result"], data
+    except (ValueError, LookupError, TypeError, RecursionError):
+        raise DocumentError(_FAILED) from None
+
+
+def _peak_memory() -> int:
+    """Peak resident memory of this process in bytes; 0 if the platform cannot tell."""
+    try:
+        # Linux passes the parent's peak on in ru_maxrss, but not in VmHWM.
+        with open("/proc/self/status", encoding="ascii", errors="replace") as status:
+            return next(int(line.split()[1]) * 1024 for line in status if line.startswith("VmHWM:"))
+    except (OSError, StopIteration):
+        pass
+    if resource is None:
+        return 0
+    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * (1 if sys.platform == "darwin" else 1024)
+
+
+def _watch(seconds: float, memory: int) -> None:
+    """End this process at the first limit. PDFium releases the GIL, so this also runs during a stuck call."""
+    end = time.monotonic() + seconds
+    while True:
+        if _peak_memory() > memory:
+            os._exit(_MEMORY_EXIT)
+        if time.monotonic() > end:
+            os._exit(_TIME_EXIT)
+        time.sleep(0.02)
+
+
+def _child_main() -> None:
+    operation, seconds, memory, path, *arguments = json.loads(sys.argv[1])
+    threading.Thread(target=_watch, args=(seconds, memory), daemon=True).start()
+    operations = {"extract_pages": _extract_pages, "contact_sheet": _contact_sheet, "page": _page}
+    data = b""
+    try:
+        result, data = operations[operation](Path(path), *arguments)
+        answer = {"result": result}
+    except DocumentError as error:
+        answer = {"error": str(error)}
+    sys.stdout.buffer.write(json.dumps(answer).encode() + b"\n" + data)
+    sys.stdout.buffer.flush()
+    os._exit(0)  # the limits would not cover the interpreter's shutdown
 
 
 def extract_pages(path: Path, pages: str | None = None) -> tuple[int, dict[int, str]]:
@@ -225,76 +296,92 @@ def extract_pages(path: Path, pages: str | None = None) -> tuple[int, dict[int, 
     Returns ``(total_page_count, {page_number: text})``. Scanned or
     whitespace-only pages return ``""``.
     """
-    with _PDFIUM_LOCK:
-        doc = _open_pdf(path)
-        try:
-            total = len(doc)
-            selected = parse_pages(pages, total)
-            extracted: dict[int, str] = {}
-            for num in selected:
-                pdf_page = doc[num - 1]
-                try:
-                    textpage = pdf_page.get_textpage()
-                    try:
-                        text = _PDFIUM_HYPHEN_RE.sub("-\r\n", textpage.get_text_range())
-                    finally:
-                        textpage.close()
-                finally:
-                    pdf_page.close()
-                extracted[num] = "" if not text.strip() else text
+    result, _ = _run("extract_pages", path, pages)
+    try:
+        total, texts = result
+        extracted = {int(number): text for number, text in texts.items()}
+        if isinstance(total, int) and all(isinstance(text, str) for text in extracted.values()):
             return total, extracted
-        except DocumentError:
-            raise
-        except pdfium.PdfiumError:
-            raise DocumentError("Failed to extract text from PDF.") from None
-        finally:
-            doc.close()
+    except (ValueError, TypeError, AttributeError):
+        pass
+    raise DocumentError(_FAILED)
+
+
+def _extract_pages(path: Path, pages: str | None) -> tuple[tuple[int, dict[int, str]], bytes]:
+    doc = _open_pdf(path)
+    try:
+        total = len(doc)
+        selected = parse_pages(pages, total)
+        extracted: dict[int, str] = {}
+        for num in selected:
+            pdf_page = doc[num - 1]
+            try:
+                textpage = pdf_page.get_textpage()
+                try:
+                    text = _PDFIUM_HYPHEN_RE.sub("-\r\n", textpage.get_text_range())
+                finally:
+                    textpage.close()
+            finally:
+                pdf_page.close()
+            extracted[num] = "" if not text.strip() else text
+        return (total, extracted), b""
+    except DocumentError:
+        raise
+    except pdfium.PdfiumError:
+        raise DocumentError("Failed to extract text from PDF.") from None
+    finally:
+        doc.close()
 
 
 def render_contact_sheet(path: Path, pages: str | None = None) -> tuple[bytes, list[int]]:
     """Render a labelled PNG thumbnail grid of up to 20 selected pages."""
+    shown, png = _run("contact_sheet", path, pages)
+    if not isinstance(shown, list) or not png.startswith(_PNG_SIGNATURE):
+        raise DocumentError(_FAILED)
+    return png, shown
+
+
+def _contact_sheet(path: Path, pages: str | None) -> tuple[list[int], bytes]:
     thumbnails: list[tuple[int, Image.Image]] = []
 
-    with _PDFIUM_LOCK:
-        end = time.monotonic() + RENDER_SECONDS
-        doc = _open_pdf(path)
-        try:
-            total = len(doc)
-            selected = parse_pages(pages, total)
-            if not selected:
-                raise DocumentError("Document has no pages to render.")
-            if len(selected) > MAX_CONTACT_SHEET_PAGES:
-                raise DocumentError(
-                    f"Contact sheet supports at most {MAX_CONTACT_SHEET_PAGES} pages "
-                    f"(requested {len(selected)}); select pages explicitly with 'pages'."
-                )
+    doc = _open_pdf(path)
+    try:
+        total = len(doc)
+        selected = parse_pages(pages, total)
+        if not selected:
+            raise DocumentError("Document has no pages to render.")
+        if len(selected) > MAX_CONTACT_SHEET_PAGES:
+            raise DocumentError(
+                f"Contact sheet supports at most {MAX_CONTACT_SHEET_PAGES} pages "
+                f"(requested {len(selected)}); select pages explicitly with 'pages'."
+            )
 
-            for num in selected:
-                pdf_page = doc[num - 1]
-                try:
-                    w_pts, h_pts = pdf_page.get_size()
-                    if w_pts <= 0 or h_pts <= 0:
-                        raise DocumentError("PDF page has invalid dimensions.")
-                    scale = min(_THUMB_MAX_W / w_pts, _THUMB_MAX_H / h_pts)
-                    scale = _bound_scale(
-                        w_pts,
-                        h_pts,
-                        scale,
-                        max_dim=max(_THUMB_MAX_W, _THUMB_MAX_H),
-                        max_pixels=_THUMB_MAX_W * _THUMB_MAX_H,
-                    )
-                    thumb = _render_pdf_page_to_pil(pdf_page, scale, end)
-                    if thumb.width > _THUMB_MAX_W or thumb.height > _THUMB_MAX_H:
-                        thumb.thumbnail((_THUMB_MAX_W, _THUMB_MAX_H))
-                finally:
-                    pdf_page.close()
-                thumbnails.append((num, thumb))
-        except DocumentError:
-            raise
-        except pdfium.PdfiumError:
-            raise DocumentError("Failed to render PDF contact sheet.") from None
-        finally:
-            doc.close()
+        for num in selected:
+            pdf_page = doc[num - 1]
+            try:
+                w_pts, h_pts = pdf_page.get_size()
+                if w_pts <= 0 or h_pts <= 0:
+                    raise DocumentError("PDF page has invalid dimensions.")
+                scale = min(_THUMB_MAX_W / w_pts, _THUMB_MAX_H / h_pts)
+                scale = _bound_scale(
+                    w_pts,
+                    h_pts,
+                    scale,
+                    max_dim=max(_THUMB_MAX_W, _THUMB_MAX_H),
+                    max_pixels=_THUMB_MAX_W * _THUMB_MAX_H,
+                )
+                thumb = pdf_page.render(scale=scale).to_pil()
+                if thumb.width > _THUMB_MAX_W or thumb.height > _THUMB_MAX_H:
+                    thumb.thumbnail((_THUMB_MAX_W, _THUMB_MAX_H))
+            finally:
+                pdf_page.close()
+            thumbnails.append((num, thumb))
+    except DocumentError:
+        raise
+    except pdfium.PdfiumError:
+        raise DocumentError("Failed to render PDF contact sheet.") from None
+    finally:
+        doc.close()
 
     cols = min(len(thumbnails), _GRID_MAX_COLS)
     rows = math.ceil(len(thumbnails) / cols)
@@ -324,7 +411,7 @@ def render_contact_sheet(path: Path, pages: str | None = None) -> tuple[bytes, l
 
     buf = io.BytesIO()
     sheet.save(buf, format="PNG")
-    return buf.getvalue(), [num for num, _ in thumbnails]
+    return [num for num, _ in thumbnails], buf.getvalue()
 
 
 def render_page(path: Path, page: int, dpi: int = 200) -> bytes:
@@ -334,35 +421,44 @@ def render_page(path: Path, page: int, dpi: int = 200) -> bytes:
     if not isinstance(page, int) or isinstance(page, bool) or page < 1:
         raise DocumentError("Page number must be a positive integer.")
 
-    with _PDFIUM_LOCK:
-        end = time.monotonic() + RENDER_SECONDS
-        doc = _open_pdf(path)
+    _, png = _run("page", path, page, dpi)
+    if not png.startswith(_PNG_SIGNATURE):
+        raise DocumentError(_FAILED)
+    return png
+
+
+def _page(path: Path, page: int, dpi: int) -> tuple[None, bytes]:
+    doc = _open_pdf(path)
+    try:
+        total = len(doc)
+        if page > total:
+            raise DocumentError(
+                f"Page {page} is out of range (document has {total} pages)."
+            )
+        pdf_page = doc[page - 1]
         try:
-            total = len(doc)
-            if page > total:
-                raise DocumentError(
-                    f"Page {page} is out of range (document has {total} pages)."
-                )
-            pdf_page = doc[page - 1]
-            try:
-                w_pts, h_pts = pdf_page.get_size()
-                scale = _bound_scale(
-                    w_pts,
-                    h_pts,
-                    dpi / 72.0,
-                    max_dim=MAX_RENDER_DIM,
-                    max_pixels=MAX_RENDER_PIXELS,
-                )
-                pil_image = _render_pdf_page_to_pil(pdf_page, scale, end)
-            finally:
-                pdf_page.close()
-        except DocumentError:
-            raise
-        except pdfium.PdfiumError:
-            raise DocumentError("Failed to render PDF page.") from None
+            w_pts, h_pts = pdf_page.get_size()
+            scale = _bound_scale(
+                w_pts,
+                h_pts,
+                dpi / 72.0,
+                max_dim=MAX_RENDER_DIM,
+                max_pixels=MAX_RENDER_PIXELS,
+            )
+            pil_image = pdf_page.render(scale=scale).to_pil()
         finally:
-            doc.close()
+            pdf_page.close()
+    except DocumentError:
+        raise
+    except pdfium.PdfiumError:
+        raise DocumentError("Failed to render PDF page.") from None
+    finally:
+        doc.close()
 
     buf = io.BytesIO()
     pil_image.save(buf, format="PNG")
-    return buf.getvalue()
+    return None, buf.getvalue()
+
+
+if __name__ == "__main__":
+    _child_main()

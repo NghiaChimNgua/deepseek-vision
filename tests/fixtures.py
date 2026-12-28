@@ -8,6 +8,7 @@ the ``Path``.
 from __future__ import annotations
 
 import io
+import zlib
 from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
@@ -397,3 +398,37 @@ def make_scanned_pdf(path: Path) -> Path:
 
     c.save()
     return out
+
+
+def make_hostile_pdf(path: Path, kind: str) -> Path:
+    """A file of 1 to 3 KB that keeps PDFium busy far beyond any limit.
+
+    ``bomb``: ten nested form levels, each drawing the next ten times. Loading the page takes several GB.
+    ``hang``: 20,000 overlapping blended rectangles. Rendering takes minutes, loading and text are quick.
+    """
+
+    def stream(entries: bytes, data: bytes) -> bytes:
+        packed = zlib.compress(data, 9)
+        return b"<<%s/Filter/FlateDecode/Length %d>>stream\n%s\nendstream" % (entries, len(packed), packed)
+
+    form = b"/Type/XObject/Subtype/Form/BBox[0 0 612 792]"
+    if kind == "bomb":
+        resources, content = b"/XObject<</X 5 0 R>>", b"/X Do"
+        forms = [stream(form + b"/Resources<</XObject<</X %d 0 R>>>>" % (6 + n), b"/X Do " * 10) for n in range(9)]
+        forms.append(stream(form, b"0 0 m 600 700 l S"))
+    else:
+        resources, forms = b"/ExtGState<</G<</ca .5/BM/Multiply>>>>", []
+        content = b"/G gs " + b"0 0 612 792 re f " * 20_000
+    page = b"<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 792]/Contents 4 0 R/Resources<<%s>>>>" % resources
+    objects = [b"<</Type/Catalog/Pages 2 0 R>>", b"<</Type/Pages/Kids[3 0 R]/Count 1>>", page, stream(b"", content), *forms]
+
+    out, offsets = bytearray(b"%PDF-1.7\n"), []
+    for number, body in enumerate(objects, 1):
+        offsets.append(len(out))
+        out += b"%d 0 obj\n%s\nendobj\n" % (number, body)
+    xref = len(out)
+    out += b"xref\n0 %d\n0000000000 65535 f \n" % (len(objects) + 1)
+    out += b"".join(b"%010d 00000 n \n" % offset for offset in offsets)
+    out += b"trailer\n<</Size %d/Root 1 0 R>>\nstartxref\n%d\n%%%%EOF\n" % (len(objects) + 1, xref)
+    path.write_bytes(out)
+    return path
