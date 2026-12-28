@@ -239,6 +239,8 @@ def _check(items: dict[str, list], texts: dict[int, str], result: dict[str, Any]
             continue
         operation = item.operation
         if operation == "difference" and any(number.value < 0 for number in values[1:]):
+            if any(number.value > 0 for number in values[1:]):
+                continue  # mixed signs among deductions: ambiguous whether to add or subtract
             # A deduction printed as a negative is meant to be added, although models often call this a difference.
             operation = "sum"
         computed, matches, rounding = _recompute(operation, values, stated_number)

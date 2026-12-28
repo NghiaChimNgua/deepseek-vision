@@ -340,6 +340,59 @@ async def test_a_negative_first_operand_does_not_change_a_difference(calculate):
     assert (calculation["status"], calculation["operation"]) == ("match", "difference")
 
 
+@pytest.mark.parametrize(
+    ("page", "citations"),
+    [
+        (
+            "Gross 100.00\nReturns (20.00)\nDiscount 30.00\nNet 50.00",
+            [("100.00", "Gross 100.00"), ("(20.00)", "Returns (20.00)"), ("30.00", "Discount 30.00"), ("50.00", "Net 50.00")],
+        ),
+        (
+            "Gross 100.00\nReturns (20.00)\nDiscount 30.00\nWrongnet 110.00",
+            [("100.00", "Gross 100.00"), ("(20.00)", "Returns (20.00)"), ("30.00", "Discount 30.00"), ("110.00", "Wrongnet 110.00")],
+        ),
+        (
+            "Revenue $535,000.00\nCOGS ($285,400.00)\nOpEx $161,100.00\nOperating Income $88,500.00",
+            [
+                ("$535,000.00", "Revenue $535,000.00"),
+                ("($285,400.00)", "COGS ($285,400.00)"),
+                ("$161,100.00", "OpEx $161,100.00"),
+                ("$88,500.00", "Operating Income $88,500.00"),
+            ],
+        ),
+    ],
+)
+@pytest.mark.anyio
+async def test_a_difference_with_mixed_sign_deductions_is_unverifiable(calculate, page, citations):
+    calculation, result = await calculate(page, "difference", *citations)
+    assert (calculation["status"], calculation["operation"], calculation["computed"]) == (
+        "unverifiable", "difference", None,
+    )  # fmt: skip
+    assert result["discrepancies"] == []
+
+
+@pytest.mark.parametrize(
+    ("page", "citations", "computed"),
+    [
+        (
+            "Gross 100.00\nReturns (20.00)\nDiscount (30.00)\nNet 50.00",
+            [("100.00", "Gross 100.00"), ("(20.00)", "Returns (20.00)"), ("(30.00)", "Discount (30.00)"), ("50.00", "Net 50.00")],
+            "50.00",
+        ),
+        (
+            "Gross 100.00\nReturns (20.00)\nOther 0.00\nNet 80.00",
+            [("100.00", "Gross 100.00"), ("(20.00)", "Returns (20.00)"), ("0.00", "Other 0.00"), ("80.00", "Net 80.00")],
+            "80.00",
+        ),
+    ],
+)
+@pytest.mark.anyio
+async def test_a_difference_with_all_nonpositive_deductions_remains_a_sum(calculate, page, citations, computed):
+    calculation, result = await calculate(page, "difference", *citations)
+    assert (calculation["status"], calculation["operation"], calculation["computed"]) == ("match", "sum", computed)
+    assert result["discrepancies"] == []
+
+
 @pytest.mark.anyio
 async def test_many_numbers_on_a_page_are_checked_quickly(calculate):
     page = "1 " * 10_000 + "\nTotal 2"
