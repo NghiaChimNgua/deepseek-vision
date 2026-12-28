@@ -295,8 +295,8 @@ def _drops_sign(page: _Normalized, page_text: str, start: int, end: int) -> bool
     at = window + sign.start("sign")
     before = text[max(0, at - _SIGN_WINDOW) : at]
     if _ENDS_WITH_CURRENCY_RE.search(before):
-        # "USD -500", but "10 USD - 20 USD" is a range.
-        return not _ENDS_WITH_NUMBER_RE.search(before)
+        # "USD -500" and "10 USD -20 USD" are signed, but "10 USD - 20 USD" and "10 USD-20 USD" are ranges.
+        return not (_ENDS_WITH_NUMBER_RE.search(before) and (sign["space"] or before[-1] != " "))
     if before and _is_word_char(before[-1]) and not sign["space"]:
         return False
     if not before or _spans_line_break(page, page_text, at - 1):

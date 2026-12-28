@@ -400,6 +400,9 @@ SIGNED = [
     ("Credit 500 RM-", ["500 RM", "500"]),
     ("Credit 500 Rs.-", ["500 Rs.", "500"]),
     ("Credit 900.00 USD- net", ["900.00 USD", "900.00"]),
+    ("Adjustment 1,000.00 EUR -200.00 EUR", ["200.00 EUR", "200.00"]),
+    ("Adjustment 1,000.00 MXN -200.00 MXN", ["200.00 MXN", "200.00"]),
+    ("Adjustment 1,000.00\u20ac -200.00\u20ac", ["200.00\u20ac", "200.00"]),
 ]
 
 
@@ -487,6 +490,8 @@ def test_ordinary_quotes_near_currency_words_still_verify(page: str, quote: str)
         ("from $10 - $100 each", "$100"),
         ("from 10% - 20% off", "20%"),
         ("from 10 USD - 20 USD", "20 USD"),
+        ("from 10 USD-20 USD", "20 USD"),
+        ("from 10 MXN - 20 MXN", "20 MXN"),
         ("Items:\n- 500 units\n- 20 boxes", "500 units"),
         ("Items:\n- 500 units\n- 20 boxes", "20"),
         ("Fees:\n- $500 per month", "$500"),
