@@ -8,6 +8,7 @@ import time
 import pytest
 from fixtures import make_finance_pdf, make_hostile_pdf, make_trade_pdf
 from mcp import Client, StdioServerParameters
+from reportlab.pdfgen import canvas
 
 from deepseek_vision import pdf
 from deepseek_vision.pdf import DocumentError, extract_pages, render_contact_sheet, render_page
@@ -48,7 +49,8 @@ def replace_child(monkeypatch, code):
 
 
 def test_limits():
-    assert (pdf.MAX_SECONDS, pdf.MAX_MEMORY, pdf.MAX_TEXT_CHARS) == (20, 2**30, 20_000_000)
+    assert (pdf.MAX_SECONDS, pdf.MAX_MEMORY) == (20, 2**30)
+    assert (pdf.MAX_TEXT_CHARS, pdf.MAX_PAGE_CHARS) == (20_000_000, 200_000)
 
 
 @pytest.mark.skipif(pdf.resource is None, reason="no memory limit on this platform")
@@ -220,5 +222,63 @@ async def test_the_real_server_refuses_too_much_text(tmp_path):
         # Fewer pages pass this limit and reach the check of the missing key, before any request.
         result = await client.call_tool("extract_document", {"path": "over.pdf", "pages": "1"})
         assert "DEEPSEEK_API_KEY" in result.content[0].text
+        result = await client.call_tool("verify_quotes", {"path": "at_limit.pdf", "quotes": quotes})
+    assert result.structured_content["results"][0]["status"] == "verified"
+
+
+def make_long_page_pdf(path, chars):
+    """Page 1 is ordinary, page 2 holds exactly this many characters."""
+    c = canvas.Canvas(str(path), invariant=1)
+    c.drawString(10, 700, "Total due $5.00")
+    c.showPage()
+    c.setFont("Helvetica", 1)
+    count = chars // 1000  # lines of 1,000 characters with their line break, which the last line does not have
+    lines = ["Total due $5.00 SECRET ".ljust(998, "x"), *["x" * 998] * (count - 2), "x" * (chars - (count - 1) * 1000)]
+    for number, line in enumerate(lines):
+        c.drawString(10, 700 - 2 * number, line)
+    c.showPage()
+    c.save()
+    return path
+
+
+def test_a_page_over_the_limit_is_refused_and_never_cut(tmp_path, monkeypatch, children):
+    total, texts = extract_pages(make_long_page_pdf(tmp_path / "at_limit.pdf", 200_000))
+    assert (total, len(texts[2])) == (2, 200_000)
+    over = make_long_page_pdf(tmp_path / "over.pdf", 200_001)
+    for pages in (None, "2"):
+        with pytest.raises(DocumentError, match=r"^Page 2 holds more than 200,000 characters.*pages.*remove") as error:
+            extract_pages(over, pages)
+        assert "SECRET" not in str(error.value)
+    assert extract_pages(over, "1") == (2, {1: texts[1]})  # a page that is not selected does not count
+    assert_usable(tmp_path, monkeypatch, children)
+
+
+def test_the_page_limit_is_reported_before_the_total(tmp_path, monkeypatch):
+    monkeypatch.setattr(pdf, "MAX_TEXT_CHARS", 100)
+    with pytest.raises(DocumentError, match="^Page 2 holds more than"):
+        extract_pages(make_long_page_pdf(tmp_path / "over.pdf", 200_001))
+
+
+@pytest.mark.anyio
+async def test_the_real_server_refuses_a_page_with_too_much_text(tmp_path):
+    make_long_page_pdf(tmp_path / "over.pdf", 200_001)
+    make_long_page_pdf(tmp_path / "at_limit.pdf", 200_000)
+    parameters = StdioServerParameters(
+        command=sys.executable, args=["-m", "deepseek_vision.server"], env={"DEEPSEEK_VISION_ROOT": str(tmp_path)}
+    )
+    quotes = [{"quote": "Total due $5.00", "page": 2}]
+    async with Client(parameters) as client:
+
+        async def error(tool, **arguments):
+            result = await client.call_tool(tool, arguments)
+            assert result.is_error and "SECRET" not in result.content[0].text
+            return result.content[0].text
+
+        assert "Page 2 holds more than 200,000 characters" in await error("verify_quotes", path="over.pdf", quotes=quotes)
+        assert "Page 2 holds more than 200,000 characters" in await error("extract_document", path="over.pdf")
+        # Without that page, the call reaches the check of the missing key, before any request.
+        assert "DEEPSEEK_API_KEY" in await error("extract_document", path="over.pdf", pages="1")
+        # A page at the limit is read; the limit of one request, which includes the page tags, then applies.
+        assert "The selected pages hold" in await error("extract_document", path="at_limit.pdf", pages="2")
         result = await client.call_tool("verify_quotes", {"path": "at_limit.pdf", "quotes": quotes})
     assert result.structured_content["results"][0]["status"] == "verified"
