@@ -18,17 +18,31 @@ _EOL_MARK = "\ufffe"
 _EOL_DIGIT_MARK = "\uffff"
 _ZERO_WIDTH = dict.fromkeys(map(ord, "\u200b\u200c\u200d\u2060\ufeff"))
 
-# Currency signs before an amount, as in "$", "US$", "\u20ab" or "USD".
+# Currency codes shared with extract.py, plus RM, Rs. and currency symbols.
+CURRENCY_CODES: tuple[str, ...] = (
+    "AED", "AFN", "ALL", "AMD", "ANG", "AOA", "ARS", "AUD", "AWG", "AZN", "BAM", "BBD", "BDT", "BGN", "BHD",
+    "BIF", "BMD", "BND", "BOB", "BRL", "BSD", "BTN", "BWP", "BYN", "BZD", "CAD", "CDF", "CHF", "CLP", "CNH",
+    "CNY", "COP", "CRC", "CUP", "CVE", "CZK", "DJF", "DKK", "DOP", "DZD", "EGP", "ERN", "ETB", "EUR", "FJD",
+    "FKP", "GBP", "GEL", "GHS", "GIP", "GMD", "GNF", "GTQ", "GYD", "HKD", "HNL", "HTG", "HUF", "IDR", "ILS",
+    "INR", "IQD", "IRR", "ISK", "JMD", "JOD", "JPY", "KES", "KGS", "KHR", "KMF", "KPW", "KRW", "KWD", "KYD",
+    "KZT", "LAK", "LBP", "LKR", "LRD", "LSL", "LYD", "MAD", "MDL", "MGA", "MKD", "MMK", "MNT", "MOP", "MRU",
+    "MUR", "MVR", "MWK", "MXN", "MYR", "MZN", "NAD", "NGN", "NIO", "NOK", "NPR", "NZD", "OMR", "PAB", "PEN",
+    "PGK", "PHP", "PKR", "PLN", "PYG", "QAR", "RMB", "RON", "RSD", "RUB", "RWF", "SAR", "SBD", "SCR", "SDG",
+    "SEK", "SGD", "SHP", "SLE", "SOS", "SRD", "SSP", "STN", "SVC", "SYP", "SZL", "THB", "TJS", "TMT", "TND",
+    "TOP", "TRY", "TTD", "TWD", "TZS", "UAH", "UGX", "USD", "UYU", "UZS", "VED", "VES", "VND", "VN\u0110",
+    "VUV", "WST", "XAF", "XCD", "XOF", "XPF", "YER", "ZAR", "ZMW", "ZWG",
+)  # fmt: skip
+_CODES_PATTERN = "|".join(CURRENCY_CODES)
 _SYMBOL = r"[$\u00a3\u00a5\u0e3f\u20a0-\u20cf]"
-_CURRENCY = (
-    rf"(?:[A-Z]{{0,3}}{_SYMBOL}|\b(?:USD|EUR|GBP|JPY|CNY|RMB|VND|VN\u0110|AUD|CAD|NZD|SGD|HKD|TWD|CHF|SEK|NOK"
-    r"|DKK|INR|KRW|THB|MYR|IDR|PHP|AED)(?![A-Za-z]))"
-)
+_CURRENCY = rf"(?:[A-Z]{{0,3}}{_SYMBOL}|\b(?:{_CODES_PATTERN}|RM)(?![A-Za-z])|\bRs\.(?![A-Za-z]))"
 _SYMBOL_RE = re.compile(_SYMBOL)
 _AMOUNT_RE = re.compile(rf"(?:{_CURRENCY} ?)?\.?\d(?:[\d.,]*\d)?(?: ?{_CURRENCY})?")
 _SIGN_RE = re.compile(rf"(?P<sign>[-+])(?P<space> ?)(?:{_CURRENCY} ?)?$")
 _OPEN_BRACKET_RE = re.compile(rf"\( ?(?:{_CURRENCY} ?)?$")
 _CLOSE_BRACKET_RE = re.compile(rf" ?(?:{_CURRENCY} ?)?\)")
+_OPEN_AMOUNT_END_RE = re.compile(rf"(?P<open>\( ?){_AMOUNT_RE.pattern}$")
+_TRAILING_CURRENCY_RE = re.compile(rf" ?{_CURRENCY}")
+_ENDS_WITH_AMOUNT_RE = re.compile(rf"\d(?: ?{_CURRENCY})?$")
 _ENDS_WITH_CURRENCY_RE = re.compile(rf"{_CURRENCY} ?$")
 _ENDS_WITH_NUMBER_RE = re.compile(rf"\d ?(?:%|{_CURRENCY})? ?$")
 _SIGN_WINDOW = 16
@@ -224,13 +238,38 @@ def _drops_sign(page: _Normalized, page_text: str, start: int, end: int) -> bool
     """
     text = page.text
 
+    def is_count(inner_start: int, inner_end: int, open_text: str, close_match: re.Match[str]) -> bool:
+        after = close_match.end()
+        return (
+            text[inner_start:inner_end].isdecimal()
+            and open_text == "("
+            and close_match[0] == ")"
+            and text[after : after + 1] == " "
+            and text[after + 1 : after + 2].islower()
+            and not _spans_line_break(page, page_text, after)
+        )
+
+    tail_window = text[max(0, end - _SIGN_WINDOW) : end]
     if text[end - 1].isdigit():
-        following = text[end : end + 2]
+        after_curr = _TRAILING_CURRENCY_RE.match(text, end)
+        tail: int | None = after_curr.end() if after_curr else end
+    elif _ENDS_WITH_AMOUNT_RE.search(tail_window):
+        tail = end
+    else:
+        tail = None
+    if tail is not None:
+        following = text[tail : tail + 2]
         if following[:1] == _EOL_DIGIT_MARK:
             return True  # "500-" at a line end: a trailing minus or a joining hyphen?
         if following[:1] == "-" and not (
             _is_word_char(following[1:]) or _SYMBOL_RE.match(following[1:])
         ):
+            return True
+
+    closing = _CLOSE_BRACKET_RE.match(text, end)
+    if closing:
+        open_end = _OPEN_AMOUNT_END_RE.search(text, max(start, end - _SIGN_WINDOW - 32), end)
+        if open_end and not is_count(open_end.end("open"), end, open_end["open"], closing):
             return True
 
     amount = _AMOUNT_RE.match(text, start)
@@ -241,19 +280,14 @@ def _drops_sign(page: _Normalized, page_text: str, start: int, end: int) -> bool
     head = text[window : start + (_SYMBOL_RE.match(text, start) is not None)]
 
     opening = _OPEN_BRACKET_RE.search(head)
-    closing = _CLOSE_BRACKET_RE.match(text, end)
-    if opening and closing and _AMOUNT_RE.fullmatch(text, start, end):
-        after = closing.end()
-        is_count = (
-            text[start:end].isdecimal()
-            and opening[0] == "("
-            and closing[0] == ")"
-            and text[after : after + 1] == " "
-            and text[after + 1 : after + 2].islower()
-            and not _spans_line_break(page, page_text, after)
-        )
-        if not is_count:
-            return True
+    if opening:
+        if closing and _AMOUNT_RE.fullmatch(text, start, end):
+            if not is_count(start, end, opening[0], closing):
+                return True
+        closing_at_amount = _CLOSE_BRACKET_RE.match(text, amount.end())
+        if closing_at_amount and closing_at_amount.end() <= end:
+            if not is_count(start, amount.end(), opening[0], closing_at_amount):
+                return True
 
     sign = _SIGN_RE.search(head)
     if sign is None:

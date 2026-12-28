@@ -13,7 +13,7 @@ from pydantic import AfterValidator, BaseModel, ConfigDict, Field
 
 from .deepseek import DeepSeekError, complete_json
 from .pdf import DocumentError, extract_pages, resolve_document
-from .quotes import verify_quote
+from .quotes import CURRENCY_CODES, verify_quote
 
 Mode = Literal["finance", "contract", "trade_docs", "general"]
 
@@ -239,6 +239,8 @@ def _check(items: dict[str, list], texts: dict[int, str], result: dict[str, Any]
             continue
         operation = item.operation
         if operation == "difference" and any(number.value < 0 for number in values[1:]):
+            if any(number.value > 0 for number in values[1:]):
+                continue  # mixed signs among deductions: ambiguous whether to add or subtract
             # A deduction printed as a negative is meant to be added, although models often call this a difference.
             operation = "sum"
         computed, matches, rounding = _recompute(operation, values, stated_number)
@@ -268,6 +270,12 @@ def _check(items: dict[str, list], texts: dict[int, str], result: dict[str, Any]
             f"{unverified} of {len(statuses)} quotes were not found on the page they cite. "
             "Do not rely on those items (see quote_status)."
         )
+    not_in_quote = sum(not field["value_in_quote"] for field in result["fields"])
+    if not_in_quote:
+        result["warnings"].append(
+            f"{not_in_quote} of {len(result['fields'])} field values are not written literally in their quote. "
+            "Check them against the quote (see value_in_quote); reformatted dates or numbers also trigger this."
+        )
 
 
 # --- numbers ----------------------------------------------------------------
@@ -292,14 +300,7 @@ _CONTEXT = 200
 _LINE_BREAK = re.compile(r"\r\n|[\n\r\v\f\x85\u2028\u2029]")
 _DASHES = str.maketrans("‐‑‒−﹣－–―", "------——")
 
-_CODES = (
-    "(?:AED|AFN|ALL|AMD|ANG|AOA|ARS|AUD|AWG|AZN|BAM|BBD|BDT|BGN|BHD|BIF|BMD|BND|BOB|BRL|BSD|BTN|BWP|BYN|BZD|CAD|CDF"
-    "|CHF|CLP|CNH|CNY|COP|CRC|CUP|CVE|CZK|DJF|DKK|DOP|DZD|EGP|ERN|ETB|EUR|FJD|FKP|GBP|GEL|GHS|GIP|GMD|GNF|GTQ|GYD"
-    "|HKD|HNL|HTG|HUF|IDR|ILS|INR|IQD|IRR|ISK|JMD|JOD|JPY|KES|KGS|KHR|KMF|KPW|KRW|KWD|KYD|KZT|LAK|LBP|LKR|LRD|LSL"
-    "|LYD|MAD|MDL|MGA|MKD|MMK|MNT|MOP|MRU|MUR|MVR|MWK|MXN|MYR|MZN|NAD|NGN|NIO|NOK|NPR|NZD|OMR|PAB|PEN|PGK|PHP|PKR"
-    "|PLN|PYG|QAR|RMB|RON|RSD|RUB|RWF|SAR|SBD|SCR|SDG|SEK|SGD|SHP|SLE|SOS|SRD|SSP|STN|SVC|SYP|SZL|THB|TJS|TMT|TND"
-    "|TOP|TRY|TTD|TWD|TZS|UAH|UGX|USD|UYU|UZS|VED|VES|VND|VNĐ|VUV|WST|XAF|XCD|XOF|XPF|YER|ZAR|ZMW|ZWG)"
-)
+_CODES = "(?:" + "|".join(CURRENCY_CODES) + ")"
 _SIGNS = "$£¥฿\u20a0-\u20cf"
 _BEFORE = re.compile(
     rf"(?P<sign>[-+] ?)?(?P<currency>(?:[A-Z]{{0,3}}[{_SIGNS}]|\b{_CODES}) ?)?(?P<open>\( ?)?"

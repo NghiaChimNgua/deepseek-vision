@@ -100,7 +100,7 @@ Returns one page as a PNG, at 72 to 400 dpi. Example: `{"path": "scan.pdf", "pag
 {
   "document": "invoice.pdf", "page_count": 2, "pages_without_text": [2],
   "results": [{"quote": "Total due $1,350.50", "status": "verified", "claimed_page": 1,
-               "matches": [{"page": 1, "start": 45, "end": 64}]}]
+               "match_count": 1, "matches": [{"page": 1, "start": 45, "end": 64}]}]
 }
 ```
 
@@ -114,15 +114,15 @@ Returns one page as a PNG, at 72 to 400 dpi. Example: `{"path": "scan.pdf", "pag
 - A verified quote proves that the words are on the page. It does not prove that DeepSeek understood them, found everything, or kept a governing "not" or "except" just outside the quote. Text that is invisible on the page also counts.
 - Field names and descriptions come from DeepSeek unchecked.
 - Each call reads one PDF. To compare related documents, such as an invoice and its packing list, merge them into one PDF first.
-- A quote cannot cross a page break, and `verify_quotes` accepts at most 2,000 characters per quote.
+- A quote cannot cross a page break. `verify_quotes` accepts at most 200 quotes per call and 2,000 characters per quote, and returns at most 20 matches per quote (with `match_count` giving the total).
 - Two-column pages can be read in mixed order, which breaks quotes that span lines. Check them with `render_page_zoom`.
-- A quote that leaves out the minus sign or accounting brackets of its amount is `not_found`: quote `($500.00)`, not `$500.00`.
+- A quote that leaves out a leading or trailing minus sign or accounting brackets of its amount is usually `not_found` (quote `($500.00)`, not `$500.00`). Deliberate exceptions are bracketed rates (`(8%)`), plain counts before a lowercase word (`thirty (30) days`), ranges (`10 - 100`), and list bullets (`- 500 units`).
 - Each PDF is read in a separate process that is stopped after 20 seconds or 1 GB of memory, so a very large or hostile PDF gives an error instead of blocking the server. Calls wait for each other, so parallel calls on slow files take longer. The limits do not protect against an unknown security hole in PDFium. On Windows, only the time limit applies.
 - A `match` covers only the numbers the model cited. A missing line item can cause a false `mismatch`.
 - Numbers use `1,234.56` notation. Ambiguous forms such as `1.234`, `1.234,56`, `1 234`, `1.2 million` and a bracketed rate like `(8%)` are reported as `unverifiable`.
 - A number is also `unverifiable` when the text next to it is unrecognized or doubtful, such as `200.00 -` or `— $500.00`.
 - So is a sum or difference that mixes currencies, mixes percentages with amounts, or cites the same printed number twice.
-- A difference whose deductions are printed as negatives is checked, and reported, as a `sum`. If only the literal subtraction fits, it is `unverifiable`.
+- A difference whose deductions are all printed as negatives is checked, and reported, as a `sum`. If deductions mix negative and positive signs, or if only the literal subtraction fits, it is `unverifiable`.
 - A small `mismatch` may only be rounding of the printed values; its description then says so.
 - If a PDF's text layer stores a superscript as an ordinary digit, `10²` reads as `102`. Check such values with `render_page_zoom`.
 - One request accepts up to 200,000 characters. Larger selections are refused, never truncated.

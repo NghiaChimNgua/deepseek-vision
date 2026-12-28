@@ -15,6 +15,8 @@ from .pdf import DocumentError, extract_pages, resolve_document
 from .quotes import verify_quote
 
 MAX_QUOTE_CHARS = 2000
+MAX_QUOTES_PER_CALL = 200
+MAX_MATCHES_PER_QUOTE = 20
 
 
 class _StrictServer(MCPServer):
@@ -64,9 +66,11 @@ async def extract_document(path: str, mode: extract.Mode = "general", pages: str
 
     Sends the text of the selected pages to the DeepSeek API, which costs money. Every quote is then checked
     against the PDF locally (quote_status) and arithmetic is recomputed locally (match, mismatch or unverifiable).
-    Rely only on items whose quote_status is "verified". That means the words are on the page, not that their
-    meaning, or a "not" or "except" just outside the quote, was kept. Field names and descriptions come from the
-    model unchecked. Pages without text are listed in pages_without_text; view those with the render tools.
+    Rely only on items whose quote_status is "verified". For fields, check any item with value_in_quote false:
+    the value is not written literally in its quote (reformatted dates or numbers also trigger this). Verified
+    means the words are on the page, not that their meaning, or a "not" or "except" just outside the quote, was
+    kept. Field names and descriptions come from the model unchecked. Pages without text are listed in
+    pages_without_text; view those with the render tools.
     Reads one PDF per call: to compare related documents, merge them into one PDF first.
 
     path: PDF path, absolute or relative to the document root.
@@ -101,6 +105,12 @@ def render_page_zoom(path: str, page: int, dpi: int = 200) -> Image:
         return Image(data=pdf.render_page(resolve_document(path), page, dpi), format="png")
 
 
+def _verify_capped(item: Quote, texts: dict[int, str]) -> dict[str, Any]:
+    checked = verify_quote(item.quote, texts, item.page)
+    matches = checked["matches"]
+    return checked | {"matches": matches[:MAX_MATCHES_PER_QUOTE], "match_count": len(matches)}
+
+
 @mcp.tool()
 def verify_quotes(path: str, quotes: list[Quote]) -> dict[str, Any]:
     """Check that exact quotes appear in a PDF's text layer, optionally on a given page. Runs locally.
@@ -108,12 +118,20 @@ def verify_quotes(path: str, quotes: list[Quote]) -> dict[str, Any]:
     Matching ignores differences in whitespace, quote marks, dashes and line-end hyphenation, but never in words or
     digits. Status is verified, wrong_page (found on another page), not_found or no_text (nothing to search).
     Verified means the words are on the page, not that a "not" or "except" just outside the quote was kept.
-    A quote that leaves out the minus sign or accounting brackets of its amount is not_found.
+    A quote that leaves out a leading or trailing minus sign or accounting brackets of its amount is usually
+    not_found (exceptions include bracketed rates like "(8%)", plain counts like "thirty (30) days", ranges,
+    and list bullets like "- 500 units"). Returns at most 20 matches per quote, with match_count giving the total.
 
     path: PDF path, absolute or relative to the document root.
-    quotes: list of {"quote": text, "page": optional page number}. At most 2,000 characters each, from one page.
+    quotes: list of {"quote": text, "page": optional page number}. At most 200 quotes per call and 2,000 characters
+        each, from one page.
     """
     with _safe_errors():
+        if len(quotes) > MAX_QUOTES_PER_CALL:
+            raise DocumentError(
+                f"Received {len(quotes)} quotes; the limit is {MAX_QUOTES_PER_CALL} per call. "
+                "Split them across calls."
+            )
         for number, item in enumerate(quotes, 1):
             if len(item.quote) > MAX_QUOTE_CHARS:
                 raise DocumentError(
@@ -131,7 +149,7 @@ def verify_quotes(path: str, quotes: list[Quote]) -> dict[str, Any]:
             "document": document.name,
             "page_count": page_count,
             "pages_without_text": [page for page, text in texts.items() if not text],
-            "results": [verify_quote(item.quote, texts, item.page) for item in quotes],
+            "results": [_verify_capped(item, texts) for item in quotes],
         }
 
 
