@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import math
 import os
 from decimal import Decimal
 from typing import Any, NamedTuple
@@ -12,6 +13,7 @@ API_URL = "https://api.deepseek.com/chat/completions"
 MAX_OUTPUT_TOKENS = 32_768
 # A total deadline: DeepSeek sends blank keep-alive lines while it works, so a read timeout alone never fires.
 TIMEOUT_SECONDS = 300
+_MAX_EXPONENT = 100
 
 _STATUS_MESSAGES = {
     401: "DeepSeek rejected the API key (HTTP 401). Check DEEPSEEK_API_KEY.",
@@ -94,16 +96,37 @@ def _parse(body: bytes, requested_model: str) -> Completion:
         raise DeepSeekError("DeepSeek returned an empty answer.")
     try:
         # Decimal keeps numbers as written; NaN and Infinity are not JSON.
-        parsed = json.loads(content, parse_float=Decimal, parse_constant=_reject_constant)
+        parsed = json.loads(content, parse_float=_parse_decimal, parse_constant=_reject_constant)
     except (ValueError, ArithmeticError, RecursionError):
         raise DeepSeekError("DeepSeek returned invalid JSON.") from None
 
     usage, model = envelope.get("usage"), envelope.get("model")
     return Completion(
         parsed,
-        usage if isinstance(usage, dict) else None,
-        model if isinstance(model, str) else requested_model,
+        _finite_numbers(usage) if isinstance(usage, dict) else None,
+        model if isinstance(model, str) and model.isascii() else requested_model,
     )
+
+
+def _finite_numbers(usage: dict, depth: int = 3) -> dict[str, Any]:
+    """The finite numbers in a usage object, and its nested objects of them."""
+    kept: dict[str, Any] = {}
+    for name, value in usage.items():
+        if not name.isascii():
+            continue  # a lone surrogate could not be sent to the host
+        if isinstance(value, dict) and depth > 1:
+            kept[name] = _finite_numbers(value, depth - 1)
+        elif type(value) is int or (isinstance(value, float) and math.isfinite(value)):
+            kept[name] = value
+    return kept
+
+
+def _parse_decimal(text: str) -> Decimal:
+    number = Decimal(text)
+    # Turning 1e3000000 into an integer later would write out every digit.
+    if abs(number.adjusted()) > _MAX_EXPONENT:
+        raise ValueError("implausible exponent")
+    return number
 
 
 def _reject_constant(name: str) -> None:

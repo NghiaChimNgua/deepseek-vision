@@ -14,7 +14,24 @@ _LINE_BREAKS = frozenset({"\n", "\r"})
 _SUPERSCRIPT_SIGNS = frozenset("\u207a\u207b\u208a\u208b")
 # Stands for a line-end hyphen between letters. A noncharacter, so it cannot be confused with page text.
 _EOL_MARK = "\ufffe"
-_CURRENCY_CHARS = frozenset({"$", "\u20ac", "\u00a3", "\u00a5"})
+# Stands for a line-end hyphen next to a digit, which is always kept: "30-" / "day" is "30-day" or "30- day".
+_EOL_DIGIT_MARK = "\uffff"
+_ZERO_WIDTH = dict.fromkeys(map(ord, "\u200b\u200c\u200d\u2060\ufeff"))
+
+# Currency signs before an amount, as in "$", "US$", "\u20ab" or "USD".
+_SYMBOL = r"[$\u00a3\u00a5\u0e3f\u20a0-\u20cf]"
+_CURRENCY = (
+    rf"(?:[A-Z]{{0,3}}{_SYMBOL}|\b(?:USD|EUR|GBP|JPY|CNY|RMB|VND|VN\u0110|AUD|CAD|NZD|SGD|HKD|TWD|CHF|SEK|NOK"
+    r"|DKK|INR|KRW|THB|MYR|IDR|PHP|AED)(?![A-Za-z]))"
+)
+_SYMBOL_RE = re.compile(_SYMBOL)
+_AMOUNT_RE = re.compile(rf"(?:{_CURRENCY} ?)?\.?\d(?:[\d.,]*\d)?(?: ?{_CURRENCY})?")
+_SIGN_RE = re.compile(rf"(?P<sign>[-+])(?P<space> ?)(?:{_CURRENCY} ?)?$")
+_OPEN_BRACKET_RE = re.compile(rf"\( ?(?:{_CURRENCY} ?)?$")
+_CLOSE_BRACKET_RE = re.compile(rf" ?(?:{_CURRENCY} ?)?\)")
+_ENDS_WITH_CURRENCY_RE = re.compile(rf"{_CURRENCY} ?$")
+_ENDS_WITH_NUMBER_RE = re.compile(rf"\d ?(?:%|{_CURRENCY})? ?$")
+_SIGN_WINDOW = 16
 
 _CHAR_TRANSLATION = {
     # Curly single quotes
@@ -22,6 +39,7 @@ _CHAR_TRANSLATION = {
     "\u2019": "'",
     "\u201a": "'",
     "\u201b": "'",
+    "\u02bc": "'",
     # Curly double quotes
     "\u201c": '"',
     "\u201d": '"',
@@ -63,12 +81,16 @@ def _skip_one_linebreak(tokens: list[tuple[str, int, int]], idx: int) -> int | N
     return j
 
 
+_HYPHEN_RE = re.compile(f"[-{_EOL_MARK}{_EOL_DIGIT_MARK}] ?")
+
+
 class _Normalized(NamedTuple):
     """Normalized text, and the original (start, end) offsets of each of its characters."""
 
     text: str
     starts: array[int]
     ends: array[int]
+    bare: str  # without hyphens; a quote whose bare text is not in the page's cannot match
 
 
 def _fold(cluster: str) -> str:
@@ -91,7 +113,8 @@ def _group_and_fold(text: str) -> list[tuple[str, int, int]]:
         i += 1
         while i < n and unicodedata.combining(text[i]) != 0:
             i += 1
-        for ch in _fold(text[start:i]):
+        cluster = text[start:i].translate(_ZERO_WIDTH)
+        for ch in _fold(cluster) if cluster else "":
             tokens.append((ch, start, i))
     return tokens
 
@@ -107,7 +130,7 @@ def _normalize(text: str) -> _Normalized:
     while i < m:
         ch, start, end = nfkc_tokens[i]
 
-        if ch == _EOL_MARK:
+        if ch in (_EOL_MARK, _EOL_DIGIT_MARK):
             i += 1  # not text; kept, it could make a quote match the empty string
             continue
 
@@ -119,10 +142,11 @@ def _normalize(text: str) -> _Normalized:
                 i += 1
             continue
 
-        if ch in _EOL_HYPHENS and dehyphenated and dehyphenated[-1][0].isalpha():
+        if ch in _EOL_HYPHENS and dehyphenated and dehyphenated[-1][0].isalnum():
             after_lb = _skip_one_linebreak(nfkc_tokens, i + 1)
-            if after_lb is not None and after_lb < m and nfkc_tokens[after_lb][0].isalpha():
-                dehyphenated.append((_EOL_MARK, start, end))
+            if after_lb is not None and after_lb < m and nfkc_tokens[after_lb][0].isalnum():
+                between_letters = dehyphenated[-1][0].isalpha() and nfkc_tokens[after_lb][0].isalpha()
+                dehyphenated.append((_EOL_MARK if between_letters else _EOL_DIGIT_MARK, start, end))
                 i = after_lb
                 continue
 
@@ -149,35 +173,120 @@ def _normalize(text: str) -> _Normalized:
         starts.pop()
         ends.pop()
 
-    return _Normalized("".join(out_chars), starts, ends)
+    normalized = "".join(out_chars)
+    return _Normalized(normalized, starts, ends, _HYPHEN_RE.sub("", normalized))
 
 
 # Quotes arrive in batches for the same pages.
 _normalize_page = lru_cache(maxsize=2048)(_normalize)
 
 
+@lru_cache(maxsize=8)
 def _quote_pattern(norm_quote: str) -> re.Pattern[str]:
-    """Match the quote exactly, but let a line-end hyphen on either side be kept or removed."""
-    parts: list[str] = []
-    for ch, following in zip(norm_quote, norm_quote[1:] + " "):
+    """Match the quote exactly, but let a line-end hyphen on either side be kept or, between letters, removed."""
+    # The lookbehind only saves time; _has_valid_boundaries decides.
+    parts: list[str] = [r"(?<!\w)" if _is_word_char(norm_quote[0]) else ""]
+    previous = ""
+    for ch, following in zip(norm_quote, norm_quote[1:] + "\n"):
         if ch == _EOL_MARK:
             parts.append(f"[-{_EOL_MARK}]?")
+        elif ch == _EOL_DIGIT_MARK:
+            parts.append(f"(?:- ?|{_EOL_DIGIT_MARK})")
+        elif ch == "-" and following == " ":
+            parts.append(f"(?:- |{_EOL_DIGIT_MARK})")
         elif ch == "-":
-            parts.append(f"[-{_EOL_MARK}]")
+            parts.append(f"[-{_EOL_MARK}{_EOL_DIGIT_MARK}]")
+        elif ch == " " and previous == "-":
+            pass  # matched together with the hyphen
         else:
             parts.append(re.escape(ch))
             if ch.isalpha() and following.isalpha():
                 parts.append(f"{_EOL_MARK}?")
+        previous = ch
     return re.compile("".join(parts))
 
 
-def _has_valid_boundaries(text: str, start: int, end: int) -> bool:
-    """Reject matches that begin or end inside a word or number."""
+def _spans_line_break(page: _Normalized, page_text: str, index: int) -> bool:
+    """Whether the normalized character at index is whitespace that holds a line break."""
+    return page.text[index : index + 1] == " " and any(
+        ch in _LINE_BREAKS for ch in page_text[page.starts[index] : page.ends[index]]
+    )
+
+
+def _drops_sign(page: _Normalized, page_text: str, start: int, end: int) -> bool:
+    """Whether the match leaves out a sign or accounting brackets that belong to its amount.
+
+    A minus or plus before an amount is its sign, with or without a space or a currency between them, unless it
+    joins two words or numbers ("10-100", "CI-2026"), follows a number on its line ("10 - 100"), or is a spaced
+    bullet that starts a line and introduces a counted thing ("- 500 units"). A minus attached to the end of a
+    number is its sign unless it joins ("10-100", "30-day"). Brackets around nothing but an amount make it negative,
+    unless it is a percentage ("(8%)") or a plain integer followed by a lowercase word ("thirty (30) days").
+    """
+    text = page.text
+
+    if text[end - 1].isdigit():
+        following = text[end : end + 2]
+        if following[:1] == _EOL_DIGIT_MARK:
+            return True  # "500-" at a line end: a trailing minus or a joining hyphen?
+        if following[:1] == "-" and not (
+            _is_word_char(following[1:]) or _SYMBOL_RE.match(following[1:])
+        ):
+            return True
+
+    amount = _AMOUNT_RE.match(text, start)
+    if amount is None:
+        return False
+    window = max(0, start - _SIGN_WINDOW)
+    # With the match's own currency symbol, so that "$500" in "-US$500" is seen.
+    head = text[window : start + (_SYMBOL_RE.match(text, start) is not None)]
+
+    opening = _OPEN_BRACKET_RE.search(head)
+    closing = _CLOSE_BRACKET_RE.match(text, end)
+    if opening and closing and _AMOUNT_RE.fullmatch(text, start, end):
+        after = closing.end()
+        is_count = (
+            text[start:end].isdecimal()
+            and opening[0] == "("
+            and closing[0] == ")"
+            and text[after : after + 1] == " "
+            and text[after + 1 : after + 2].islower()
+            and not _spans_line_break(page, page_text, after)
+        )
+        if not is_count:
+            return True
+
+    sign = _SIGN_RE.search(head)
+    if sign is None:
+        return False
+    at = window + sign.start("sign")
+    before = text[max(0, at - _SIGN_WINDOW) : at]
+    if _ENDS_WITH_CURRENCY_RE.search(before):
+        # "USD -500", but "10 USD - 20 USD" is a range.
+        return not _ENDS_WITH_NUMBER_RE.search(before)
+    if before and _is_word_char(before[-1]) and not sign["space"]:
+        return False
+    if not before or _spans_line_break(page, page_text, at - 1):
+        after = amount.end()
+        return not (
+            sign["space"]
+            and text[after : after + 1] == " "
+            and text[after + 1 : after + 2].isalpha()
+            and not _ENDS_WITH_CURRENCY_RE.match(text, after + 1)
+            and not _spans_line_break(page, page_text, after)
+        )
+    return not (sign["space"] and _ENDS_WITH_NUMBER_RE.search(before))
+
+
+def _has_valid_boundaries(page: _Normalized, page_text: str, start: int, end: int) -> bool:
+    """Reject matches that begin or end inside a word, a number or a signed amount."""
+    text = page.text
     first = text[start]
     last = text[end - 1]
 
     if text[start - 1 : start] == _EOL_MARK or text[end : end + 1] == _EOL_MARK:
         return False
+    if first == _EOL_DIGIT_MARK:
+        return False  # "-20" is not in "10-" / "20"
 
     if start > 0:
         prev = text[start - 1]
@@ -189,24 +298,6 @@ def _has_valid_boundaries(text: str, start: int, end: int) -> bool:
                 return False
             if prev == "," and start >= 2 and text[start - 2].isdigit():
                 return False
-            if prev in ("+", "-") and (start < 2 or not _is_word_char(text[start - 2])):
-                return False
-            if (
-                prev in _CURRENCY_CHARS
-                and start >= 2
-                and text[start - 2] in ("+", "-")
-                and (start < 3 or not _is_word_char(text[start - 3]))
-            ):
-                return False
-
-        if (
-            first in _CURRENCY_CHARS
-            and start + 1 < end
-            and text[start + 1].isdigit()
-            and prev in ("+", "-")
-            and (start < 2 or not _is_word_char(text[start - 2]))
-        ):
-            return False
 
         if (
             first in (".", ",")
@@ -235,18 +326,21 @@ def _has_valid_boundaries(text: str, start: int, end: int) -> bool:
         ):
             return False
 
-    return True
+    return not _drops_sign(page, page_text, start, end)
 
 
 def _find_matches_on_page(
-    pattern: re.Pattern[str], page_num: int, page_text: str
+    quote: _Normalized, page_num: int, page_text: str
 ) -> list[dict[str, int]]:
     page = _normalize_page(page_text)
     matches: list[dict[str, int]] = []
+    if quote.bare not in page.bare:
+        return matches
+    pattern = _quote_pattern(quote.text)
     pos = 0
     while found := pattern.search(page.text, pos):
         start, end = found.span()
-        if _has_valid_boundaries(page.text, start, end):
+        if _has_valid_boundaries(page, page_text, start, end):
             matches.append(
                 {"page": page_num, "start": page.starts[start], "end": page.ends[end - 1]}
             )
@@ -264,19 +358,17 @@ def verify_quote(
     Returns ``{"quote": str, "status": ..., "claimed_page": int | None, "matches": [...]}``
     where ``start`` and ``end`` are character offsets into the original page text.
     """
-    norm_quote = _normalize(quote).text
-    if not norm_quote:
+    norm_quote = _normalize(quote)
+    if not norm_quote.text:
         return {
             "quote": quote,
             "status": "not_found",
             "claimed_page": page,
             "matches": [],
         }
-    pattern = _quote_pattern(norm_quote)
-
     if page is not None:
         claimed_text = pages.get(page, "")
-        claimed_matches = _find_matches_on_page(pattern, page, claimed_text)
+        claimed_matches = _find_matches_on_page(norm_quote, page, claimed_text)
         if claimed_matches:
             return {
                 "quote": quote,
@@ -289,7 +381,7 @@ def verify_quote(
         for p_num in sorted(pages):
             if p_num == page:
                 continue
-            other_matches.extend(_find_matches_on_page(pattern, p_num, pages[p_num]))
+            other_matches.extend(_find_matches_on_page(norm_quote, p_num, pages[p_num]))
 
         if other_matches:
             return {
@@ -299,7 +391,7 @@ def verify_quote(
                 "matches": other_matches,
             }
 
-        status = "no_text" if not claimed_text.strip() else "not_found"
+        status = "no_text" if page in pages and not claimed_text.strip() else "not_found"
         return {
             "quote": quote,
             "status": status,
@@ -313,7 +405,7 @@ def verify_quote(
         text = pages[p_num]
         if text.strip():
             has_any_text = True
-        all_matches.extend(_find_matches_on_page(pattern, p_num, text))
+        all_matches.extend(_find_matches_on_page(norm_quote, p_num, text))
 
     if all_matches:
         return {

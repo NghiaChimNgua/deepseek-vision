@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 import io
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import pypdfium2 as pdfium
 import pytest
 from PIL import Image
 from reportlab.lib.pagesizes import letter
 from reportlab.lib.pdfencrypt import StandardEncryption
 from reportlab.pdfgen import canvas
 
+from deepseek_vision import pdf
 from deepseek_vision.pdf import (
     DocumentError,
     extract_pages,
@@ -440,3 +443,53 @@ def test_extract_pages_restores_line_end_hyphens(tmp_path: Path, monkeypatch: py
         "pypdfium2.PdfTextPage.get_text_range", lambda self: "sign this agree\x02ment on 10-\r\n20 May"
     )
     assert extract_pages(pdf)[1] == {1: expected}
+
+
+def _slow_pdf(path: Path) -> Path:
+    """A tiny file whose page takes more than a minute to render: 200,000 page-size fills."""
+    page = canvas.Canvas(str(path), pageCompression=1)
+    page.addLiteral("0 0 600 700 re f\n" * 200_000)
+    page.showPage()
+    page.drawString(72, 700, "second page")
+    page.save()
+    return path
+
+
+def test_slow_render_stops_at_the_deadline_and_releases_the_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    slow = _slow_pdf(tmp_path / "slow.pdf")
+    normal = make_finance_pdf(tmp_path / "normal.pdf")
+    monkeypatch.setattr(pdf, "RENDER_SECONDS", 0.3)
+    for render in (lambda: render_page(slow, 1, dpi=400), lambda: render_contact_sheet(slow)):
+        started = time.monotonic()
+        with pytest.raises(DocumentError, match="took too long"):
+            render()
+        assert time.monotonic() - started < 10
+        assert not pdf._PDFIUM_LOCK.locked()
+    monkeypatch.undo()
+    assert render_page(normal, 1).startswith(b"\x89PNG")
+    assert extract_pages(slow, "2")[1] == {2: "second page"}
+
+
+def test_contact_sheet_pages_share_one_deadline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    deadlines = []
+    original = pdf._render_pdf_page_to_pil
+    monkeypatch.setattr(
+        pdf, "_render_pdf_page_to_pil", lambda page, scale, end: deadlines.append(end) or original(page, scale, end)
+    )
+    render_contact_sheet(make_trade_pdf(tmp_path / "trade.pdf"))
+    assert len(deadlines) == 3 and len(set(deadlines)) == 1
+
+
+@pytest.mark.parametrize(
+    "builder", [make_finance_pdf, make_contract_pdf, make_trade_pdf, make_scanned_pdf], ids=lambda b: b.__name__
+)
+def test_render_is_identical_to_a_plain_pdfium_render(tmp_path: Path, builder) -> None:
+    path = builder(tmp_path / "doc.pdf")
+    document = pdfium.PdfDocument(path)
+    for number in range(1, len(document) + 1):
+        plain = document[number - 1].render(scale=150 / 72).to_pil()
+        ours = Image.open(io.BytesIO(render_page(path, number, dpi=150)))
+        assert (ours.mode, ours.size, ours.tobytes()) == (plain.mode, plain.size, plain.tobytes())
+    document.close()
