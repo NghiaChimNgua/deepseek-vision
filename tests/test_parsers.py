@@ -1293,3 +1293,142 @@ def test_xlsx_empty_cells_comments_charts_textboxes_durations_big_ints_and_dtd_b
         zout.writestr("xl/worksheets/sheet1.bin", XXE_XML)
     with pytest.raises(DocumentError, match="DTD|entity"):
         parse(p_dtd, "xlsx")
+
+
+def test_pptx_charts_hidden_slide_odd_shape_linebreaks_empty_cells_smartart_and_altcontent(tmp_path):
+    from lxml import etree
+    from pptx import Presentation
+    from pptx.chart.data import CategoryChartData
+    from pptx.enum.chart import XL_CHART_TYPE
+    from pptx.util import Inches
+
+    prs = Presentation()
+    s1 = prs.slides.add_slide(prs.slide_layouts[5])
+    s1.shapes.title.text = "Sales\x0bOverview"  # P11: vertical tab line break
+
+    # P8: Chart with categories and series
+    cd = CategoryChartData()
+    cd.categories = ["Q1", "Q2"]
+    cd.add_series("Rev", (10, 20))
+    chart_shape = s1.shapes.add_chart(XL_CHART_TYPE.COLUMN_CLUSTERED, Inches(1), Inches(1), Inches(4), Inches(3), cd)
+    chart_shape.chart.has_title = True
+    chart_shape.chart.chart_title.text_frame.text = "Quarterly Rev"
+
+    # P2: Table with empty middle cell
+    tbl = s1.shapes.add_table(2, 3, Inches(1), Inches(4.5), Inches(6), Inches(1.2)).table
+    tbl.cell(0, 0).text = "Item"
+    tbl.cell(0, 1).text = "2025"
+    tbl.cell(0, 2).text = "2026"
+    tbl.cell(1, 0).text = "Rent"
+    tbl.cell(1, 1).text = ""
+    tbl.cell(1, 2).text = "500"
+
+    # P9: Odd <p:sp> with neither geometry nor txBox="1" (triggers NotImplementedError on shape.shape_type)
+    p_ns = "http://schemas.openxmlformats.org/presentationml/2006/main"
+    a_ns = "http://schemas.openxmlformats.org/drawingml/2006/main"
+    mc_ns = "http://schemas.openxmlformats.org/markup-compatibility/2006"
+    odd_sp = etree.fromstring(
+        f'<p:sp xmlns:p="{p_ns}" xmlns:a="{a_ns}">'
+        f'<p:nvSpPr><p:cNvPr id="99" name="Odd"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>'
+        f"<p:spPr/>"
+        f"<p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>ODD_SHAPE_OK</a:t></a:r></a:p></p:txBody>"
+        f"</p:sp>"
+    )
+    s1.shapes._spTree.append(odd_sp)
+
+    # P8: SmartArt / generic graphicFrame (neither table nor chart)
+    smartart_gf = etree.fromstring(
+        f'<p:graphicFrame xmlns:p="{p_ns}" xmlns:a="{a_ns}">'
+        f'<p:nvGraphicFramePr><p:cNvPr id="100" name="Diagram"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr>'
+        f'<p:xfrm><a:off x="0" y="0"/><a:ext cx="1000" cy="1000"/></p:xfrm>'
+        f'<a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/diagram"/></a:graphic>'
+        f"</p:graphicFrame>"
+    )
+    s1.shapes._spTree.append(smartart_gf)
+
+    # P8: mc:AlternateContent shape on slide
+    alt_el = etree.fromstring(
+        f'<mc:AlternateContent xmlns:mc="{mc_ns}" xmlns:p="{p_ns}" xmlns:a="{a_ns}">'
+        f'<mc:Choice Requires="p14"><p:sp><p:nvSpPr><p:cNvPr id="101" name="Alt"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>'
+        f"<p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:t>ALT_CONTENT_TEXT</a:t></a:r></a:p></p:txBody></p:sp></mc:Choice>"
+        f"</mc:AlternateContent>"
+    )
+    s1.shapes._spTree.append(alt_el)
+
+    # P8: Hidden slide
+    s1._element.set("show", "0")
+
+    p = tmp_path / "adv.pptx"
+    prs.save(p)
+
+    parts, warnings = parse(p, "pptx")
+    assert_valid_parts(parts)
+    text = parts[0].text
+    assert "\x0b" not in text
+    assert "Sales\nOverview" in text
+    assert "Quarterly Rev" in text
+    assert "Q1" in text and "Q2" in text and "Rev" in text and "10" in text and "20" in text
+    assert "Rent |  | 500" in text
+    assert "ODD_SHAPE_OK" in text
+    assert "ALT_CONTENT_TEXT" in text
+
+    joined_w = " | ".join(warnings).lower()
+    assert "hidden" in joined_w and "slide 1" in joined_w
+    assert "graphic" in joined_w or "smartart" in joined_w
+
+
+def test_docx_and_pptx_xml_text_coverage_property(tmp_path):
+    """Every text token in DOCX/PPTX XML is either returned in part.text or accounted for by a warning."""
+    import zipfile
+
+    from lxml import etree
+
+    # DOCX coverage across body, tables, sdt, customXml, bdo, math, headers/footers, footnotes, endnotes
+    p_docx = make_docx_rich(tmp_path / "cov.docx")
+    parts, warnings = parse(p_docx, "docx")
+    full_docx = "\n".join(pt.text for pt in parts)
+    w_ns = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+    t_tag = f"{{{w_ns}}}t"
+    del_tag = f"{{{w_ns}}}del"
+    txbx_tag = f"{{{w_ns}}}txbxContent"
+
+    with zipfile.ZipFile(p_docx, "r") as zf:
+        for name in zf.namelist():
+            if not (name.startswith("word/") and name.endswith(".xml")):
+                continue
+            if name in ("word/styles.xml", "word/settings.xml", "word/fontTable.xml", "word/numbering.xml"):
+                continue
+            if name == "word/comments.xml":
+                assert any("comment" in w.lower() for w in warnings)
+                continue
+            root = etree.fromstring(zf.read(name))
+            for t_el in root.iter(t_tag):
+                txt = (t_el.text or "").strip()
+                if not txt or txt == "---":
+                    continue
+                ancestors = {a.tag for a in t_el.iterancestors()}
+                if del_tag in ancestors:
+                    assert txt not in full_docx
+                elif txbx_tag in ancestors:
+                    assert any("text box" in w.lower() for w in warnings)
+                else:
+                    assert txt in full_docx, f"DOCX XML text {txt!r} from {name} lost without warning"
+
+    # PPTX coverage across slides, groups, tables, charts, notes
+    p_pptx = make_pptx_rich(tmp_path / "cov.pptx")
+    parts, warnings = parse(p_pptx, "pptx")
+    full_pptx = "\n".join(pt.text for pt in parts)
+    a_t_tag = "{http://schemas.openxmlformats.org/drawingml/2006/main}t"
+    with zipfile.ZipFile(p_pptx, "r") as zf:
+        for name in zf.namelist():
+            if not (
+                (name.startswith("ppt/slides/slide") or name.startswith("ppt/notesSlides/notesSlide"))
+                and name.endswith(".xml")
+            ):
+                continue
+            root = etree.fromstring(zf.read(name))
+            for t_el in root.iter(a_t_tag):
+                txt = (t_el.text or "").strip()
+                if not txt or txt.isdigit():
+                    continue
+                assert txt in full_pptx, f"PPTX XML text {txt!r} from {name} lost without warning"

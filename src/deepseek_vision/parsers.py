@@ -1863,8 +1863,12 @@ def _parse_xlsx(path: Path) -> tuple[list[PartTuple], list[str]]:
     return all_parts or [PartTuple("workbook", "", [])], warnings
 
 
-def _pptx_table_cell_text(tc_el: etree._Element) -> str:
-    """Extract paragraph text from one DrawingML <a:tc> table cell."""
+def _pptx_clean_text(text: str) -> str:
+    return text.replace("\r\n", "\n").replace("\r", "\n").replace("\x0b", "\n").strip()
+
+
+def _pptx_extract_xml_paragraphs(el: etree._Element) -> list[str]:
+    """Extract paragraph texts from DrawingML <a:p> elements under el."""
     p_tag = f"{{{_A_NS}}}p"
     r_tag = f"{{{_A_NS}}}r"
     t_tag = f"{{{_A_NS}}}t"
@@ -1872,10 +1876,7 @@ def _pptx_table_cell_text(tc_el: etree._Element) -> str:
     fld_tag = f"{{{_A_NS}}}fld"
 
     paras: list[str] = []
-    tx_body = tc_el.find(f"{{{_A_NS}}}txBody")
-    if tx_body is None:
-        return ""
-    for p_el in tx_body.findall(p_tag):
+    for p_el in el.iter(p_tag):
         pieces: list[str] = []
         for child in p_el:
             if child.tag in (r_tag, fld_tag):
@@ -1883,15 +1884,74 @@ def _pptx_table_cell_text(tc_el: etree._Element) -> str:
                 if t_el is not None and t_el.text:
                     pieces.append(t_el.text)
             elif child.tag == br_tag:
-                pieces.append(" ")
-        txt = "".join(pieces).strip()
+                pieces.append("\n")
+        txt = _pptx_clean_text("".join(pieces))
         if txt:
             paras.append(txt)
-    return " ".join(paras)
+    return paras
+
+
+def _pptx_table_cell_text(tc_el: etree._Element) -> str:
+    """Extract paragraph text from one DrawingML <a:tc> table cell."""
+    tx_body = tc_el.find(f"{{{_A_NS}}}txBody")
+    if tx_body is None:
+        return ""
+    return " ".join(_pptx_extract_xml_paragraphs(tx_body))
+
+
+def _pptx_extract_chart_blocks(shape: object, loc_prefix: str) -> list[Block]:
+    """Extract title, categories, and series values from a python-pptx chart shape."""
+    blocks: list[Block] = []
+    try:
+        chart = shape.chart
+    except Exception:
+        return blocks
+
+    try:
+        if chart.has_title and chart.chart_title.has_text_frame:
+            title = _pptx_clean_text(chart.chart_title.text_frame.text)
+            if title:
+                blocks.append(Block(title, [(0, len(title), f"{loc_prefix}, title", {})], None))
+    except Exception:
+        pass
+
+    try:
+        for p_idx, plot in enumerate(chart.plots, start=1):
+            cats: list[str] = []
+            try:
+                cats = [_pptx_clean_text(str(c)) for c in plot.categories]
+            except Exception:
+                cats = []
+            if any(cats):
+                cat_items: list[tuple[str, str, dict[str, str]]] = [("", "", {})]
+                for c_i, c_val in enumerate(cats, start=1):
+                    cat_items.append((c_val, f"{loc_prefix}, category {c_i}", {}))
+                blk = _join_cells(cat_items)
+                if blk.text:
+                    blocks.append(blk)
+            for s_idx, series in enumerate(plot.series, start=1):
+                s_name = _pptx_clean_text(str(series.name or "")) or f"Series {s_idx}"
+                items: list[tuple[str, str, dict[str, str]]] = [
+                    (s_name, f"{loc_prefix}, series {s_idx}", {})
+                ]
+                for v_idx, val in enumerate(series.values, start=1):
+                    v_txt = _format_xlsx_value(val) if val is not None else ""
+                    v_loc = (
+                        f"{loc_prefix}, series {s_idx} ({s_name}), {cats[v_idx - 1]}"
+                        if v_idx - 1 < len(cats) and cats[v_idx - 1]
+                        else f"{loc_prefix}, series {s_idx} ({s_name}), value {v_idx}"
+                    )
+                    items.append((v_txt, v_loc, {}))
+                blk = _join_cells(items)
+                if blk.text:
+                    blocks.append(blk)
+    except Exception:
+        pass
+    return blocks
 
 
 def _parse_pptx(path: Path) -> tuple[list[PartTuple], list[str]]:
-    """Parse a PPTX presentation with one part per slide, grouped shapes, tables, and speaker notes."""
+    """Parse a PPTX presentation with one part per slide, grouped shapes, tables, charts, and speaker notes."""
     from pptx import Presentation
     from pptx.enum.shapes import MSO_SHAPE_TYPE
 
@@ -1909,20 +1969,37 @@ def _parse_pptx(path: Path) -> tuple[list[PartTuple], list[str]]:
     all_parts: list[PartTuple] = []
     total_chars = 0
     image_count = 0
+    skipped_charts = 0
+    skipped_graphics = 0
+    huge_spans = 0
+    blip_tag = f"{{{_A_NS}}}blip"
+    mc_alt = f"{{{_MC_NS}}}AlternateContent"
+    mc_choice = f"{{{_MC_NS}}}Choice"
+    mc_fallback = f"{{{_MC_NS}}}Fallback"
 
     for slide_num, slide in enumerate(slides, start=1):
+        if str(slide._element.get("show", "")).lower() in ("0", "false"):
+            warnings.append(f"Slide {slide_num} is hidden; its contents were included.")
+
         title_shape = slide.shapes.title
         shape_num = 0
         group_num = 0
         table_num = 0
+        chart_num = 0
+        alt_num = 0
 
         def iter_slide_blocks() -> Iterable[Block]:
-            nonlocal image_count, shape_num, group_num, table_num
+            nonlocal image_count, skipped_charts, skipped_graphics, huge_spans
+            nonlocal shape_num, group_num, table_num, chart_num, alt_num
             # Iterative DFS over shapes and nested groups (depth capped at 64).
             stack: list[tuple[object, str, int]] = [(s, "", 0) for s in reversed(list(slide.shapes))]
             while stack:
                 shape, grp_prefix, depth = stack.pop()
-                stype = shape.shape_type
+                try:
+                    stype = shape.shape_type
+                except NotImplementedError:
+                    stype = None
+
                 if stype == MSO_SHAPE_TYPE.PICTURE:
                     image_count += 1
                     continue
@@ -1934,7 +2011,7 @@ def _parse_pptx(path: Path) -> tuple[list[PartTuple], list[str]]:
                             stack.append((child, prefix, depth + 1))
                     continue
 
-                if shape.has_table:
+                if getattr(shape, "has_table", False):
                     table_num += 1
                     tbl_el = shape.table._tbl
                     tr_tag = f"{{{_A_NS}}}tr"
@@ -1946,20 +2023,43 @@ def _parse_pptx(path: Path) -> tuple[list[PartTuple], list[str]]:
                             c_idx += 1
                             if tc.get("hMerge") in ("1", "true") or tc.get("vMerge") in ("1", "true"):
                                 continue
+                            gspan = _html_parse_span_attr(tc.get("gridSpan"))
+                            if gspan > MAX_TABLE_COLSPAN:
+                                huge_spans += 1
+                                gspan = 1
                             cell_txt = _pptx_table_cell_text(tc)
-                            if cell_txt:
-                                loc = f"{grp_prefix}table {table_num}, row {r_idx}, cell {c_idx}"
-                                items.append((cell_txt, loc, {}))
+                            loc = f"{grp_prefix}table {table_num}, row {r_idx}, cell {c_idx}"
+                            items.append((cell_txt, loc, {}))
+                            if 2 <= gspan <= _MAX_COLSPAN_PAD:
+                                for _ in range(gspan - 1):
+                                    items.append(("", "", {}))
                         block = _join_cells(items)
                         if block.text:
                             yield block
                     continue
 
-                if shape.has_text_frame:
-                    paras = [
-                        p.text.replace("\r\n", "\n").replace("\r", "\n").strip()
-                        for p in shape.text_frame.paragraphs
-                    ]
+                if getattr(shape, "has_chart", False):
+                    chart_num += 1
+                    chart_blocks = _pptx_extract_chart_blocks(shape, f"{grp_prefix}chart {chart_num}")
+                    if chart_blocks:
+                        yield from chart_blocks
+                    else:
+                        skipped_charts += 1
+                    continue
+
+                el = getattr(shape, "_element", None)
+                if el is not None and isinstance(el.tag, str) and el.tag.endswith("}graphicFrame"):
+                    skipped_graphics += 1
+                    continue
+
+                # Count embedded pictures inside placeholders or non-picture shapes.
+                if el is not None:
+                    blips = len(el.findall(f".//{blip_tag}"))
+                    if blips:
+                        image_count += blips
+
+                if getattr(shape, "has_text_frame", False):
+                    paras = [_pptx_clean_text(p.text) for p in shape.text_frame.paragraphs]
                     paras = [p for p in paras if p]
                     if not paras:
                         continue
@@ -1972,11 +2072,37 @@ def _parse_pptx(path: Path) -> tuple[list[PartTuple], list[str]]:
                         loc = base_loc if len(paras) == 1 else f"{base_loc}, paragraph {p_idx}"
                         yield Block(p_txt, [(0, len(p_txt), loc, {})], None)
 
+            # Inspect mc:AlternateContent shapes on slide (python-pptx slide.shapes omits them).
+            sp_tree = getattr(slide.shapes, "_spTree", None)
+            if sp_tree is not None:
+                for child in sp_tree:
+                    if child.tag != mc_alt:
+                        continue
+                    choice = child.find(mc_choice)
+                    chosen = choice if choice is not None else child.find(mc_fallback)
+                    if chosen is None:
+                        continue
+                    blips = len(chosen.findall(f".//{blip_tag}"))
+                    if blips:
+                        image_count += blips
+                    alt_paras = _pptx_extract_xml_paragraphs(chosen)
+                    if alt_paras:
+                        alt_num += 1
+                        for p_idx, p_txt in enumerate(alt_paras, start=1):
+                            loc = (
+                                f"alternate content {alt_num}"
+                                if len(alt_paras) == 1
+                                else f"alternate content {alt_num}, paragraph {p_idx}"
+                            )
+                            yield Block(p_txt, [(0, len(p_txt), loc, {})], None)
+                    elif not blips:
+                        skipped_graphics += 1
+
             if slide.has_notes_slide:
                 notes_tf = slide.notes_slide.notes_text_frame
                 if notes_tf is not None:
                     for p in notes_tf.paragraphs:
-                        n_txt = p.text.replace("\r\n", "\n").replace("\r", "\n").strip()
+                        n_txt = _pptx_clean_text(p.text)
                         if n_txt:
                             yield Block(n_txt, [(0, len(n_txt), "notes", {})], None)
 
@@ -2002,6 +2128,14 @@ def _parse_pptx(path: Path) -> tuple[list[PartTuple], list[str]]:
 
     if image_count:
         warnings.append(f"Skipped {image_count} image(s); images are not read (no OCR).")
+    if skipped_charts:
+        warnings.append(f"Skipped {skipped_charts} unreadable chart(s) in PPTX.")
+    if skipped_graphics:
+        warnings.append(f"Skipped {skipped_graphics} SmartArt or graphic frame element(s) in PPTX.")
+    if huge_spans:
+        warnings.append(
+            f"Ignored {huge_spans} table cell span attribute(s) exceeding {MAX_TABLE_COLSPAN:,}."
+        )
     return all_parts or [PartTuple("presentation", "", [])], warnings
 
 
