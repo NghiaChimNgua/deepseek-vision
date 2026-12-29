@@ -9,7 +9,14 @@ dependencies = [
     "pypdfium2>=5",
     "pillow",
     "httpx2",
+    "python-docx",
+    "openpyxl",
+    "python-pptx",
+    "lxml",
 ]
+
+[project.optional-dependencies]
+web = ["crawl4ai>=0.9.7,<0.10"]
 
 [project.scripts]
 deepseek-vision = "deepseek_vision.server:main"
