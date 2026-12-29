@@ -1059,3 +1059,163 @@ def test_csv_delimiter_priority_over_decimal_commas_and_empty_cell_slots(tmp_pat
     assert by_loc["row 2, column 1 (Item)"] == "Rent"
     assert "row 2, column 2 (2025)" not in by_loc
     assert by_loc["row 2, column 3 (2026)"] == "500"
+
+
+def test_docx_sdt_tables_equations_symbols_endnotes_numbering_sup_strike_vanish_and_empty_cells(tmp_path):
+    import io
+    import zipfile
+
+    import docx
+    from docx.oxml import parse_xml
+
+    w_ns = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+    w_decl = f'xmlns:w="{w_ns}"'
+
+    d = docx.Document()
+    # P6: Automatic list numbering via style ("List Number")
+    d.add_paragraph("Clause one", style="List Number")
+    d.add_paragraph("Clause two", style="List Number")
+
+    # P3: w:sym + m:oMath + w:bdo + w:dir + w:customXml paragraph
+    p_sym = d.add_paragraph("Area is ")
+    p_sym._p.append(parse_xml(f'<w:r {w_decl}><w:sym w:font="Symbol" w:char="F0B3"/></w:r>'))
+    p_sym.add_run(" 5")
+
+    p_math = d.add_paragraph("Formula: ")
+    p_math._p.append(
+        parse_xml(
+            '<m:oMath xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math">'
+            "<m:r><m:t>x=42</m:t></m:r></m:oMath>"
+        )
+    )
+
+    p_bdo = d.add_paragraph("Dir: ")
+    p_bdo._p.append(parse_xml(f'<w:bdo {w_decl} w:val="ltr"><w:r><w:t>BDO_OK</w:t></w:r></w:bdo>'))
+    p_bdo._p.append(parse_xml(f'<w:dir {w_decl} w:val="ltr"><w:r><w:t> DIR_OK</w:t></w:r></w:dir>'))
+
+    d.element.body.append(
+        parse_xml(
+            f'<w:customXml {w_decl} w:element="clause">'
+            f"<w:p><w:r><w:t>CUSTOM_XML_TEXT</w:t></w:r></w:p></w:customXml>"
+        )
+    )
+    d.element.body.append(
+        parse_xml(
+            f'<w:altChunk {w_decl} '
+            f'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" r:id="rId99"/>'
+        )
+    )
+
+    # P4: superscript after digit vs after letter
+    p_sup = d.add_paragraph("Value 1,000")
+    r_sup = p_sup.add_run("1")
+    r_sup.font.superscript = True
+    p_sup.add_run(" and m")
+    r_sup2 = p_sup.add_run("2")
+    r_sup2.font.superscript = True
+
+    # P7: struck-through and hidden text
+    p_sv = d.add_paragraph("Price ")
+    r_strike = p_sv.add_run("$100")
+    r_strike.font.strike = True
+    p_sv.add_run(" ")
+    r_vanish = p_sv.add_run("SECRET_VANISH")
+    r_vanish.font.hidden = True
+    p_sv.add_run("$80")
+
+    # P2 & P3: table with empty cell, gridSpan=2, w:sdt-wrapped row AND w:sdt-wrapped cell
+    tbl = d.add_table(rows=4, cols=3)
+    for c_i, txt in enumerate(["Item", "2025", "2026"]):
+        tbl.cell(0, c_i).text = txt
+    tbl.cell(1, 0).text = "Rent"
+    tbl.cell(1, 1).text = ""
+    tbl.cell(1, 2).text = "500"
+    tbl.cell(2, 0).text = "SDT_ROW"
+    tbl.cell(2, 1).text = "SDT_CELL"
+    tbl.cell(2, 2).text = "AFTER_SDT_CELL"
+    tbl.cell(3, 0).text = "MergedHead"
+    tbl.cell(3, 2).text = "TailCol"
+    # Make row 3 cell 0 have gridSpan=2 and remove cell 1
+    tr3 = tbl._tbl.tr_lst[3]
+    tc3_0, tc3_1 = tr3.tc_lst[0], tr3.tc_lst[1]
+    tc3_0.get_or_add_tcPr().append(parse_xml(f'<w:gridSpan {w_decl} w:val="2"/>'))
+    tr3.remove(tc3_1)
+
+    # Wrap row 2 cell 1 in w:sdt, AND wrap row 2 itself in w:sdt
+    tr2 = tbl._tbl.tr_lst[2]
+    tc2_1 = tr2.tc_lst[1]
+    sdt_tc = parse_xml(f"<w:sdt {w_decl}><w:sdtContent/></w:sdt>")
+    tc2_1.addprevious(sdt_tc)
+    sdt_tc[0].append(tc2_1)
+    sdt_tr = parse_xml(f"<w:sdt {w_decl}><w:sdtContent/></w:sdt>")
+    tr2.addprevious(sdt_tr)
+    sdt_tr[0].append(tr2)
+
+    raw_buf = io.BytesIO()
+    d.save(raw_buf)
+    raw_buf.seek(0)
+
+    # Inject word/endnotes.xml and relationship
+    endnotes_xml = (
+        f'<?xml version="1.0" encoding="UTF-8"?>'
+        f'<w:endnotes {w_decl}>'
+        f'<w:endnote w:type="separator" w:id="-1"><w:p><w:r><w:t>---</w:t></w:r></w:p></w:endnote>'
+        f'<w:endnote w:id="1"><w:p><w:r><w:t>Endnote legal caveat</w:t></w:r></w:p></w:endnote>'
+        f"</w:endnotes>"
+    ).encode("utf-8")
+
+    out_path = tmp_path / "full_docx.docx"
+    with zipfile.ZipFile(raw_buf, "r") as zin, zipfile.ZipFile(out_path, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+        for item in zin.infolist():
+            data = zin.read(item.filename)
+            if item.filename == "word/_rels/document.xml.rels":
+                data = data.replace(
+                    b"</Relationships>",
+                    b'<Relationship Id="rIdEndnotes" '
+                    b'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/endnotes" '
+                    b'Target="endnotes.xml"/></Relationships>',
+                )
+            elif item.filename == "[Content_Types].xml":
+                data = data.replace(
+                    b"</Types>",
+                    b'<Override PartName="/word/endnotes.xml" '
+                    b'ContentType="application/vnd.openxmlformats-officedocument.'
+                    b'wordprocessingml.endnotes+xml"/></Types>',
+                )
+            zout.writestr(item, data)
+        zout.writestr("word/endnotes.xml", endnotes_xml)
+
+    parts, warnings = parse(out_path, "docx")
+    assert_valid_parts(parts)
+    full = "\n".join(pt.text for pt in parts)
+    by_loc = {s.location: parts[0].text[s.start : s.end] for s in parts[0].spans}
+
+    # P3: equations, bdo, dir, customXml, sdt row/cell, endnotes all present
+    assert "Formula: x=42" in full
+    assert "BDO_OK" in full and "DIR_OK" in full
+    assert "CUSTOM_XML_TEXT" in full
+    assert "SDT_ROW | SDT_CELL | AFTER_SDT_CELL" in full
+    assert by_loc["table 1, row 3, cell 2"] == "SDT_CELL"
+    assert by_loc["table 1, row 3, cell 3"] == "AFTER_SDT_CELL"
+    assert any("endnote" in loc and val == "Endnote legal caveat" for loc, val in by_loc.items())
+
+    # P2: empty cell slot & gridSpan=2 alignment
+    assert "Rent |  | 500" in full
+    assert "MergedHead |  | TailCol" in full
+
+    # P4: superscript after digit gets '^'
+    assert "1,000^1" in full
+    assert "1,0001" not in full
+    assert "m2" in full
+
+    # P7: hidden text skipped, struck-through warned
+    assert "SECRET_VANISH" not in full
+    assert "$80" in full
+
+    # Warnings cover numbering (P6), symbol (P3), altChunk (P3), vanish (P7), strike (P7)
+    joined_w = " | ".join(warnings).lower()
+    assert "number" in joined_w
+    assert "symbol" in joined_w or "w:sym" in joined_w
+    assert "altchunk" in joined_w
+    assert "hidden" in joined_w or "vanish" in joined_w
+    assert "struck" in joined_w or "strike" in joined_w

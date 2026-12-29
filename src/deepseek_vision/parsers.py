@@ -1011,6 +1011,7 @@ _SAFE_XML_PARSER = etree.XMLParser(
     huge_tree=False,
 )
 _W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+_M_NS = "http://schemas.openxmlformats.org/officeDocument/2006/math"
 _A_NS = "http://schemas.openxmlformats.org/drawingml/2006/main"
 _V_NS = "urn:schemas-microsoft-com:vml"
 _MC_NS = "http://schemas.openxmlformats.org/markup-compatibility/2006"
@@ -1019,6 +1020,28 @@ _W_HEADING_RE = re.compile(r"^heading\s*([1-9])$", re.IGNORECASE)
 
 def _wtag(local: str) -> str:
     return f"{{{_W_NS}}}{local}"
+
+
+def _mtag(local: str) -> str:
+    return f"{{{_M_NS}}}{local}"
+
+
+def _docx_bool_prop(rpr: etree._Element | None, tag: str) -> bool:
+    """Return True if an OOXML toggle property like w:strike or w:vanish is active."""
+    if rpr is None:
+        return False
+    el = rpr.find(tag)
+    if el is None:
+        return False
+    val = el.get(_wtag("val"))
+    return val is None or val.lower() not in ("0", "false", "off")
+
+
+def _docx_is_superscript(rpr: etree._Element | None) -> bool:
+    if rpr is None:
+        return False
+    va = rpr.find(_wtag("vertAlign"))
+    return va is not None and va.get(_wtag("val"), "").lower() == "superscript"
 
 
 def _docx_scan_drawing(el: etree._Element, counters: dict[str, int]) -> None:
@@ -1049,33 +1072,47 @@ def _docx_scan_drawing(el: etree._Element, counters: dict[str, int]) -> None:
         stack.extend(reversed(list(node)))
 
 
-def _docx_paragraph_text(p_el: etree._Element, counters: dict[str, int], *, inline_breaks: bool = False) -> str:
-    """Extract paragraph text including tracked insertions (w:ins), excluding deletions (w:del) and text boxes."""
+def _docx_extract_math_text(math_el: etree._Element) -> str:
+    """Read visible text (<m:t> and <w:t>) inside an OMML equation element."""
+    mt_tag = _mtag("t")
+    wt_tag = _wtag("t")
     pieces: list[str] = []
+    stack: list[etree._Element] = list(reversed(list(math_el)))
+    while stack:
+        node = stack.pop()
+        if node.tag in (mt_tag, wt_tag):
+            if node.text:
+                pieces.append(node.text)
+        else:
+            stack.extend(reversed(list(node)))
+    return "".join(pieces)
+
+
+def _docx_extract_run(
+    r_el: etree._Element, counters: dict[str, int], *, inline_breaks: bool
+) -> tuple[str, bool, bool]:
+    """Extract text from one w:r element; returns (text, is_superscript, is_strikethrough)."""
+    rpr = r_el.find(_wtag("rPr"))
+    is_hidden = _docx_bool_prop(rpr, _wtag("vanish")) or _docx_bool_prop(rpr, _wtag("webHidden"))
+    is_strike = _docx_bool_prop(rpr, _wtag("strike")) or _docx_bool_prop(rpr, _wtag("dstrike"))
+    is_sup = _docx_is_superscript(rpr)
+
     t_tag = _wtag("t")
     tab_tag = _wtag("tab")
     br_tag = _wtag("br")
     cr_tag = _wtag("cr")
     nbh_tag = _wtag("noBreakHyphen")
-    r_tag = _wtag("r")
+    sym_tag = _wtag("sym")
     drawing_tag = _wtag("drawing")
     pict_tag = _wtag("pict")
     comment_ref_tag = _wtag("commentReference")
     mc_alt = f"{{{_MC_NS}}}AlternateContent"
     mc_choice = f"{{{_MC_NS}}}Choice"
     mc_fallback = f"{{{_MC_NS}}}Fallback"
-    descend_tags = {
-        r_tag,
-        _wtag("ins"),
-        _wtag("moveTo"),
-        _wtag("hyperlink"),
-        _wtag("smartTag"),
-        _wtag("fldSimple"),
-        _wtag("sdt"),
-        _wtag("sdtContent"),
-    }
 
-    stack: list[etree._Element] = list(reversed(list(p_el)))
+    pieces: list[str] = []
+    has_sym = False
+    stack: list[etree._Element] = list(reversed(list(r_el)))
     while stack:
         node = stack.pop()
         tag = node.tag
@@ -1088,6 +1125,9 @@ def _docx_paragraph_text(p_el: etree._Element, counters: dict[str, int], *, inli
             pieces.append(" " if inline_breaks else "\n")
         elif tag == nbh_tag:
             pieces.append("-")
+        elif tag == sym_tag:
+            has_sym = True
+            counters["symbols"] += 1
         elif tag in (drawing_tag, pict_tag):
             _docx_scan_drawing(node, counters)
         elif tag == comment_ref_tag:
@@ -1097,10 +1137,118 @@ def _docx_paragraph_text(p_el: etree._Element, counters: dict[str, int], *, inli
             chosen = choice if choice is not None else node.find(mc_fallback)
             if chosen is not None:
                 stack.extend(reversed(list(chosen)))
+
+    run_text = "".join(pieces)
+    if is_hidden:
+        if run_text.strip() or has_sym:
+            counters["hidden_text"] += 1
+        return "", False, False
+    if is_strike and run_text.strip():
+        counters["strikethrough"] += 1
+    return run_text, is_sup, is_strike
+
+
+def _docx_paragraph_text(p_el: etree._Element, counters: dict[str, int], *, inline_breaks: bool = False) -> str:
+    """Extract paragraph text including w:ins, w:bdo/w:dir, w:customXml, and m:oMath; skip w:del and w:vanish."""
+    pieces: list[str] = []
+    r_tag = _wtag("r")
+    omath_tags = {_mtag("oMath"), _mtag("oMathPara")}
+    mc_alt = f"{{{_MC_NS}}}AlternateContent"
+    mc_choice = f"{{{_MC_NS}}}Choice"
+    mc_fallback = f"{{{_MC_NS}}}Fallback"
+    descend_tags = {
+        _wtag("ins"),
+        _wtag("moveTo"),
+        _wtag("hyperlink"),
+        _wtag("smartTag"),
+        _wtag("fldSimple"),
+        _wtag("sdt"),
+        _wtag("sdtContent"),
+        _wtag("customXml"),
+        _wtag("bdo"),
+        _wtag("dir"),
+    }
+
+    stack: list[etree._Element] = list(reversed(list(p_el)))
+    while stack:
+        node = stack.pop()
+        tag = node.tag
+        if tag == r_tag:
+            run_text, is_sup, _ = _docx_extract_run(node, counters, inline_breaks=inline_breaks)
+            if run_text:
+                if is_sup and not run_text[0].isspace() and not run_text.startswith("^"):
+                    if _last_nonempty_char(pieces).isdigit():
+                        pieces.append("^")
+                pieces.append(run_text)
+        elif tag in omath_tags:
+            eq_txt = _docx_extract_math_text(node)
+            if eq_txt:
+                pieces.append(eq_txt)
+        elif tag == mc_alt:
+            choice = node.find(mc_choice)
+            chosen = choice if choice is not None else node.find(mc_fallback)
+            if chosen is not None:
+                stack.extend(reversed(list(chosen)))
         elif tag in descend_tags:
             stack.extend(reversed(list(node)))
 
     return "".join(pieces)
+
+
+def _docx_numbered_styles(doc: object) -> set[str]:
+    """Return styleIds whose style (or ancestor via w:basedOn) attaches automatic w:numPr numbering."""
+    direct_num: dict[str, bool] = {}
+    based_on: dict[str, str] = {}
+    ppr_tag = _wtag("pPr")
+    numpr_tag = _wtag("numPr")
+    numid_tag = _wtag("numId")
+    based_tag = _wtag("basedOn")
+    val_attr = _wtag("val")
+    try:
+        for st in doc.styles:
+            sid = st.style_id
+            if not sid:
+                continue
+            el = st._element
+            b_el = el.find(based_tag)
+            if b_el is not None and b_el.get(val_attr):
+                based_on[sid] = b_el.get(val_attr)
+            ppr = el.find(ppr_tag)
+            if ppr is not None:
+                numpr = ppr.find(numpr_tag)
+                if numpr is not None:
+                    nid = numpr.find(numid_tag)
+                    direct_num[sid] = nid is None or nid.get(val_attr, "") != "0"
+    except Exception:
+        return set()
+
+    numbered: set[str] = set()
+    for sid in set(direct_num) | set(based_on):
+        cur: str | None = sid
+        seen: set[str] = set()
+        while cur and cur not in seen:
+            seen.add(cur)
+            if cur in direct_num:
+                if direct_num[cur]:
+                    numbered.add(sid)
+                break
+            cur = based_on.get(cur)
+    return numbered
+
+
+def _docx_is_numbered(p_el: etree._Element, numbered_styles: set[str]) -> bool:
+    """Return True if a paragraph carries automatic numbering directly or via its style."""
+    ppr = p_el.find(_wtag("pPr"))
+    if ppr is None:
+        return False
+    numpr = ppr.find(_wtag("numPr"))
+    if numpr is not None:
+        nid = numpr.find(_wtag("numId"))
+        return nid is None or nid.get(_wtag("val"), "") != "0"
+    pstyle = ppr.find(_wtag("pStyle"))
+    if pstyle is not None:
+        return pstyle.get(_wtag("val"), "") in numbered_styles
+    return False
 
 
 def _docx_heading_level(p_el: etree._Element, style_names: dict[str, str]) -> int | None:
@@ -1127,32 +1275,81 @@ def _docx_heading_level(p_el: etree._Element, style_names: dict[str, str]) -> in
     return None
 
 
-def _docx_extract_cell_text(tc_el: etree._Element, counters: dict[str, int]) -> str:
-    """Extract all paragraph text (and nested table cell text) from one w:tc element."""
+def _docx_iter_unwrapped(parent: etree._Element) -> Iterable[etree._Element]:
+    """Yield logical children transparently unwrapping w:sdt, w:customXml, w:ins, w:moveTo, and AlternateContent."""
+    sdt_tag = _wtag("sdt")
+    sdt_content_tag = _wtag("sdtContent")
+    unwrap_tags = {_wtag("customXml"), _wtag("ins"), _wtag("moveTo")}
+    mc_alt = f"{{{_MC_NS}}}AlternateContent"
+    mc_choice = f"{{{_MC_NS}}}Choice"
+    mc_fallback = f"{{{_MC_NS}}}Fallback"
+
+    stack: list[etree._Element] = list(reversed(list(parent)))
+    while stack:
+        child = stack.pop()
+        tag = child.tag
+        if tag == sdt_tag:
+            content = child.find(sdt_content_tag)
+            if content is not None:
+                stack.extend(reversed(list(content)))
+        elif tag in unwrap_tags:
+            stack.extend(reversed(list(child)))
+        elif tag == mc_alt:
+            choice = child.find(mc_choice)
+            chosen = choice if choice is not None else child.find(mc_fallback)
+            if chosen is not None:
+                stack.extend(reversed(list(chosen)))
+        else:
+            yield child
+
+
+def _docx_cell_grid_span(tc_el: etree._Element) -> int:
+    tcpr = tc_el.find(_wtag("tcPr"))
+    if tcpr is None:
+        return 1
+    gs = tcpr.find(_wtag("gridSpan"))
+    if gs is None:
+        return 1
+    raw = gs.get(_wtag("val"), "")
+    try:
+        val = int(raw)
+        return val if val >= 1 else 1
+    except ValueError:
+        return 1
+
+
+def _docx_extract_cell_text(
+    tc_el: etree._Element, counters: dict[str, int], numbered_styles: set[str]
+) -> str:
+    """Extract all paragraph text (and nested table text) from one w:tc element."""
     parts: list[str] = []
     p_tag = _wtag("p")
     tbl_tag = _wtag("tbl")
     tr_tag = _wtag("tr")
     tc_tag = _wtag("tc")
-    sdt_tag = _wtag("sdt")
-    sdt_content_tag = _wtag("sdtContent")
+    alt_tag = _wtag("altChunk")
 
-    stack: list[etree._Element] = list(reversed(list(tc_el)))
+    stack: list[etree._Element] = list(reversed(list(_docx_iter_unwrapped(tc_el))))
     while stack:
         node = stack.pop()
         tag = node.tag
         if tag == p_tag:
             txt = _docx_paragraph_text(node, counters, inline_breaks=True).strip()
             if txt:
+                if _docx_is_numbered(node, numbered_styles):
+                    counters["numbered"] += 1
                 parts.append(txt)
-        elif tag in (tbl_tag, tr_tag, tc_tag, sdt_tag, sdt_content_tag):
-            stack.extend(reversed(list(node)))
+        elif tag == alt_tag:
+            counters["alt_chunks"] += 1
+        elif tag in (tbl_tag, tr_tag, tc_tag):
+            stack.extend(reversed(list(_docx_iter_unwrapped(node))))
     return " ".join(parts)
 
 
 def _docx_iter_container(
     container: etree._Element,
     style_names: dict[str, str],
+    numbered_styles: set[str],
     counters: dict[str, int],
     *,
     prefix: str = "",
@@ -1163,26 +1360,18 @@ def _docx_iter_container(
     tbl_tag = _wtag("tbl")
     tr_tag = _wtag("tr")
     tc_tag = _wtag("tc")
-    sdt_tag = _wtag("sdt")
-    sdt_content_tag = _wtag("sdtContent")
+    alt_tag = _wtag("altChunk")
 
     para_num = 0
     table_num = 0
 
-    def walk_children(parent: etree._Element) -> Iterable[etree._Element]:
-        for child in parent:
-            if child.tag == sdt_tag:
-                content = child.find(sdt_content_tag)
-                if content is not None:
-                    yield from walk_children(content)
-            else:
-                yield child
-
-    for child in walk_children(container):
+    for child in _docx_iter_unwrapped(container):
         if child.tag == p_tag:
             txt = _docx_paragraph_text(child, counters).strip()
             if not txt:
                 continue
+            if _docx_is_numbered(child, numbered_styles):
+                counters["numbered"] += 1
             para_num += 1
             heading = _docx_heading_level(child, style_names)
             if single_label is not None and para_num == 1 and heading is None:
@@ -1192,24 +1381,38 @@ def _docx_iter_container(
             else:
                 loc = f"{prefix}paragraph {para_num}"
             yield Block(txt, [(0, len(txt), loc, {})], None)
+        elif child.tag == alt_tag:
+            counters["alt_chunks"] += 1
         elif child.tag == tbl_tag:
             table_num += 1
             row_num = 0
-            for tr in child.findall(tr_tag):
+            for tr in _docx_iter_unwrapped(child):
+                if tr.tag != tr_tag:
+                    continue
                 row_num += 1
                 items: list[tuple[str, str, dict[str, str]]] = []
-                for cell_num, tc in enumerate(tr.findall(tc_tag), start=1):
-                    cell_txt = _docx_extract_cell_text(tc, counters)
-                    if cell_txt:
-                        loc = f"{prefix}table {table_num}, row {row_num}, cell {cell_num}"
-                        items.append((cell_txt, loc, {}))
+                cell_num = 0
+                for tc in _docx_iter_unwrapped(tr):
+                    if tc.tag != tc_tag:
+                        continue
+                    cell_num += 1
+                    gspan = _docx_cell_grid_span(tc)
+                    if gspan > MAX_TABLE_COLSPAN:
+                        counters["huge_spans"] += 1
+                        gspan = 1
+                    cell_txt = _docx_extract_cell_text(tc, counters, numbered_styles)
+                    loc = f"{prefix}table {table_num}, row {row_num}, cell {cell_num}"
+                    items.append((cell_txt, loc, {}))
+                    if 2 <= gspan <= _MAX_COLSPAN_PAD:
+                        for _ in range(gspan - 1):
+                            items.append(("", "", {}))
                 block = _join_cells(items)
                 if block.text:
                     yield block
 
 
 def _parse_docx(path: Path) -> tuple[list[PartTuple], list[str]]:
-    """Parse a DOCX file in document order, including headers, footers, footnotes, and tracked insertions."""
+    """Parse a DOCX file in document order, including headers, footers, footnotes, endnotes, and tracked changes."""
     import docx
 
     _validate_ooxml_zip(path, "docx")
@@ -1226,11 +1429,21 @@ def _parse_docx(path: Path) -> tuple[list[PartTuple], list[str]]:
                 style_names[st.style_id] = st.name
     except Exception:
         pass
+    numbered_styles = _docx_numbered_styles(doc)
 
-    counters = {"images": 0, "textboxes": 0, "comments": 0}
+    counters = {
+        "images": 0,
+        "textboxes": 0,
+        "comments": 0,
+        "numbered": 0,
+        "symbols": 0,
+        "alt_chunks": 0,
+        "hidden_text": 0,
+        "strikethrough": 0,
+        "huge_spans": 0,
+    }
 
     def iter_blocks() -> Iterable[Block]:
-        # Headers (unique per section, skipping linked duplicates)
         seen_parts: set[str] = set()
         header_blocks: list[Block] = []
         footer_blocks: list[Block] = []
@@ -1251,35 +1464,41 @@ def _parse_docx(path: Path) -> tuple[list[PartTuple], list[str]]:
                 seen_parts.add(part_key)
                 target.extend(
                     _docx_iter_container(
-                        hf._element, style_names, counters, prefix=f"{kind} (section {sec_idx}), "
+                        hf._element,
+                        style_names,
+                        numbered_styles,
+                        counters,
+                        prefix=f"{kind} (section {sec_idx}), ",
                     )
                 )
 
         yield from header_blocks
-        yield from _docx_iter_container(doc.element.body, style_names, counters)
+        yield from _docx_iter_container(doc.element.body, style_names, numbered_styles, counters)
         yield from footer_blocks
 
-        # Reachable footnotes and comments
+        # Reachable footnotes, endnotes, and comments
         for rel in doc.part.rels.values():
             if rel.is_external:
                 continue
             reltype = rel.reltype
-            if reltype.endswith("/footnotes"):
+            if reltype.endswith("/footnotes") or reltype.endswith("/endnotes"):
+                note_kind = "footnote" if reltype.endswith("/footnotes") else "endnote"
                 try:
-                    fn_root = etree.fromstring(rel.target_part.blob, parser=_SAFE_XML_PARSER)
+                    note_root = etree.fromstring(rel.target_part.blob, parser=_SAFE_XML_PARSER)
                 except Exception:
                     continue
-                for fn in fn_root.findall(_wtag("footnote")):
-                    fn_type = fn.get(_wtag("type"), "")
-                    fn_id = fn.get(_wtag("id"), "")
-                    if fn_type in ("separator", "continuationSeparator") or fn_id in ("-1", "0", ""):
+                for note in note_root.findall(_wtag(note_kind)):
+                    note_type = note.get(_wtag("type"), "")
+                    note_id = note.get(_wtag("id"), "")
+                    if note_type in ("separator", "continuationSeparator") or note_id in ("-1", "0", ""):
                         continue
                     yield from _docx_iter_container(
-                        fn,
+                        note,
                         style_names,
+                        numbered_styles,
                         counters,
-                        prefix=f"footnote {fn_id}, ",
-                        single_label=f"footnote {fn_id}",
+                        prefix=f"{note_kind} {note_id}, ",
+                        single_label=f"{note_kind} {note_id}",
                     )
             elif reltype.endswith("/comments"):
                 try:
@@ -1299,6 +1518,28 @@ def _parse_docx(path: Path) -> tuple[list[PartTuple], list[str]]:
         warnings.append(f"Skipped {counters['textboxes']} text box(es) in DOCX.")
     if counters["comments"]:
         warnings.append(f"Skipped {counters['comments']} comment(s) in DOCX.")
+    if counters["numbered"]:
+        warnings.append(
+            f"Document has {counters['numbered']} automatically numbered/list paragraph(s); "
+            "automatic list/clause numbers are not shown in the text."
+        )
+    if counters["symbols"]:
+        warnings.append(
+            f"Skipped {counters['symbols']} symbol character(s) (w:sym) "
+            "whose font glyph cannot be mapped to plain text."
+        )
+    if counters["alt_chunks"]:
+        warnings.append(f"Skipped {counters['alt_chunks']} embedded altChunk element(s) in DOCX.")
+    if counters["hidden_text"]:
+        warnings.append(f"Skipped {counters['hidden_text']} hidden text run(s) (w:vanish) in DOCX.")
+    if counters["strikethrough"]:
+        warnings.append(
+            f"Found {counters['strikethrough']} struck-through text run(s) (w:strike) in DOCX; their text was included."
+        )
+    if counters["huge_spans"]:
+        warnings.append(
+            f"Ignored {counters['huge_spans']} table cell span attribute(s) exceeding {MAX_TABLE_COLSPAN:,}."
+        )
     return parts, warnings
 
 
