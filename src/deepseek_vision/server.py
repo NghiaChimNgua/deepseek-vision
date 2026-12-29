@@ -18,6 +18,7 @@ from . import extract, pdf, sources
 from .deepseek import DeepSeekError
 from .documents import Document, part_labels, verify
 from .pdf import DocumentError, extract_pages, resolve_document
+from .quotes import page_cache
 
 MAX_QUOTE_CHARS = 2000
 MAX_QUOTES_PER_CALL = 200
@@ -173,6 +174,7 @@ async def verify_quotes(path: str, quotes: list[Quote]) -> dict[str, Any]:
                 )
         located = None if source.format == "pdf" else document
 
+        @page_cache()
         def check() -> dict[str, Any]:
             return {
                 "document": source.filename,

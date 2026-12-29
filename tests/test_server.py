@@ -8,7 +8,7 @@ import httpx2
 import pytest
 from mcp import Client, StdioServerParameters
 
-from deepseek_vision import deepseek, extract, server
+from deepseek_vision import deepseek, extract, quotes, server
 from deepseek_vision.pdf import DocumentError
 
 TOOLS = {"extract_document", "render_contact_sheet", "render_page_zoom", "verify_quotes", "discover_sources", "read_source"}
@@ -167,3 +167,16 @@ async def test_stdout_carries_only_protocol_messages():
     )
     messages = [json.loads(line) for line in done.stdout.splitlines()]
     assert [message["id"] for message in messages] == [1]
+
+
+async def test_page_texts_are_forgotten_after_a_call(document, monkeypatch):
+    await call("verify_quotes", path="a.pdf", quotes=[{"quote": "Total due"}])
+    assert quotes._normalize_page.cache_info().currsize == 0
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-test")
+    monkeypatch.setenv("DEEPSEEK_MODEL", "test-model")
+    answer = {"fields": [{"name": "total", "value": "100 USD", "page": 1, "quote": "Total due 100 USD"}]}
+    reply = {"choices": [{"message": {"content": json.dumps(answer)}, "finish_reason": "stop"}]}
+    transport = httpx2.MockTransport(lambda request: httpx2.Response(200, json=reply))
+    result = await extract.extract_document("a.pdf", transport=transport)
+    assert result["fields"][0]["quote_status"] == "verified"
+    assert quotes._normalize_page.cache_info().currsize == 0

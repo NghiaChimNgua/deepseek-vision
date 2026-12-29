@@ -588,3 +588,32 @@ def test_accounting_brackets_may_stand_in_other_cells(loss: str) -> None:
 )
 def test_other_cells_do_not_change_an_amount(page: str, quote: str) -> None:
     assert verify_quote(quote, {1: page}, 1)["status"] == "verified"
+
+
+@pytest.mark.parametrize(
+    ("page", "quote"),
+    [
+        ("5,," * 66_000, "5"),
+        ("5.." * 66_000, "5"),
+        ("Total 5\na" + "\u0301\u0316" * 99_500, "Total 5"),
+        ("5 " + "| " * 99_000, "|"),
+    ],
+)
+def test_hostile_text_does_not_take_quadratic_time(page: str, quote: str) -> None:
+    started = time.process_time()
+    verify_quote(quote, {1: page}, 1)
+    assert time.process_time() - started < 2  # these took 8 seconds to minutes
+
+
+def test_accents_are_still_folded() -> None:
+    assert verify_quote("H\u1ee3p \u0111\u1ed3ng", {1: "Ho\u031b\u0323p \u0111o\u0302\u0300ng"}, 1)["status"] == "verified"
+
+
+def test_every_page_stays_known_until_the_end_of_the_call() -> None:
+    pages = {number: f"heading {number}" for number in range(1, 3001)}
+    quotes._normalize_page.cache_clear()
+    with quotes.page_cache():
+        for _ in range(2):
+            assert verify_quote("absent", pages)["status"] == "not_found"
+        assert quotes._normalize_page.cache_info().misses == 3000
+    assert quotes._normalize_page.cache_info().currsize == 0

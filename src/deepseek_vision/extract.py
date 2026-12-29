@@ -16,7 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from .deepseek import DeepSeekError, complete_json
 from .documents import Document, locate, part_labels, verify
 from .pdf import DocumentError, extract_pages, resolve_document
-from .quotes import CURRENCY_CODES, verify_quote
+from .quotes import CURRENCY_CODES, page_cache, verify_quote
 from .sources import open_document
 
 Mode = Literal["finance", "contract", "trade_docs", "general"]
@@ -201,6 +201,7 @@ def _normalize(content: Any) -> tuple[dict[str, list], list[str]]:
     return items, warnings
 
 
+@page_cache()
 def _check(items: dict[str, list], texts: dict[int, str], result: dict[str, Any], located: Document | None) -> set[int]:
     """Fill in ``result`` and return the pages that it cites."""
     statuses: list[str] = []

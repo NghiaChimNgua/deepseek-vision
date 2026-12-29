@@ -5,6 +5,8 @@ from __future__ import annotations
 import re
 import unicodedata
 from array import array
+from collections.abc import Iterator
+from contextlib import contextmanager
 from functools import lru_cache
 from typing import NamedTuple
 
@@ -36,7 +38,7 @@ _CODES_PATTERN = "|".join(CURRENCY_CODES)
 _SYMBOL = r"[$\u00a3\u00a5\u0e3f\u20a0-\u20cf]"
 _CURRENCY = rf"(?:[A-Z]{{0,3}}{_SYMBOL}|\b(?:{_CODES_PATTERN}|RM)(?![A-Za-z])|\bRs\.(?![A-Za-z]))"
 _SYMBOL_RE = re.compile(_SYMBOL)
-_AMOUNT_RE = re.compile(rf"(?:{_CURRENCY} ?)?\.?\d(?:[\d.,]*\d)?(?: ?{_CURRENCY})?")
+_AMOUNT_RE = re.compile(rf"(?:{_CURRENCY} ?)?\.?\d(?:[\d.,]{{0,64}}\d)?(?: ?{_CURRENCY})?")
 _SIGN_RE = re.compile(rf"(?P<sign>[-+])(?P<space> ?)(?:{_CURRENCY} ?)?$")
 # A bracket may stand in another cell than its amount, with empty cells between them: "(1,234 |  | )".
 _GAP = r"(?: ?\|){0,6} ?"
@@ -48,6 +50,7 @@ _ENDS_WITH_AMOUNT_RE = re.compile(rf"\d(?: ?{_CURRENCY})?$")
 _ENDS_WITH_CURRENCY_RE = re.compile(rf"{_CURRENCY} ?$")
 _ENDS_WITH_NUMBER_RE = re.compile(rf"\d ?(?:%|{_CURRENCY})? ?$")
 _SIGN_WINDOW = 16
+_MAX_CLUSTER = 32
 
 _CHAR_TRANSLATION = {
     # Curly single quotes
@@ -111,6 +114,8 @@ class _Normalized(NamedTuple):
 
 def _fold(cluster: str) -> str:
     """Apply NFKC, except where it would turn another character into digits or a sign ("10²" is not "102")."""
+    if len(cluster) > _MAX_CLUSTER:
+        return cluster  # normalizing a long run of marks takes quadratic time
     folded = unicodedata.normalize("NFKC", cluster)
     if cluster[0] in _SUPERSCRIPT_SIGNS or (
         not cluster[0].isdecimal() and any(ch.isdecimal() for ch in folded)
@@ -193,8 +198,18 @@ def _normalize(text: str) -> _Normalized:
     return _Normalized(normalized, starts, ends, _HYPHEN_RE.sub("", normalized))
 
 
-# Quotes arrive in batches for the same pages.
-_normalize_page = lru_cache(maxsize=2048)(_normalize)
+# Quotes arrive in batches for the same pages. Without a limit, because a document with more pages than that would
+# never find one again; page_cache empties it.
+_normalize_page = lru_cache(maxsize=None)(_normalize)
+
+
+@contextmanager
+def page_cache() -> Iterator[None]:
+    """Forget the page texts at the end. Calls that run at the same time only have to read their pages again."""
+    try:
+        yield
+    finally:
+        _normalize_page.cache_clear()
 
 
 @lru_cache(maxsize=8)
