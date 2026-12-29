@@ -78,7 +78,7 @@ async def _resolve(host: str, port: int) -> list[str]:
 
 
 class EgressProxy:
-    """The proxy, as an async context manager. ``refusals`` maps ``(host, port)`` to the reason."""
+    """The proxy, as an async context manager. ``refusals`` maps ``(host, port)`` to why it is not connected."""
 
     def __init__(
         self,
@@ -130,13 +130,13 @@ class EgressProxy:
         return answers
 
     async def _connect(self, host: str, port: int) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+        self.refusals.pop((host, port), None)
         try:
             if self.exhausted:
                 raise Refused("The crawl reached its download limit.")
             answers = await self.addresses(host, port)
         except Refused as error:
-            if len(self.refusals) < 1000:  # a page script can try any number of hosts
-                self.refusals[host, port] = str(error)
+            self._note(host, port, str(error))
             raise
         for address in answers[:4]:
             try:
@@ -145,7 +145,12 @@ class EgressProxy:
                 )
             except OSError:
                 continue
+        self._note(host, port, "The host does not accept connections.")
         raise OSError("No address accepted the connection.")
+
+    def _note(self, host: str, port: int, reason: str) -> None:
+        if len(self.refusals) < 1000:  # a page script can try any number of hosts
+            self.refusals[host, port] = reason
 
     async def _serve(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         upstream = None
