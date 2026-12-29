@@ -28,11 +28,15 @@ uv sync                # local files
 uv sync --extra web    # local files and URLs (about 600 MB)
 ```
 
-Only pages that need JavaScript also need a browser:
+Only pages that need JavaScript (`render_js`) also need a browser:
 
 ```sh
-uv run playwright install chromium
+uv run --extra web playwright install chromium
 ```
+
+On Linux the browser needs unprivileged user namespaces for its sandbox (on Ubuntu 24.04: `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0`); this server never switches the sandbox off.
+
+To update, run `git pull` and the same `uv sync` command again. The package is not on PyPI, so do not install it from there.
 
 ## Configure
 
@@ -70,6 +74,8 @@ claude mcp add deepseek-vision \
   }
 }
 ```
+
+These settings are enough for local files, and existing ones keep working. For URLs, add `--extra web` after `run`: `uv run --extra web --directory /path/to/deepseek-vision deepseek-vision`.
 
 If the host cannot find `uv`, use its full path. A long extraction can take up to 5 minutes, so raise the host's tool timeout if it is shorter.
 
@@ -176,10 +182,12 @@ PDFs only. Returns one page as a PNG, at 72 to 400 dpi. Example: `{"path": "scan
 
 Web pages are untrusted. Crawling runs in a separate process that does not get your API key or other environment variables, and every request, including redirects and what a page loads in the browser, goes through one filter:
 
-- Only `http` and `https`, on ports 80, 443, 8080 and 8443, and only to public addresses. Localhost, private networks and names that resolve to them are refused. The filter connects to the address it checked, so a name cannot change in between. `DEEPSEEK_VISION_PRIVATE_HOSTS` makes exceptions.
+- Only `http` and `https`, on ports 80, 443, 8080 and 8443, and only to public addresses. Localhost, private networks and names that resolve to them are refused. The filter connects to the address it checked, so a name cannot change in between. `DEEPSEEK_VISION_PRIVATE_HOSTS` makes exceptions, and then every crawled page can reach those addresses too, so list only what you need.
 - No logins, cookies or URLs with a password. The user agent is `deepseek-vision/0.2`, and `robots.txt` is respected. There is no attempt to get past bot protection.
 - The browser runs only for `render_js`, always with its sandbox; if the sandbox cannot start, you get an error.
 - Links to other hosts are not followed unless you name them in `allowed_domains`.
+
+**Remaining risk:** a hostile page or document could try to persuade your AI host to call `discover_sources` or `read_source` with a URL that carries private text to a stranger's server. This server cannot tell such a URL from an ordinary one. Let your host ask before it fetches a URL that you did not give it, and do not install the `web` extra if you do not need it.
 
 These controls are tested against local fixtures. They do not protect against an unknown security hole in Chromium, Crawl4AI or a parser library, and no filter can stop text in a page from trying to give your AI host instructions.
 
@@ -204,6 +212,7 @@ Files over a limit are refused with an error, not truncated. The exceptions say 
 
 - No OCR. Scanned PDF pages have no text to extract or verify; use the render tools. Images in other formats are not read; a warning gives their number.
 - Not supported: old Office files (`.doc`, `.xls`, `.ppt`), files with macros, password-protected files, archives, e-mail, and pages behind a login.
+- Crawling: no company proxy. A link to a document that redirects to another host needs that host in `allowed_domains`. Failed pages count towards `max_pages`. `<meta>` refresh is followed only with `render_js`. `Crawl-delay` in `robots.txt` is ignored. Crawl4AI drops `ref` and `utm_*` parameters, and parameters without a value, from links.
 - A file whose name or MIME type contradicts its content is refused.
 - A verified quote proves that the words are on the page. It does not prove that DeepSeek understood them, found everything, or kept a governing "not" or "except" just outside the quote. Text that is invisible on the page also counts.
 - Field names and descriptions come from DeepSeek unchecked.
@@ -229,8 +238,8 @@ Files over a limit are refused with an error, not truncated. The exceptions say 
 
 ```sh
 uv sync --all-extras
-uv run playwright install chromium
-uv run pytest
+uv run --all-extras playwright install chromium
+uv run --all-extras pytest
 ```
 
 The automated tests use mocked responses and websites on `127.0.0.1`; they never use the public internet and never call the DeepSeek API. Separately, all four modes were tried by hand against the live API (`deepseek-flash`, December 2026) with a few short synthetic PDFs. One public document each was also tried in `finance` (Apple financial statements), `contract` (UN general conditions, 4 pages) and `general` (a Federal Reserve statement) mode, and every extracted value was correct; `trade_docs` was tried only with synthetic PDFs. The finance instructions about stated units and about periods in names both worked in a live request on the Apple statements.
