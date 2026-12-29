@@ -637,10 +637,17 @@ _HTML_BLOCK_LABELS: dict[str, tuple[str, str]] = {
     "label": ("label", "label"),
 }
 _DISPLAY_NONE_RE = re.compile(r"(?:^|;)\s*display\s*:\s*none(?:\s*!important)?\s*(?:;|$)", re.IGNORECASE)
+_VISIBILITY_HIDDEN_RE = re.compile(
+    r"(?:^|;)\s*visibility\s*:\s*(?:hidden|collapse)(?:\s*!important)?\s*(?:;|$)", re.IGNORECASE
+)
 _STYLE_DISPLAY_RE = re.compile(r"(?:^|;)\s*display\s*:\s*([a-z-]+)", re.IGNORECASE)
 _STYLE_FLOAT_RE = re.compile(r"(?:^|;)\s*float\s*:\s*(left|right|inline-start|inline-end)\b", re.IGNORECASE)
 _STYLE_POS_RE = re.compile(r"(?:^|;)\s*position\s*:\s*(absolute|fixed)\b", re.IGNORECASE)
 _STYLE_SUPER_RE = re.compile(r"(?:^|;)\s*vertical-align\s*:\s*super\b", re.IGNORECASE)
+_STYLE_LINE_THROUGH_RE = re.compile(r"(?:^|;)\s*text-decoration(?:-line)?\s*:[^;]*\bline-through\b", re.IGNORECASE)
+_HTML_VISIBLE_INPUT_TYPES = frozenset(
+    {"", "text", "number", "date", "month", "week", "time", "datetime-local", "email", "tel", "url"}
+)
 _XML_DECL_RE = re.compile(r"^\s*<\?xml\b[^>]*\?>", re.IGNORECASE)
 _HTML_COMMENT_BYTES_RE = re.compile(rb"<!--.*?-->", re.DOTALL)
 _CLOSING_BODY_HTML_RE = re.compile(r"</(?:body|html)\s*>", re.IGNORECASE)
@@ -802,7 +809,7 @@ def _html_skip_reason(el: object) -> str | None:
     if tag == "dialog" and "open" not in attrib:
         return "skip"
     style = attrib.get("style")
-    if style and _DISPLAY_NONE_RE.search(style):
+    if style and (_DISPLAY_NONE_RE.search(style) or _VISIBILITY_HIDDEN_RE.search(style)):
         return "display_none"
     return None
 
@@ -812,6 +819,38 @@ def _html_is_sup(el: object, tag: str | None) -> bool:
         return True
     style = el.attrib.get("style")
     return bool(style and _STYLE_SUPER_RE.search(style))
+
+
+def _html_is_strike(el: object, tag: str | None) -> bool:
+    if tag in _HTML_STRIKE_TAGS:
+        return True
+    style = el.attrib.get("style")
+    return bool(style and _STYLE_LINE_THROUGH_RE.search(style))
+
+
+def _html_input_value(el: object) -> str:
+    """Return the visible value of a text-like HTML <input>, or '' for non-visible/control types."""
+    itype = (el.attrib.get("type") or "").strip().lower()
+    if itype not in _HTML_VISIBLE_INPUT_TYPES:
+        return ""
+    return (el.attrib.get("value") or "").strip()
+
+
+def _html_select_selected_options(select_el: object) -> list[object] | None:
+    """Return selected visible <option> elements in document order, or None if none are marked selected."""
+    selected: list[object] = []
+    stack: list[object] = list(reversed(list(select_el)))
+    while stack:
+        node = stack.pop()
+        if _html_skip_reason(node) is not None:
+            continue
+        ntag = _html_tag(node)
+        if ntag == "option":
+            if "selected" in node.attrib:
+                selected.append(node)
+        else:
+            stack.extend(reversed(list(node)))
+    return selected if selected else None
 
 
 def _html_style_layout(el: object) -> tuple[bool, bool]:
@@ -872,6 +911,8 @@ def _html_compute_pure_inline(root: object) -> tuple[set[object], set[object], s
             tag = _html_tag(el)
             ok = True
             el_has_text = bool(el.text and any(not ch.isspace() for ch in el.text))
+            if tag == "input" and _html_input_value(el):
+                el_has_text = True
             el_cell_count = 0
             el_has_real_row = False
             el_holds_real = False
@@ -898,7 +939,7 @@ def _html_compute_pure_inline(root: object) -> tuple[set[object], set[object], s
                         el_cell_count += cell_text_count.get(child, 0)
                         if child in has_real_row:
                             el_has_real_row = True
-                if ctag in ("br", "img"):
+                if ctag in ("br", "img", "input"):
                     continue
                 if ctag not in _HTML_INLINE_TAGS or child in style_blocks or child not in pure_contents:
                     ok = False
@@ -997,7 +1038,9 @@ def _html_collect_inline(
                         pieces[touch_slot] = " "
                 prev_closed_inline = tag_name if nonws_count > start_nonws else saved_prev
             elif kind == "sep":
-                _, start_len = meta  # type: ignore[misc]
+                _, start_len, strike_nonws = meta  # type: ignore[misc]
+                if strike_nonws is not None and nonws_count > strike_nonws:
+                    state["strikethrough"] += 1
                 if len(pieces) > start_len:
                     emit(" ", clear_touch=True)
             elif kind == "row":
@@ -1022,12 +1065,20 @@ def _html_collect_inline(
         if tag == "br":
             emit("\n" if preserve_ws else " ", clear_touch=True)
             continue
+        if tag == "input":
+            val = _html_input_value(node)
+            if val:
+                if last_ch and _needs_touch_space(last_ch, val[0]):
+                    emit(" ", clear_touch=True)
+                emit(val, clear_touch=True)
+            continue
 
         if node is not root:
             is_sb = (style_blocks is not None and node in style_blocks) or (
                 style_blocks is None and _html_style_layout(node)[0]
             )
             is_sup_node = _html_is_sup(node, tag)
+            is_strike_node = _html_is_strike(node, tag)
             if is_sup_node and not is_sb:
                 need_caret = last_ch.isdigit() and prev_closed_inline != "sup"
                 slot = len(pieces)
@@ -1045,7 +1096,7 @@ def _html_collect_inline(
             elif tag not in _HTML_INLINE_TAGS or is_sb:
                 if pieces and last_ch not in (" ", "\n") and not pieces[-1].endswith(" | "):
                     emit(" ", clear_touch=True)
-                stack.append((2, node, ("sep", len(pieces))))
+                stack.append((2, node, ("sep", len(pieces), nonws_count if is_strike_node else None)))
             else:
                 touch_slot: int | None = None
                 prev_ch = ""
@@ -1064,10 +1115,17 @@ def _html_collect_inline(
                     pieces.append("")
                     prev_ch = last_ch
                 prev_closed_inline = None
-                if tag in _HTML_STRIKE_TAGS:
+                if is_strike_node:
                     stack.append((2, node, ("strike", nonws_count, tag, touch_slot, prev_ch, saved_prev)))
                 else:
                     stack.append((2, node, ("inline", nonws_count, tag, touch_slot, prev_ch, saved_prev)))
+
+        if tag == "select":
+            selected_opts = _html_select_selected_options(node)
+            if selected_opts is not None:
+                for opt in reversed(selected_opts):
+                    stack.append((0, opt, None))
+                continue
 
         if node.text:
             emit(node.text, clear_touch=True)
@@ -1076,6 +1134,9 @@ def _html_collect_inline(
         for child in reversed(children):
             stack.append((1, child, None))
             stack.append((0, child, None))
+
+    if nonws_count > 0 and _html_is_strike(root, _html_tag(root)):
+        state["strikethrough"] += 1
 
     raw = "".join(pieces)
     if preserve_ws:
@@ -1498,6 +1559,23 @@ def _parse_html(path: Path) -> tuple[list[PartTuple], list[str]]:
             if tag == "br":
                 append_inline(" ", closed_tag=None)
                 continue
+            if tag == "input":
+                val = _html_input_value(el)
+                if val:
+                    if last_buf_ch and _needs_touch_space(last_buf_ch, val[0]):
+                        append_inline(" ", closed_tag=None)
+                    append_inline(val, closed_tag=None)
+                continue
+            if tag == "select":
+                selected_opts = _html_select_selected_options(el)
+                if selected_opts is not None:
+                    blk = flush_inline()
+                    if blk is not None:
+                        yield blk
+                    stack.append(("flush", None))
+                    for opt in reversed(selected_opts):
+                        stack.append(("enter", opt))
+                    continue
 
             if tag in _HTML_HEADING_TAGS:
                 blk = flush_inline()
@@ -1555,12 +1633,12 @@ def _parse_html(path: Path) -> tuple[list[PartTuple], list[str]]:
                     )
                 ):
                     append_inline(" ", closed_tag=None)
-                if tag in _HTML_STRIKE_TAGS and inline_text.strip():
-                    state["strikethrough"] += 1
                 if inline_text:
                     append_inline(inline_text, closed_tag="sup" if is_sup_el else tag)
                 continue
 
+            if _html_is_strike(el, tag):
+                state["strikethrough"] += 1
             blk = flush_inline()
             if blk is not None:
                 yield blk
@@ -1606,6 +1684,11 @@ _SAFE_XML_PARSER = etree.XMLParser(
 _W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 _M_NS = "http://schemas.openxmlformats.org/officeDocument/2006/math"
 _A_NS = "http://schemas.openxmlformats.org/drawingml/2006/main"
+_A14_NS = "http://schemas.microsoft.com/office/drawing/2010/main"
+_C_NS = "http://schemas.openxmlformats.org/drawingml/2006/chart"
+_CX_NS = "http://schemas.microsoft.com/office/drawing/2014/chartex"
+_DGM_NS = "http://schemas.openxmlformats.org/drawingml/2006/diagram"
+_O_NS = "urn:schemas-microsoft-com:office:office"
 _V_NS = "urn:schemas-microsoft-com:vml"
 _MC_NS = "http://schemas.openxmlformats.org/markup-compatibility/2006"
 _W_HEADING_RE = re.compile(r"^heading\s*([1-9])$", re.IGNORECASE)
@@ -1619,32 +1702,99 @@ def _mtag(local: str) -> str:
     return f"{{{_M_NS}}}{local}"
 
 
-def _docx_bool_prop(rpr: etree._Element | None, tag: str) -> bool:
-    """Return True if an OOXML toggle property like w:strike or w:vanish is active."""
+def _docx_opt_bool_prop(rpr: etree._Element | None, tag: str) -> bool | None:
+    """Return True/False if toggle property is explicitly set in rPr, else None."""
     if rpr is None:
-        return False
+        return None
     el = rpr.find(tag)
     if el is None:
-        return False
+        return None
     val = el.get(_wtag("val"))
     return val is None or val.lower() not in ("0", "false", "off")
 
 
-def _docx_is_superscript(rpr: etree._Element | None) -> bool:
+def _docx_opt_vert_align(rpr: etree._Element | None) -> str | None:
     if rpr is None:
-        return False
+        return None
     va = rpr.find(_wtag("vertAlign"))
-    return va is not None and va.get(_wtag("val"), "").lower() == "superscript"
+    if va is None:
+        return None
+    return (va.get(_wtag("val")) or "").lower()
 
 
-def _docx_scan_drawing(el: etree._Element, counters: dict[str, int]) -> None:
-    """Count skipped images and text boxes inside a drawing/pict element without double-counting mc:Fallback."""
+def _docx_style_rpr_map(doc: object) -> dict[str, tuple[bool | None, bool | None, bool | None, str | None]]:
+    """Resolve (vanish, strike, dstrike, vertAlign) for every DOCX style through w:basedOn."""
+    raw: dict[str, tuple[bool | None, bool | None, bool | None, str | None]] = {}
+    based_on: dict[str, str] = {}
+    rpr_tag = _wtag("rPr")
+    based_tag = _wtag("basedOn")
+    val_attr = _wtag("val")
+    vanish_tag = _wtag("vanish")
+    strike_tag = _wtag("strike")
+    dstrike_tag = _wtag("dstrike")
+    try:
+        for st in doc.styles:
+            sid = st.style_id
+            if not sid:
+                continue
+            el = st._element
+            b_el = el.find(based_tag)
+            if b_el is not None and b_el.get(val_attr):
+                based_on[sid] = b_el.get(val_attr)
+            rpr = el.find(rpr_tag)
+            if rpr is not None:
+                raw[sid] = (
+                    _docx_opt_bool_prop(rpr, vanish_tag),
+                    _docx_opt_bool_prop(rpr, strike_tag),
+                    _docx_opt_bool_prop(rpr, dstrike_tag),
+                    _docx_opt_vert_align(rpr),
+                )
+    except Exception:
+        return {}
+
+    resolved: dict[str, tuple[bool | None, bool | None, bool | None, str | None]] = {}
+    for sid in set(raw) | set(based_on):
+        vanish: bool | None = None
+        strike: bool | None = None
+        dstrike: bool | None = None
+        valign: str | None = None
+        cur: str | None = sid
+        seen: set[str] = set()
+        while cur and cur not in seen:
+            seen.add(cur)
+            if cur in raw:
+                rv, rs, rd, rva = raw[cur]
+                if vanish is None:
+                    vanish = rv
+                if strike is None:
+                    strike = rs
+                if dstrike is None:
+                    dstrike = rd
+                if valign is None:
+                    valign = rva
+            cur = based_on.get(cur)
+        if vanish is not None or strike is not None or dstrike is not None or valign is not None:
+            resolved[sid] = (vanish, strike, dstrike, valign)
+    return resolved
+
+
+def _docx_scan_drawing(
+    el: etree._Element,
+    counters: dict[str, int],
+    watermarks: list[str] | None = None,
+) -> None:
+    """Count skipped drawings/charts/SmartArt/OLE/textboxes and collect watermark text without double-counting."""
     mc_alt = f"{{{_MC_NS}}}AlternateContent"
     mc_choice = f"{{{_MC_NS}}}Choice"
     mc_fallback = f"{{{_MC_NS}}}Fallback"
     blip_tag = f"{{{_A_NS}}}blip"
     imgdata_tag = f"{{{_V_NS}}}imagedata"
+    textpath_tag = f"{{{_V_NS}}}textpath"
     txbx_tag = _wtag("txbxContent")
+    object_tag = _wtag("object")
+    ole_tag = f"{{{_O_NS}}}OLEObject"
+    chart_tags = (f"{{{_C_NS}}}chart", f"{{{_CX_NS}}}chart")
+    dgm_tag = f"{{{_DGM_NS}}}relIds"
 
     stack: list[etree._Element] = [el]
     while stack:
@@ -1652,9 +1802,24 @@ def _docx_scan_drawing(el: etree._Element, counters: dict[str, int]) -> None:
         tag = node.tag
         if tag == mc_alt:
             choice = node.find(mc_choice)
-            chosen = choice if choice is not None else node.find(mc_fallback)
+            chosen = choice if (choice is not None and len(choice)) else node.find(mc_fallback)
             if chosen is not None:
                 stack.append(chosen)
+            continue
+        if tag == object_tag:
+            if node.find(f".//{ole_tag}") is not None:
+                counters["ole_objects"] += 1
+                continue
+        if tag in chart_tags:
+            counters["charts"] += 1
+            continue
+        if tag == dgm_tag:
+            counters["smartart"] += 1
+            continue
+        if tag == textpath_tag:
+            wm = (node.get("string") or "").strip()
+            if wm and watermarks is not None and wm not in watermarks:
+                watermarks.append(wm)
             continue
         if tag == txbx_tag:
             counters["textboxes"] += 1
@@ -1663,6 +1828,41 @@ def _docx_scan_drawing(el: etree._Element, counters: dict[str, int]) -> None:
             counters["images"] += 1
             continue
         stack.extend(reversed(list(node)))
+
+
+def _docx_legacy_form_field_text(fld_char: etree._Element) -> str:
+    """Extract in-place text for legacy DOCX form fields (FORMCHECKBOX / FORMDROPDOWN)."""
+    ffdata = fld_char.find(_wtag("ffData"))
+    if ffdata is None:
+        return ""
+    val_attr = _wtag("val")
+    cb = ffdata.find(_wtag("checkBox"))
+    if cb is not None:
+        state_el = cb.find(_wtag("checked"))
+        if state_el is None:
+            state_el = cb.find(_wtag("default"))
+        if state_el is not None:
+            raw = state_el.get(val_attr)
+            checked = raw is None or raw.lower() not in ("0", "false", "off")
+        else:
+            checked = False
+        return "\u2612" if checked else "\u2610"
+    dd = ffdata.find(_wtag("ddList"))
+    if dd is not None:
+        entries = [e.get(val_attr, "") for e in dd.findall(_wtag("listEntry"))]
+        if not entries:
+            return ""
+        idx = 0
+        idx_el = dd.find(_wtag("result"))
+        if idx_el is None:
+            idx_el = dd.find(_wtag("default"))
+        if idx_el is not None:
+            try:
+                idx = int(idx_el.get(val_attr, "0"))
+            except ValueError:
+                idx = 0
+        return entries[idx] if 0 <= idx < len(entries) else entries[0]
+    return ""
 
 
 _SIMPLE_MATH_TOKEN_RE = re.compile(r"^[A-Za-z0-9.,]+$")
@@ -1757,13 +1957,44 @@ def _docx_extract_math_text(math_el: etree._Element, depth: int = 0) -> str:
 
 
 def _docx_extract_run(
-    r_el: etree._Element, counters: dict[str, int], *, inline_breaks: bool
+    r_el: etree._Element,
+    counters: dict[str, int],
+    *,
+    inline_breaks: bool,
+    style_rpr: dict[str, tuple[bool | None, bool | None, bool | None, str | None]] | None = None,
+    para_rpr: tuple[bool | None, bool | None, bool | None, str | None] = (None, None, None, None),
+    watermarks: list[str] | None = None,
 ) -> tuple[str, bool, bool]:
     """Extract text from one w:r element; returns (text, is_superscript, is_strikethrough)."""
     rpr = r_el.find(_wtag("rPr"))
-    is_hidden = _docx_bool_prop(rpr, _wtag("vanish")) or _docx_bool_prop(rpr, _wtag("webHidden"))
-    is_strike = _docx_bool_prop(rpr, _wtag("strike")) or _docx_bool_prop(rpr, _wtag("dstrike"))
-    is_sup = _docx_is_superscript(rpr)
+    r_vanish = _docx_opt_bool_prop(rpr, _wtag("vanish"))
+    r_strike = _docx_opt_bool_prop(rpr, _wtag("strike"))
+    r_dstrike = _docx_opt_bool_prop(rpr, _wtag("dstrike"))
+    r_valign = _docx_opt_vert_align(rpr)
+    c_vanish = c_strike = c_dstrike = None
+    c_valign = None
+    if rpr is not None and style_rpr:
+        rstyle_el = rpr.find(_wtag("rStyle"))
+        if rstyle_el is not None:
+            rstyle_id = rstyle_el.get(_wtag("val"), "")
+            if rstyle_id in style_rpr:
+                c_vanish, c_strike, c_dstrike, c_valign = style_rpr[rstyle_id]
+    p_vanish, p_strike, p_dstrike, p_valign = para_rpr
+
+    def first_val(a: object, b: object, c: object, default: object) -> object:
+        if a is not None:
+            return a
+        if b is not None:
+            return b
+        if c is not None:
+            return c
+        return default
+
+    is_hidden = bool(first_val(r_vanish, c_vanish, p_vanish, False))
+    is_strike = bool(first_val(r_strike, c_strike, p_strike, False)) or bool(
+        first_val(r_dstrike, c_dstrike, p_dstrike, False)
+    )
+    is_sup = str(first_val(r_valign, c_valign, p_valign, "")).lower() == "superscript"
 
     t_tag = _wtag("t")
     tab_tag = _wtag("tab")
@@ -1775,8 +2006,10 @@ def _docx_extract_run(
     ruby_tag = _wtag("ruby")
     fn_ref_tag = _wtag("footnoteReference")
     en_ref_tag = _wtag("endnoteReference")
+    fld_char_tag = _wtag("fldChar")
     drawing_tag = _wtag("drawing")
     pict_tag = _wtag("pict")
+    object_tag = _wtag("object")
     comment_ref_tag = _wtag("commentReference")
     mc_alt = f"{{{_MC_NS}}}AlternateContent"
     mc_choice = f"{{{_MC_NS}}}Choice"
@@ -1803,26 +2036,38 @@ def _docx_extract_run(
             pieces.append(" ")
         elif tag in (fn_ref_tag, en_ref_tag):
             pieces.append(" ")
+        elif tag == fld_char_tag:
+            ff_txt = _docx_legacy_form_field_text(node)
+            if ff_txt:
+                pieces.append(ff_txt)
         elif tag == ruby_tag:
             base_el = node.find(_wtag("rubyBase"))
             rt_el = node.find(_wtag("rt"))
             base_txt = (
-                _docx_paragraph_text(base_el, counters, inline_breaks=inline_breaks) if base_el is not None else ""
+                _docx_paragraph_text(
+                    base_el, counters, inline_breaks=inline_breaks, style_rpr=style_rpr, watermarks=watermarks
+                )
+                if base_el is not None
+                else ""
             )
             rt_txt = (
-                _docx_paragraph_text(rt_el, counters, inline_breaks=inline_breaks).strip() if rt_el is not None else ""
+                _docx_paragraph_text(
+                    rt_el, counters, inline_breaks=inline_breaks, style_rpr=style_rpr, watermarks=watermarks
+                ).strip()
+                if rt_el is not None
+                else ""
             )
             if base_txt:
                 pieces.append(base_txt)
             if rt_txt:
                 pieces.append(f" ({rt_txt})" if base_txt else rt_txt)
-        elif tag in (drawing_tag, pict_tag):
-            _docx_scan_drawing(node, counters)
+        elif tag in (drawing_tag, pict_tag, object_tag):
+            _docx_scan_drawing(node, counters, watermarks)
         elif tag == comment_ref_tag:
             counters["comments"] += 1
         elif tag == mc_alt:
             choice = node.find(mc_choice)
-            chosen = choice if choice is not None else node.find(mc_fallback)
+            chosen = choice if (choice is not None and len(choice)) else node.find(mc_fallback)
             if chosen is not None:
                 stack.extend(reversed(list(chosen)))
 
@@ -1836,8 +2081,24 @@ def _docx_extract_run(
     return run_text, is_sup, is_strike
 
 
-def _docx_paragraph_text(p_el: etree._Element, counters: dict[str, int], *, inline_breaks: bool = False) -> str:
+def _docx_paragraph_text(
+    p_el: etree._Element,
+    counters: dict[str, int],
+    *,
+    inline_breaks: bool = False,
+    style_rpr: dict[str, tuple[bool | None, bool | None, bool | None, str | None]] | None = None,
+    watermarks: list[str] | None = None,
+) -> str:
     """Extract paragraph text including w:ins, w:bdo/w:dir, w:customXml, and m:oMath; skip w:del and w:vanish."""
+    para_rpr: tuple[bool | None, bool | None, bool | None, str | None] = (None, None, None, None)
+    if style_rpr:
+        ppr = p_el.find(_wtag("pPr"))
+        if ppr is not None:
+            pstyle_el = ppr.find(_wtag("pStyle"))
+            if pstyle_el is not None:
+                pstyle_id = pstyle_el.get(_wtag("val"), "")
+                para_rpr = style_rpr.get(pstyle_id, para_rpr)
+
     pieces: list[str] = []
     last_ch = ""
     prev_sup = False
@@ -1865,7 +2126,14 @@ def _docx_paragraph_text(p_el: etree._Element, counters: dict[str, int], *, inli
         node = stack.pop()
         tag = node.tag
         if tag == r_tag:
-            run_text, is_sup, _ = _docx_extract_run(node, counters, inline_breaks=inline_breaks)
+            run_text, is_sup, _ = _docx_extract_run(
+                node,
+                counters,
+                inline_breaks=inline_breaks,
+                style_rpr=style_rpr,
+                para_rpr=para_rpr,
+                watermarks=watermarks,
+            )
             if run_text:
                 if is_sup and not prev_sup and not run_text[0].isspace() and not run_text.startswith("^"):
                     if last_ch.isdigit():
@@ -1887,7 +2155,7 @@ def _docx_paragraph_text(p_el: etree._Element, counters: dict[str, int], *, inli
                 prev_math = True
         elif tag == mc_alt:
             choice = node.find(mc_choice)
-            chosen = choice if choice is not None else node.find(mc_fallback)
+            chosen = choice if (choice is not None and len(choice)) else node.find(mc_fallback)
             if chosen is not None:
                 stack.extend(reversed(list(chosen)))
         elif tag in descend_tags:
@@ -2035,7 +2303,12 @@ def _docx_cell_grid_span(tc_el: etree._Element) -> int:
 
 
 def _docx_extract_cell_text(
-    tc_el: etree._Element, counters: dict[str, int], numbered_styles: set[str]
+    tc_el: etree._Element,
+    counters: dict[str, int],
+    numbered_styles: set[str],
+    *,
+    style_rpr: dict[str, tuple[bool | None, bool | None, bool | None, str | None]] | None = None,
+    watermarks: list[str] | None = None,
 ) -> str:
     """Extract all paragraph text (and nested table text) from one w:tc element."""
     parts: list[str] = []
@@ -2050,7 +2323,9 @@ def _docx_extract_cell_text(
         node = stack.pop()
         tag = node.tag
         if tag == p_tag:
-            txt = _docx_paragraph_text(node, counters, inline_breaks=True).strip()
+            txt = _docx_paragraph_text(
+                node, counters, inline_breaks=True, style_rpr=style_rpr, watermarks=watermarks
+            ).strip()
             if txt:
                 if _docx_is_numbered(node, numbered_styles):
                     counters["numbered"] += 1
@@ -2127,6 +2402,8 @@ def _docx_iter_container(
     prefix: str = "",
     single_label: str | None = None,
     real_table_holders: set[etree._Element] | None = None,
+    style_rpr: dict[str, tuple[bool | None, bool | None, bool | None, str | None]] | None = None,
+    watermarks: list[str] | None = None,
 ) -> Iterable[Block]:
     """Yield paragraphs, headings, and table rows from a DOCX XML container in exact document order."""
     p_tag = _wtag("p")
@@ -2143,7 +2420,7 @@ def _docx_iter_container(
 
     for child in _docx_iter_unwrapped(container):
         if child.tag == p_tag:
-            txt = _docx_paragraph_text(child, counters).strip()
+            txt = _docx_paragraph_text(child, counters, style_rpr=style_rpr, watermarks=watermarks).strip()
             if not txt:
                 continue
             if _docx_is_numbered(child, numbered_styles):
@@ -2176,6 +2453,8 @@ def _docx_iter_container(
                             counters,
                             prefix=f"{prefix}table {table_num}, row {row_num}, cell {cell_num}, ",
                             real_table_holders=real_table_holders,
+                            style_rpr=style_rpr,
+                            watermarks=watermarks,
                         )
                     continue
                 items: list[tuple[str, str, dict[str, str]]] = []
@@ -2190,7 +2469,9 @@ def _docx_iter_container(
                     if gspan > MAX_TABLE_COLSPAN:
                         counters["huge_spans"] += 1
                         gspan = 1
-                    cell_txt = _docx_extract_cell_text(tc, counters, numbered_styles)
+                    cell_txt = _docx_extract_cell_text(
+                        tc, counters, numbered_styles, style_rpr=style_rpr, watermarks=watermarks
+                    )
                     loc = f"{prefix}table {table_num}, row {row_num}, cell {cell_num}"
                     items.append((cell_txt, loc, {}))
                     if 2 <= gspan <= _MAX_COLSPAN_PAD:
@@ -2220,10 +2501,15 @@ def _parse_docx(path: Path) -> tuple[list[PartTuple], list[str]]:
     except Exception:
         pass
     numbered_styles = _docx_numbered_styles(doc)
+    style_rpr = _docx_style_rpr_map(doc)
+    watermarks: list[str] = []
 
     counters = {
         "images": 0,
         "textboxes": 0,
+        "charts": 0,
+        "smartart": 0,
+        "ole_objects": 0,
         "comments": 0,
         "numbered": 0,
         "symbols": 0,
@@ -2259,11 +2545,15 @@ def _parse_docx(path: Path) -> tuple[list[PartTuple], list[str]]:
                         numbered_styles,
                         counters,
                         prefix=f"{kind} (section {sec_idx}), ",
+                        style_rpr=style_rpr,
+                        watermarks=watermarks,
                     )
                 )
 
         yield from header_blocks
-        yield from _docx_iter_container(doc.element.body, style_names, numbered_styles, counters)
+        yield from _docx_iter_container(
+            doc.element.body, style_names, numbered_styles, counters, style_rpr=style_rpr, watermarks=watermarks
+        )
         yield from footer_blocks
 
         # Reachable footnotes, endnotes, and comments
@@ -2321,6 +2611,8 @@ def _parse_docx(path: Path) -> tuple[list[PartTuple], list[str]]:
                         counters,
                         prefix=f"{note_label}, ",
                         single_label=note_label,
+                        style_rpr=style_rpr,
+                        watermarks=watermarks,
                     )
             elif reltype.endswith("/comments"):
                 try:
@@ -2338,6 +2630,14 @@ def _parse_docx(path: Path) -> tuple[list[PartTuple], list[str]]:
         warnings.append(f"Skipped {counters['images']} image(s); images are not read (no OCR).")
     if counters["textboxes"]:
         warnings.append(f"Skipped {counters['textboxes']} text box(es) in DOCX.")
+    if counters["charts"]:
+        warnings.append(f"Skipped {counters['charts']} chart(s) in DOCX.")
+    if counters["smartart"]:
+        warnings.append(f"Skipped {counters['smartart']} SmartArt diagram(s) in DOCX.")
+    if counters["ole_objects"]:
+        warnings.append(f"Skipped {counters['ole_objects']} embedded object(s) in DOCX.")
+    for wm in watermarks:
+        warnings.append(f'Watermark or WordArt, not in the text: "{wm}".')
     if counters["comments"]:
         warnings.append(f"Skipped {counters['comments']} comment(s) in DOCX.")
     if counters["numbered"]:
@@ -2452,31 +2752,40 @@ def _format_xlsx_value(value: object, raw_value: str | None = None) -> str:
     return str(value).replace("\r\n", "\n").replace("\r", "\n")
 
 
-def _xlsx_rich_element_text(container: etree._Element) -> str | None:
-    """Format a SpreadsheetML <si> or <is> with <r> rich-text runs, preserving superscripts/subscripts."""
+def _xlsx_rich_element_info(container: etree._Element) -> tuple[str | None, bool]:
+    """Return (formatted_text_or_None, has_struck_run) for a SpreadsheetML <si> or <is> with <r> runs."""
     runs = [ch for ch in container if isinstance(ch.tag, str) and ch.tag.rsplit("}", 1)[-1] == "r"]
     if not runs:
-        return None
+        return None, False
     pieces: list[str] = []
     last_ch = ""
     prev_kind: str | None = None
+    has_strike = False
     for run in runs:
         kind: str | None = None
+        run_strike = False
         run_txt = ""
         for ch in run:
             local = ch.tag.rsplit("}", 1)[-1] if isinstance(ch.tag, str) else ""
             if local == "rPr":
                 for prop in ch:
-                    if isinstance(prop.tag, str) and prop.tag.rsplit("}", 1)[-1] == "vertAlign":
+                    plocal = prop.tag.rsplit("}", 1)[-1] if isinstance(prop.tag, str) else ""
+                    if plocal == "vertAlign":
                         val = (prop.get("val") or "").lower()
                         if val == "superscript":
                             kind = "sup"
                         elif val == "subscript":
                             kind = "sub"
+                    elif plocal == "strike":
+                        sval = prop.get("val")
+                        if sval is None or sval.lower() not in ("0", "false"):
+                            run_strike = True
             elif local == "t" and ch.text:
                 run_txt += ch.text
         if not run_txt:
             continue
+        if run_strike and run_txt.strip():
+            has_strike = True
         if (
             kind == "sup"
             and prev_kind != "sup"
@@ -2498,40 +2807,47 @@ def _xlsx_rich_element_text(container: etree._Element) -> str | None:
         pieces.append(run_txt)
         last_ch = run_txt[-1]
         prev_kind = kind
-    return "".join(pieces)
+    return "".join(pieces), has_strike
 
 
-def _xlsx_patch_rich_shared_strings(path: Path, shared_strings: list[str]) -> list[str]:
-    """Update shared_strings entries that contain <vertAlign> superscript/subscript rich-text runs."""
+def _xlsx_patch_rich_shared_strings(path: Path, shared_strings: list[str]) -> tuple[list[str], set[int]]:
+    """Update shared_strings for rich-text sup/sub runs and return indices containing struck runs."""
+    struck_indices: set[int] = set()
     try:
         with zipfile.ZipFile(path, "r") as zf:
             ss_name = next((n for n in zf.namelist() if n.lower() == "xl/sharedstrings.xml"), None)
             if ss_name is None:
-                return shared_strings
+                return shared_strings, struck_indices
             raw = zf.read(ss_name)
-            if b"vertAlign" not in raw:
-                return shared_strings
+            if b"vertAlign" not in raw and b"strike" not in raw:
+                return shared_strings, struck_indices
             root = etree.fromstring(raw, parser=_SAFE_XML_PARSER)
             updated = list(shared_strings)
             idx = 0
             for ch in root:
                 if isinstance(ch.tag, str) and ch.tag.rsplit("}", 1)[-1] == "si":
                     if idx < len(updated):
-                        rich = _xlsx_rich_element_text(ch)
+                        rich, has_strike = _xlsx_rich_element_info(ch)
                         if rich is not None:
                             updated[idx] = rich
+                        if has_strike:
+                            struck_indices.add(idx)
                     idx += 1
-            return updated
+            return updated, struck_indices
     except Exception:
-        return shared_strings
+        return shared_strings, struck_indices
 
 
 def _xlsx_scan_skipped_objects(path: Path) -> dict[str, int]:
-    """Count skipped embedded pictures, drawing text boxes, charts, and cell comments safely."""
+    """Count skipped embedded pictures, drawing text boxes, charts, SmartArt, and cell comments safely."""
     pic_tag = f"{{{_XDR_NS}}}pic"
     sp_tag = f"{{{_XDR_NS}}}sp"
     txbody_tag = f"{{{_XDR_NS}}}txBody"
-    counts = {"images": 0, "textboxes": 0, "charts": 0, "comments": 0}
+    dgm_tag = f"{{{_DGM_NS}}}relIds"
+    mc_alt = f"{{{_MC_NS}}}AlternateContent"
+    mc_choice = f"{{{_MC_NS}}}Choice"
+    mc_fallback = f"{{{_MC_NS}}}Fallback"
+    counts = {"images": 0, "textboxes": 0, "charts": 0, "smartart": 0, "comments": 0}
     try:
         with zipfile.ZipFile(path, "r") as zf:
             for name in zf.namelist():
@@ -2541,10 +2857,25 @@ def _xlsx_scan_skipped_objects(path: Path) -> dict[str, int]:
                         root = etree.fromstring(zf.read(name), parser=_SAFE_XML_PARSER)
                     except Exception:
                         continue
-                    counts["images"] += len(root.findall(f".//{pic_tag}"))
-                    for sp in root.findall(f".//{sp_tag}"):
-                        if sp.find(txbody_tag) is not None:
+                    stack: list[etree._Element] = [root]
+                    while stack:
+                        node = stack.pop()
+                        tag = node.tag
+                        if tag == mc_alt:
+                            choice = node.find(mc_choice)
+                            chosen = choice if (choice is not None and len(choice)) else node.find(mc_fallback)
+                            if chosen is not None:
+                                stack.append(chosen)
+                            continue
+                        if tag == pic_tag:
+                            counts["images"] += 1
+                            continue
+                        if tag == dgm_tag:
+                            counts["smartart"] += 1
+                            continue
+                        if tag == sp_tag and node.find(txbody_tag) is not None:
                             counts["textboxes"] += 1
+                        stack.extend(reversed(list(node)))
                 elif low.startswith("xl/charts/chart") and low.endswith(".xml"):
                     counts["charts"] += 1
                 elif (low.startswith("xl/comments") or low.startswith("xl/threadedcomments/")) and low.endswith(".xml"):
@@ -2593,13 +2924,18 @@ def _parse_xlsx(path: Path) -> tuple[list[PartTuple], list[str]]:
             raw_v = element.findtext(VALUE_TAG, None)
             cell = super().parse_cell(element)
             cell["raw_value"] = raw_v
-            cell["cell_type"] = element.get("t")
-            if element.get("t") == "inlineStr":
+            cell_type = element.get("t")
+            cell["cell_type"] = cell_type
+            if cell_type == "s" and raw_v is not None and raw_v.strip().isdigit():
+                cell["shared_idx"] = int(raw_v.strip())
+            if cell_type == "inlineStr":
                 inline_el = element.find(INLINE_STRING)
                 if inline_el is not None:
-                    rich = _xlsx_rich_element_text(inline_el)
+                    rich, rich_strike = _xlsx_rich_element_info(inline_el)
                     if rich is not None:
                         cell["value"] = rich
+                    if rich_strike:
+                        cell["rich_strike"] = True
             if element.find(FORMULA_TAG) is not None:
                 cell["formula"] = self.parse_formula(element)
             return cell
@@ -2611,6 +2947,8 @@ def _parse_xlsx(path: Path) -> tuple[list[PartTuple], list[str]]:
 
     wb = None
     rich_shared_strings: list[str] | None = None
+    struck_shared_indices: set[int] = set()
+    struck_cells = 0
     all_parts: list[PartTuple] = []
     total_chars = 0
     try:
@@ -2626,10 +2964,15 @@ def _parse_xlsx(path: Path) -> tuple[list[PartTuple], list[str]]:
             )
 
         date_formats = set(getattr(wb, "_date_formats", ()))
+        struck_styles: set[int] = set()
+        fonts = getattr(wb, "_fonts", ())
         for s_idx, style in enumerate(getattr(wb, "_cell_styles", ())):
             nfid = getattr(style, "numFmtId", 0)
             if 27 <= nfid <= 36 or 50 <= nfid <= 58:
                 date_formats.add(s_idx)
+            fid = getattr(style, "fontId", None)
+            if isinstance(fid, int) and 0 <= fid < len(fonts) and getattr(fonts[fid], "strike", False):
+                struck_styles.add(s_idx)
 
         for sheet_name in wb.sheetnames:
             ws = wb[sheet_name]
@@ -2637,7 +2980,7 @@ def _parse_xlsx(path: Path) -> tuple[list[PartTuple], list[str]]:
                 warnings.append(f'Skipped non-worksheet tab "{sheet_name}".')
                 continue
             if rich_shared_strings is None:
-                rich_shared_strings = _xlsx_patch_rich_shared_strings(path, ws._shared_strings)
+                rich_shared_strings, struck_shared_indices = _xlsx_patch_rich_shared_strings(path, ws._shared_strings)
             if ws.sheet_state != "visible":
                 warnings.append(f'Sheet "{sheet_name}" is hidden ({ws.sheet_state}); its contents were included.')
 
@@ -2650,7 +2993,7 @@ def _parse_xlsx(path: Path) -> tuple[list[PartTuple], list[str]]:
             hidden_col_ranges: list[str] = []
 
             def iter_sheet_blocks() -> Iterable[Block]:
-                nonlocal non_empty_cells, uncached_formulas, sheet_pad_count, shortened_gap
+                nonlocal non_empty_cells, uncached_formulas, sheet_pad_count, shortened_gap, struck_cells
                 with ws._get_source() as src:
                     parser = _DualSheetParser(
                         src,
@@ -2707,6 +3050,13 @@ def _parse_xlsx(path: Path) -> tuple[list[PartTuple], list[str]]:
                                 cell_text = _format_xlsx_value(val, raw_v if isinstance(raw_v, str) else None)
                                 if not cell_text:
                                     continue
+
+                            if (
+                                style_id in struck_styles
+                                or cell.get("rich_strike")
+                                or (cell_type == "s" and cell.get("shared_idx") in struck_shared_indices)
+                            ):
+                                struck_cells += 1
 
                             col_idx = int(cell["column"])
                             gap = col_idx - prev_col - 1
@@ -2804,10 +3154,14 @@ def _parse_xlsx(path: Path) -> tuple[list[PartTuple], list[str]]:
         warnings.append(f"Skipped {skipped['images']} image(s); images are not read (no OCR).")
     if skipped["charts"]:
         warnings.append(f"Skipped {skipped['charts']} chart(s) in XLSX.")
+    if skipped["smartart"]:
+        warnings.append(f"Skipped {skipped['smartart']} SmartArt diagram(s) in XLSX.")
     if skipped["textboxes"]:
         warnings.append(f"Skipped {skipped['textboxes']} text box(es) in XLSX.")
     if skipped["comments"]:
         warnings.append(f"Skipped {skipped['comments']} cell comment(s) in XLSX.")
+    if struck_cells:
+        warnings.append(f"Found {struck_cells} struck-through cell(s) in XLSX; their contents were included.")
     return all_parts or [PartTuple("workbook", "", [])], warnings
 
 
@@ -2834,25 +3188,76 @@ def _pptx_run_baseline_kind(run_el: etree._Element) -> str | None:
     return None
 
 
-def _pptx_extract_xml_paragraphs(el: etree._Element) -> list[str]:
-    """Extract paragraph texts from DrawingML <a:p> elements, marking superscripts/subscripts."""
+def _pptx_run_is_strike(run_el: etree._Element) -> bool:
+    """Return True if a DrawingML run carries strike='sngStrike' or 'dblStrike'."""
+    rpr = run_el.find(f"{{{_A_NS}}}rPr")
+    if rpr is None:
+        return False
+    return (rpr.get("strike") or "") in ("sngStrike", "dblStrike")
+
+
+def _pptx_is_hidden_shape(el: etree._Element) -> bool:
+    """Return True if a PresentationML shape's p:cNvPr sets hidden='1' or 'true'."""
+    for ch in el:
+        local = _xml_local(ch)
+        if local.startswith("nv") and local.endswith("Pr"):
+            cnvpr = _xml_child(ch, "cNvPr")
+            if cnvpr is not None:
+                return (cnvpr.get("hidden") or "").lower() in ("1", "true")
+    return False
+
+
+def _pptx_extract_xml_paragraphs(el: etree._Element, counters: dict[str, int] | None = None) -> list[str]:
+    """Extract paragraph texts from DrawingML <a:p>, reading a14:m equations and tracking struck runs."""
     p_tag = f"{{{_A_NS}}}p"
     r_tag = f"{{{_A_NS}}}r"
     t_tag = f"{{{_A_NS}}}t"
     br_tag = f"{{{_A_NS}}}br"
     fld_tag = f"{{{_A_NS}}}fld"
+    a14_m_tag = f"{{{_A14_NS}}}m"
+    omath_tags = {_mtag("oMath"), _mtag("oMathPara")}
+    mc_alt = f"{{{_MC_NS}}}AlternateContent"
+    mc_choice = f"{{{_MC_NS}}}Choice"
+    mc_fallback = f"{{{_MC_NS}}}Fallback"
+
+    # Collect <a:p> elements while respecting mc:AlternateContent (never both Choice and Fallback).
+    p_elements: list[etree._Element] = []
+    find_stack: list[etree._Element] = [el]
+    while find_stack:
+        node = find_stack.pop()
+        if node.tag == mc_alt:
+            choice = node.find(mc_choice)
+            chosen = choice if (choice is not None and len(choice)) else node.find(mc_fallback)
+            if chosen is not None:
+                find_stack.append(chosen)
+            continue
+        if node.tag == p_tag:
+            p_elements.append(node)
+            continue
+        find_stack.extend(reversed(list(node)))
 
     paras: list[str] = []
-    for p_el in el.iter(p_tag):
+    for p_el in p_elements:
         pieces: list[str] = []
         last_ch = ""
         prev_kind: str | None = None
-        for child in p_el:
+        prev_math = False
+        child_stack: list[etree._Element] = list(reversed(list(p_el)))
+        while child_stack:
+            child = child_stack.pop()
+            if child.tag == mc_alt:
+                choice = child.find(mc_choice)
+                chosen = choice if (choice is not None and len(choice)) else child.find(mc_fallback)
+                if chosen is not None:
+                    child_stack.extend(reversed(list(chosen)))
+                continue
             if child.tag in (r_tag, fld_tag):
                 t_el = child.find(t_tag)
                 if t_el is None or not t_el.text:
                     continue
                 run_txt = t_el.text.replace("\x0b", "\n")
+                if counters is not None and run_txt.strip() and _pptx_run_is_strike(child):
+                    counters["strikethrough"] += 1
                 kind = _pptx_run_baseline_kind(child)
                 if (
                     kind == "sup"
@@ -2870,27 +3275,43 @@ def _pptx_extract_xml_paragraphs(el: etree._Element) -> list[str]:
                     and not run_txt.startswith("_")
                 ):
                     pieces.append("_")
-                elif kind is None and prev_kind in ("sup", "sub") and last_ch.isdigit() and run_txt[0].isdigit():
+                elif (
+                    kind is None
+                    and (prev_kind in ("sup", "sub") or prev_math)
+                    and last_ch.isdigit()
+                    and run_txt[0].isdigit()
+                ):
                     pieces.append(" ")
                 pieces.append(run_txt)
                 last_ch = run_txt[-1]
                 prev_kind = kind
+                prev_math = False
+            elif child.tag == a14_m_tag or child.tag in omath_tags:
+                eq_txt = _docx_extract_math_text(child)
+                if eq_txt:
+                    if last_ch.isdigit() and eq_txt[0].isdigit():
+                        pieces.append(" ")
+                    pieces.append(eq_txt)
+                    last_ch = eq_txt[-1]
+                    prev_kind = None
+                    prev_math = True
             elif child.tag == br_tag:
                 pieces.append("\n")
                 last_ch = "\n"
                 prev_kind = None
+                prev_math = False
         txt = _pptx_clean_text("".join(pieces))
         if txt:
             paras.append(txt)
     return paras
 
 
-def _pptx_table_cell_text(tc_el: etree._Element) -> str:
+def _pptx_table_cell_text(tc_el: etree._Element, counters: dict[str, int] | None = None) -> str:
     """Extract paragraph text from one DrawingML <a:tc> table cell."""
     tx_body = tc_el.find(f"{{{_A_NS}}}txBody")
     if tx_body is None:
         return ""
-    return " ".join(_pptx_extract_xml_paragraphs(tx_body))
+    return " ".join(_pptx_extract_xml_paragraphs(tx_body, counters))
 
 
 def _pptx_series_x_values(series: object) -> list[str]:
@@ -3161,7 +3582,9 @@ def _parse_pptx(path: Path) -> tuple[list[PartTuple], list[str]]:
     image_count = 0
     skipped_charts = 0
     skipped_graphics = 0
+    hidden_shapes = 0
     huge_spans = 0
+    pptx_counters = {"strikethrough": 0}
     blip_tag = f"{{{_A_NS}}}blip"
     mc_alt = f"{{{_MC_NS}}}AlternateContent"
     mc_choice = f"{{{_MC_NS}}}Choice"
@@ -3199,7 +3622,7 @@ def _parse_pptx(path: Path) -> tuple[list[PartTuple], list[str]]:
                     if gspan > MAX_TABLE_COLSPAN:
                         huge_spans += 1
                         gspan = 1
-                    cell_txt = _pptx_table_cell_text(tc)
+                    cell_txt = _pptx_table_cell_text(tc, pptx_counters)
                     loc = f"{grp_prefix}table {table_num}, row {r_idx}, cell {c_idx}"
                     items.append((cell_txt, loc, {}))
                     if 2 <= gspan <= _MAX_COLSPAN_PAD:
@@ -3210,7 +3633,7 @@ def _parse_pptx(path: Path) -> tuple[list[PartTuple], list[str]]:
                     yield block
 
         def iter_slide_blocks() -> Iterable[Block]:
-            nonlocal image_count, skipped_charts, skipped_graphics, huge_spans
+            nonlocal image_count, skipped_charts, skipped_graphics, hidden_shapes, huge_spans
             nonlocal shape_num, group_num, table_num, chart_num, alt_num
             # Walk _spTree and group XML children in exact document order so mc:AlternateContent keeps its position.
             shape_map: dict[etree._Element, object] = {s._element: s for s in slide.shapes}
@@ -3232,6 +3655,9 @@ def _parse_pptx(path: Path) -> tuple[list[PartTuple], list[str]]:
 
                 if local in ("nvGrpSpPr", "grpSpPr"):
                     continue
+
+                if _pptx_is_hidden_shape(el):
+                    hidden_shapes += 1
 
                 shape = shape_map.get(el)
                 if shape is not None:
@@ -3275,7 +3701,7 @@ def _parse_pptx(path: Path) -> tuple[list[PartTuple], list[str]]:
                         image_count += blips
 
                     if getattr(shape, "has_text_frame", False):
-                        paras = _pptx_extract_xml_paragraphs(shape.text_frame._txBody)
+                        paras = _pptx_extract_xml_paragraphs(shape.text_frame._txBody, pptx_counters)
                         if not paras:
                             continue
                         if shape == title_shape:
@@ -3309,7 +3735,7 @@ def _parse_pptx(path: Path) -> tuple[list[PartTuple], list[str]]:
                 blips = len(el.findall(f".//{blip_tag}"))
                 if blips:
                     image_count += blips
-                alt_paras = _pptx_extract_xml_paragraphs(el)
+                alt_paras = _pptx_extract_xml_paragraphs(el, pptx_counters)
                 if alt_paras:
                     alt_num += 1
                     for p_idx, p_txt in enumerate(alt_paras, start=1):
@@ -3325,7 +3751,7 @@ def _parse_pptx(path: Path) -> tuple[list[PartTuple], list[str]]:
             if slide.has_notes_slide:
                 notes_tf = slide.notes_slide.notes_text_frame
                 if notes_tf is not None:
-                    for n_txt in _pptx_extract_xml_paragraphs(notes_tf._txBody):
+                    for n_txt in _pptx_extract_xml_paragraphs(notes_tf._txBody, pptx_counters):
                         yield Block(n_txt, [(0, len(n_txt), "notes", {})], None)
 
         def label_slide(_base: str | None, split: int, _spans: list[SpanTuple], _first: int, _last: int) -> str:
@@ -3354,6 +3780,12 @@ def _parse_pptx(path: Path) -> tuple[list[PartTuple], list[str]]:
         warnings.append(f"Skipped {skipped_charts} unreadable chart(s) in PPTX.")
     if skipped_graphics:
         warnings.append(f"Skipped {skipped_graphics} SmartArt or graphic frame element(s) in PPTX.")
+    if hidden_shapes:
+        warnings.append(f"Found {hidden_shapes} hidden shape(s) in PPTX; their contents were included.")
+    if pptx_counters["strikethrough"]:
+        warnings.append(
+            f"Found {pptx_counters['strikethrough']} struck-through text run(s) in PPTX; their text was included."
+        )
     if huge_spans:
         warnings.append(
             f"Ignored {huge_spans} table cell span attribute(s) exceeding {MAX_TABLE_COLSPAN:,}."
