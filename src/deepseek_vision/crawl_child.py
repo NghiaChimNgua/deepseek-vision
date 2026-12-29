@@ -510,8 +510,12 @@ def _cause(error: BaseException) -> _Failure | _IsDocument:
 # The process
 
 
+# psutil raises SystemError on macOS for some processes that start or end just then. The limits must go on.
+_UNREADABLE = (psutil.Error, OSError, SystemError)
+
+
 def _descendants() -> list[psutil.Process]:
-    with contextlib.suppress(psutil.Error):
+    with contextlib.suppress(*_UNREADABLE):
         return psutil.Process().children(recursive=True)
     return []
 
@@ -519,7 +523,7 @@ def _descendants() -> list[psutil.Process]:
 def _memory() -> int:
     total = 0
     for process in [psutil.Process(), *_descendants()]:
-        with contextlib.suppress(psutil.Error):
+        with contextlib.suppress(*_UNREADABLE):
             total += process.memory_info().rss
     return total
 
@@ -533,7 +537,7 @@ def _kill_descendants() -> None:
         if not processes:
             break
         for process in processes:
-            with contextlib.suppress(psutil.Error):
+            with contextlib.suppress(*_UNREADABLE):
                 process.kill()
         psutil.wait_procs(processes, timeout=1)
 
@@ -581,7 +585,10 @@ async def _main(request: dict[str, Any]) -> dict[str, Any]:
             await crawl.run()
         except Exception as error:
             if request["render_js"] and "Executable doesn't exist" in str(error):
-                return {"error": "render_js needs a browser. Install it with: uv run playwright install chromium"}
+                return {
+                    "error": "render_js needs a browser. Install it in the project folder with: "
+                    "uv run --extra web playwright install chromium"
+                }
             if request["render_js"] and not crawl.pages:
                 return {"error": "The browser could not be started with its sandbox. Try without render_js."}
             raise
