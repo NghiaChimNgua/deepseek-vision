@@ -696,6 +696,34 @@ def test_the_browser_requests_nothing_out_of_scope(site, run):
 
 
 @pytest.mark.usefixtures("chromium")
+def test_page_scripts_cannot_pass_off_other_content(site, run):
+    away = f"http://localhost:{site.port}"
+    site.pages |= {
+        "/worker.js": (
+            200,
+            {"Content-Type": "text/javascript"},
+            f"""addEventListener("install", () => skipWaiting());
+            addEventListener("activate", event => event.waitUntil(clients.claim()));
+            addEventListener("fetch", event => event.request.mode === "navigate" &&
+                event.respondWith(fetch("{away}/outside", {{mode: "no-cors"}})));""".encode(),
+        ),
+        "/registers": html(
+            """<p>Registers</p><script>navigator.serviceWorker.register("/worker.js").then(() =>
+            navigator.serviceWorker.ready).then(() => setTimeout(() => location = "/a", 200))</script>"""
+        ),
+        "/blob": html("<script>location = URL.createObjectURL(new Blob(['x'], {type: 'text/html'}))</script>"),
+        "/spoof": html('<p>Spoof</p><script>history.replaceState({}, "", "/b")</script>'),
+    }
+    site.pages["/"] = html(links("/registers", "/blob", "/spoof", "/b"))
+    result = run(max_depth=1, render_js=True, allowed_domains=["127.0.0.1"])
+    assert "/outside" not in site.paths()
+    assert b"Page A" in result["read"]("/registers")
+    assert b"Page B" in result["read"]("/b")
+    assert result["by_path"]["/spoof"]["final_url"] == site.url + "/spoof"
+    assert result["by_path"]["/blob"]["error"] == "It redirects to an address that is not supported."
+
+
+@pytest.mark.usefixtures("chromium")
 def test_the_browser_does_not_render_documents(site, run):
     site.pages |= {
         "/plain": (200, {"Content-Type": "text/plain"}, b"Plain text"),
@@ -757,7 +785,7 @@ def test_a_script_that_fills_the_memory(site, run, monkeypatch):
     monkeypatch.setattr(crawler, "MAX_MEMORY", 900 * 2**20)
     site.pages["/"] = html(links("/hostile"))
     site.pages["/hostile"] = html(
-        "<p>x</p><script>const a = []; setInterval(() => a.push(new Uint8Array(5e7).fill(1)), 50)</script>"
+        "<p>x</p><script>const a = []; while (true) a.push(new Uint8Array(5e6).fill(1))</script>"
     )
     result = run(render_js=True, max_depth=1)
     assert statuses(result) == {"/": "ready"}
