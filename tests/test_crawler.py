@@ -84,7 +84,11 @@ def test_one_address_is_one_page(site, run):
     assert page["size"] == len(result["read"]("/"))
     assert b"<h1>Home</h1>" in result["read"]("/")
     assert site.paths() == ["/robots.txt", "/"]
-    assert statuses(result) == {"/": "ready", "/report.pdf": "discovered", "http://other.example/remote.pdf": "discovered"}
+    assert statuses(result) == {
+        "/": "ready",
+        "/report.pdf": "discovered",
+        "http://other.example/remote.pdf": "discovered",
+    }
     assert result["warnings"] == ["2 links to files of unsupported types are not listed."]
 
 
@@ -117,7 +121,14 @@ def test_the_child_gets_an_allow_listed_environment(monkeypatch, work, tmp_path)
     with pytest.raises(CrawlError) as caught:
         asyncio.run(crawler.crawl("http://site.example/", tmp_path))
     environment = json.loads(str(caught.value))
-    ours = {"TMPDIR", "TEMP", "TMP", "CRAWL4_AI_BASE_DIRECTORY", "CRAWL4AI_NO_CLOUD_NOTICE", "CRAWL4AI_CHROMIUM_SANDBOX"}
+    ours = {
+        "TMPDIR",
+        "TEMP",
+        "TMP",
+        "CRAWL4_AI_BASE_DIRECTORY",
+        "CRAWL4AI_NO_CLOUD_NOTICE",
+        "CRAWL4AI_CHROMIUM_SANDBOX",
+    }
     assert set(environment) <= {*crawler._ENVIRONMENT, *ours, "LC_CTYPE", "__CF_USER_TEXT_ENCODING"}
     assert environment["CRAWL4AI_CHROMIUM_SANDBOX"] == "true"
 
@@ -127,7 +138,9 @@ def test_the_child_gets_an_allow_listed_environment(monkeypatch, work, tmp_path)
 
 def test_depth_pages_and_parents(site, run):
     result = run(max_depth=2, max_pages=20)
-    pages = {path: (item["depth"], item["status"]) for path, item in result["by_path"].items() if item["kind"] == "page"}
+    pages = {
+        path: (item["depth"], item["status"]) for path, item in result["by_path"].items() if item["kind"] == "page"
+    }
     assert pages == {
         "/": (0, "ready"), "/a": (1, "ready"), "/b": (1, "ready"), "/nested/1": (1, "ready"), "/broken": (1, "failed"),
         "/redirect": (1, "ready"), "/secret/x": (1, "failed"), "/only-us": (1, "failed"), "/nested/2": (2, "ready"),
@@ -186,13 +199,19 @@ def test_the_start_page_is_not_repeated(site, run):
 
 
 def test_other_hosts_are_not_followed(site, run):
-    site.pages["/"] = html(links("/b", f"http://localhost:{site.port}/a", "http://other.example/", "http://127.0.0.1.evil.example/"))
+    site.pages["/"] = html(
+        links("/b", f"http://localhost:{site.port}/a", "http://other.example/", "http://127.0.0.1.evil.example/")
+    )
     assert set(statuses(run(max_depth=1))) == {"/", "/b"}
 
 
 def test_allowed_domains(site, run):
     site.pages["/"] = html(links("/b", f"http://localhost:{site.port}/a"))
-    assert set(statuses(run(max_depth=1, allowed_domains=["localhost"]))) == {"/", "/b", f"http://localhost:{site.port}/a"}
+    assert set(statuses(run(max_depth=1, allowed_domains=["localhost"]))) == {
+        "/",
+        "/b",
+        f"http://localhost:{site.port}/a",
+    }
 
 
 def test_redirect_out_of_scope_is_reported_and_not_kept(site, run):
@@ -228,7 +247,12 @@ def test_robots_txt_is_respected(site, run, path):
 
 @pytest.mark.parametrize(
     ("answer", "allowed"),
-    [((404, {}, b"x"), True), ((503, {}, b"x"), False), ((200, {}, b"\xff\x00<html>"), True), ((200, {}, ROBOTS * 20_000), True)],
+    [
+        ((404, {}, b"x"), True),
+        ((503, {}, b"x"), False),
+        ((200, {}, b"\xff\x00<html>"), True),
+        ((200, {}, ROBOTS * 20_000), True),
+    ],
 )
 def test_unusual_robots_txt(site, run, monkeypatch, answer, allowed):
     original = site.RequestHandlerClass
@@ -283,7 +307,11 @@ def test_linked_documents_are_downloaded_on_request(site, run):
     result = run(max_depth=1, download_documents=True, include=["*.pdf", "*/download*"])
     report, download = result["by_path"]["/report.pdf"], result["by_path"]["/download?id=7"]
     assert result["read"]("/report.pdf") == result["read"]("/download?id=7") == PDF
-    assert report["mime_type"] == "application/pdf" and report["parent_url"] == site.url + "/" and report["size"] == len(PDF)
+    assert (
+        report["mime_type"] == "application/pdf"
+        and report["parent_url"] == site.url + "/"
+        and report["size"] == len(PDF)
+    )
     assert report["file"].startswith("document-") and report["file"].endswith(".pdf")
     assert download["filename"] == "Q1 report.pdf"  # the site sent "../../Q1 report.pdf"
     remote = result["by_path"]["http://other.example/remote.pdf"]
@@ -335,7 +363,7 @@ def test_oversized_answers(run, path, limit):
 def test_the_whole_crawl_is_limited(site, run):
     site.pages["/"] = html(links(*(f"/heavy{number}.pdf" for number in range(6))))
     result = run(download_documents=True)
-    sizes = [item["size"] for item in result["items"] if item["status"] == "ready"]
+    sizes = [item["size"] for item in result["items"] if item["kind"] == "document" and item["file"]]
     assert set(sizes) == {45 * 2**20} and 2 <= len(sizes) <= 4  # nothing cut off is passed off as complete
     assert any(item["error"] for item in result["items"])
     assert "The crawl reached its limit of 200 MB." in result["warnings"]
@@ -352,7 +380,9 @@ def test_time_limit_keeps_what_is_finished(site, run):
     result = run(max_depth=1, timeout=3, download_documents=True)
     assert time.monotonic() - start < 8
     assert statuses(result) == {"/": "ready", "/b": "ready", "/report.pdf": "discovered"}
-    assert "The crawl reached its time limit of 3 seconds. What was finished until then is included." in result["warnings"]
+    assert (
+        "The crawl reached its time limit of 3 seconds. What was finished until then is included." in result["warnings"]
+    )
 
 
 def test_time_limit_before_the_first_page(run):
@@ -462,7 +492,11 @@ def test_one_crawl_at_a_time(site, work, tmp_path, monkeypatch):
 def needs_a_browser():
     """Skip without Chromium, except in CI, which installs it."""
     folder = os.environ.get("PLAYWRIGHT_BROWSERS_PATH")
-    folders = [Path(folder)] if folder else [Path.home() / "Library/Caches/ms-playwright", Path.home() / ".cache/ms-playwright"]
+    folders = (
+        [Path(folder)]
+        if folder
+        else [Path.home() / "Library/Caches/ms-playwright", Path.home() / ".cache/ms-playwright"]
+    )
     if not os.environ.get("CI") and not any(any(path.glob("chromium_headless_shell-*")) for path in folders):
         pytest.skip("needs: playwright install chromium")
 
@@ -516,7 +550,9 @@ def test_nothing_survives_the_server(site, work, tmp_path, render_js):
         "asyncio.run(crawler.crawl(sys.argv[1], sys.argv[2], render_js=sys.argv[3] == 'True'))"
     )
     environment = os.environ | {"TMPDIR": str(work)}
-    server = subprocess.Popen([sys.executable, "-c", code, site.url + "/slow", str(tmp_path), str(render_js)], env=environment)
+    server = subprocess.Popen(
+        [sys.executable, "-c", code, site.url + "/slow", str(tmp_path), str(render_js)], env=environment
+    )
     wait_until(lambda: "/slow" in site.paths())
     assert bool(browsers(work)) is render_js
     server.send_signal(signal.SIGKILL)
@@ -551,6 +587,7 @@ def test_untrusted_certificates_are_refused(tls_site, work, tmp_path, render_js)
 
 # With a browser
 
+
 @pytest.fixture
 def chromium():
     needs_a_browser()
@@ -571,7 +608,18 @@ def test_browser_crawl_follows_the_same_rules(site, run):
     site.pages["/to-private"] = (302, {"Location": "http://10.1.2.3/"}, b"")
     site.pages["/script-out"] = html(f'<script>location = "http://localhost:{site.port}/a"</script>')
     site.pages["/"] = html(
-        links("/redirect", "/broken", "/secret/x", "/to-secret", "/out", "/to-private", "/script-out", "/download?id=7", "/table", "/b")
+        links(
+            "/redirect",
+            "/broken",
+            "/secret/x",
+            "/to-secret",
+            "/out",
+            "/to-private",
+            "/script-out",
+            "/download?id=7",
+            "/table",
+            "/b",
+        )
     )
     result = run(max_depth=1, max_pages=20, render_js=True, download_documents=True, timeout=120)
     by_path = result["by_path"]

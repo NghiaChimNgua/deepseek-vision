@@ -45,7 +45,16 @@ DOCUMENT_FORMATS = ("pdf", "docx", "xlsx", "pptx", "csv", "md", "txt")
 
 _CHILD = [sys.executable, "-P", "-m", "deepseek_vision.crawl_child"]
 # The child gets nothing else from the environment: no API key, and no proxy settings that would bypass ours.
-_ENVIRONMENT = ("PATH", "HOME", "LANG", "LC_ALL", "PLAYWRIGHT_BROWSERS_PATH", "SYSTEMROOT", "LOCALAPPDATA", "USERPROFILE")
+_ENVIRONMENT = (
+    "PATH",
+    "HOME",
+    "LANG",
+    "LC_ALL",
+    "PLAYWRIGHT_BROWSERS_PATH",
+    "SYSTEMROOT",
+    "LOCALAPPDATA",
+    "USERPROFILE",
+)
 _FILE_RE = re.compile(r"(?:page|document)-[0-9]{1,4}\.[a-z]{2,4}")
 _DOMAIN_RE = re.compile(r"[a-z0-9_-]+(?:\.[a-z0-9_-]+)*")
 _FAILED = "The crawl could not be completed."

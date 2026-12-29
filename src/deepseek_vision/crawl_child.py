@@ -156,7 +156,9 @@ class Crawl:
         async with self.robots_locks.setdefault(site.netloc, asyncio.Lock()):
             if self.robots._get_cached_rules(site.netloc)[0] is None:
                 # RobotsParser would fetch it without a size limit, and again for each page if there is none.
-                self.robots._cache_rules(site.netloc, await self.fetch_robots(f"{site.scheme}://{site.netloc}/robots.txt"))
+                self.robots._cache_rules(
+                    site.netloc, await self.fetch_robots(f"{site.scheme}://{site.netloc}/robots.txt")
+                )
         if not await self.robots.can_fetch(url, limits.USER_AGENT):
             raise _Failure("The site's robots.txt does not allow it.")
 
@@ -263,9 +265,7 @@ class Crawl:
                 raise
             if isinstance(cause, _IsDocument):
                 cause = _Failure(f"Content of the type {str(cause)[:80]!r} is not supported.")
-            self.pages.append(
-                self.item(url, "page", status="failed", error=str(cause), http_status=cause.http_status)
-            )
+            self.pages.append(self.item(url, "page", status="failed", error=str(cause), http_status=cause.http_status))
             raise
         self.saved_pages.add(key)
         name = f"page-{len(self.pages) + 1}.html"
