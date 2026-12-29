@@ -17,7 +17,7 @@ from mcp import Client
 
 from deepseek_vision import deepseek, server, sources
 from deepseek_vision.documents import Document, Part, Span
-from deepseek_vision.pdf import DocumentError
+from deepseek_vision.pdf import DocumentError, page_ranges
 
 pytestmark = pytest.mark.anyio
 
@@ -579,7 +579,7 @@ async def test_read_source_continues_and_has_a_boundary(root, monkeypatch):
 
 
 def test_page_ranges():
-    assert server._page_ranges([1, 2, 3, 7, 9, 10]) == "1-3,7,9-10"
+    assert page_ranges([1, 2, 3, 7, 9, 10]) == "1-3,7,9-10"
 
 
 # --- the end -----------------------------------------------------------------------

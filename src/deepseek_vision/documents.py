@@ -61,8 +61,8 @@ def read_document(path: Path, format: str, pages: str | None = None) -> Document
         raise DocumentError(_FAILED) from None
 
 
-def pdf_document(count: int, texts: dict[int, str]) -> Document:
-    return Document(count, {page: Part(f"page {page}", text, []) for page, text in texts.items()}, [])
+def pdf_document(count: int, texts: dict[int, str], warnings: Iterable[str] = ()) -> Document:
+    return Document(count, {page: Part(f"page {page}", text, []) for page, text in texts.items()}, list(warnings))
 
 
 def locate(document: Document, match: dict[str, int]) -> list[dict[str, Any]]:

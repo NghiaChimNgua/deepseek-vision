@@ -247,7 +247,7 @@ def test_valid_number_boundary_matches(quote: str, page_text: str, expected_slic
 
 def test_verify_quote_against_extracted_fixture_pdfs(tmp_path: Path) -> None:
     fin = make_finance_pdf(tmp_path / "fin.pdf")
-    _, fin_pages = extract_pages(fin)
+    _, fin_pages, _ = extract_pages(fin)
     res_fin = verify_quote("Total Due: $23,480.00", fin_pages, page=2)
     assert res_fin["status"] == "verified"
     m = res_fin["matches"][0]
@@ -260,7 +260,7 @@ def test_verify_quote_against_extracted_fixture_pdfs(tmp_path: Path) -> None:
 
     # Contract fixture
     con = make_contract_pdf(tmp_path / "con.pdf")
-    _, con_pages = extract_pages(con)
+    _, con_pages, _ = extract_pages(con)
     assert verify_quote("within 30 days of the invoice date (Net 30)", con_pages, page=1)["status"] == "verified"
     assert verify_quote("payable on Net 45 terms", con_pages, page=2)["status"] == "verified"
 

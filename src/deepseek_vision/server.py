@@ -17,7 +17,7 @@ from pydantic import BaseModel, ConfigDict
 from . import extract, pdf, sources
 from .deepseek import DeepSeekError
 from .documents import Document, part_labels, verify
-from .pdf import DocumentError, extract_pages, resolve_document
+from .pdf import DocumentError, extract_pages, page_ranges, resolve_document
 from .quotes import page_cache
 
 MAX_QUOTE_CHARS = 2000
@@ -283,16 +283,8 @@ async def read_source(path: str, pages: str | None = None) -> dict[str, Any]:
         if source.format != "pdf":
             result["parts"] = {str(page): document.parts[page].label for page in shown}
         if rest:
-            result["next_pages"] = _page_ranges(rest)
+            result["next_pages"] = page_ranges(rest)
         return result
-
-
-def _page_ranges(pages: list[int]) -> str:
-    """The page numbers as the pages argument takes them, such as "1-3,7"."""
-    known = set(pages)
-    starts = [page for page in pages if page - 1 not in known]
-    ends = [page for page in pages if page + 1 not in known]
-    return ",".join(str(start) if start == end else f"{start}-{end}" for start, end in zip(starts, ends, strict=True))
 
 
 def main() -> None:

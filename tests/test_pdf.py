@@ -264,21 +264,21 @@ def test_parse_pages_invalid_specs(spec: str, page_count: int) -> None:
 
 def test_extract_pages_finance_contract_and_trade(tmp_path: Path) -> None:
     fin = make_finance_pdf(tmp_path / "finance.pdf")
-    total, pages = extract_pages(fin)
+    total, pages, _ = extract_pages(fin)
     assert total == 2
     assert list(pages.keys()) == [1, 2]
     assert "Subtotal: $21,000.00" in pages[1]
     assert "Total Due: $23,480.00" in pages[2]
 
     con = make_contract_pdf(tmp_path / "contract.pdf")
-    total_c, pages_c = extract_pages(con)
+    total_c, pages_c, _ = extract_pages(con)
     assert total_c == 2
     assert "Net 30" in pages_c[1]
     assert "Net 45" in pages_c[2]
     assert "State of Delaware" in pages_c[2]
 
     trade = make_trade_pdf(tmp_path / "trade.pdf")
-    total_t, subset_t = extract_pages(trade, pages="1,3")
+    total_t, subset_t, _ = extract_pages(trade, pages="1,3")
     assert total_t == 3
     assert list(subset_t.keys()) == [1, 3]
     assert "500 units (50 cartons)" in subset_t[1]
@@ -287,12 +287,12 @@ def test_extract_pages_finance_contract_and_trade(tmp_path: Path) -> None:
 
 def test_extract_pages_scanned_and_whitespace_only(tmp_path: Path) -> None:
     scanned = make_scanned_pdf(tmp_path / "scanned.pdf")
-    total, pages = extract_pages(scanned)
+    total, pages, _ = extract_pages(scanned)
     assert total == 2
     assert pages == {1: "", 2: ""}
 
     ws = _make_whitespace_only_pdf(tmp_path / "ws.pdf")
-    total_ws, pages_ws = extract_pages(ws)
+    total_ws, pages_ws, _ = extract_pages(ws)
     assert total_ws == 1
     assert pages_ws == {1: ""}
 
@@ -411,7 +411,7 @@ def test_pdfium_thread_safety(tmp_path: Path) -> None:
     fin = make_finance_pdf(tmp_path / "finance.pdf")
 
     def worker(i: int) -> tuple[int, int]:
-        total, pages = extract_pages(fin)
+        total, pages, _ = extract_pages(fin)
         png = render_page(fin, page=(i % 2) + 1, dpi=100)
         return total, len(png)
 
@@ -463,7 +463,7 @@ def test_long_documents_are_reopened_to_free_memory(tmp_path: Path, monkeypatch:
     opened = []
     original = pdf._open_pdf
     monkeypatch.setattr(pdf, "_open_pdf", lambda path: opened.append(original(path)) or opened[-1])
-    (total, texts), _ = pdf._extract_pages(path, "2-44")
+    (total, texts, _), _ = pdf._extract_pages(path, "2-44")
     assert total == 45
     assert texts == {number: f"Synthetic Page {number} of 45" for number in range(2, 45)}
     assert len(opened) == 3

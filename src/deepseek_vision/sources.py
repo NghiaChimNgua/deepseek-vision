@@ -101,7 +101,7 @@ async def open_document(
     path: str,
     pages: str | None = None,
     resolve_pdf: Callable[[str], Path] = resolve_document,
-    extract_pdf: Callable[..., tuple[int, dict[int, str]]] = extract_pages,
+    extract_pdf: Callable[..., tuple[int, dict[int, str], list[str]]] = extract_pages,
 ) -> tuple[Source, Document]:
     """Resolve a path, source ID or URL, and read it."""
     file, source = await resolve(path, resolve_pdf)
