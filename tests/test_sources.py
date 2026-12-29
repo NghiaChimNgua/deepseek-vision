@@ -381,6 +381,12 @@ async def test_url_as_a_path(root, web, parsed):
         await call("verify_quotes", path="https://a.example/x", quotes=[{"quote": "x"}])
 
 
+async def test_name_that_the_server_gave(root, web, parsed):
+    web["items"] = [item("https://a.example/get?id=5", b"a,b", kind="document", mime="text/csv", filename="Q1 (2).csv")]
+    (entry,) = (await call("discover_sources", source="https://a.example/get?id=5"))["sources"]
+    assert (entry["filename"], entry["format"]) == ("Q1 (2).csv", "csv")
+
+
 async def test_hostile_names_stay_in_the_store(root, web, parsed):
     web["items"] = [item("https://a.example/%2e%2e%2f%2e%2e%2fetc%2fpasswd%00", b"<p>hi", file="ignored")]
     (entry,) = (await call("discover_sources", source="https://a.example/"))["sources"]
