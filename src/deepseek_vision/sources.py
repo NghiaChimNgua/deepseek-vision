@@ -23,6 +23,7 @@ from .pdf import ROOT_ENV_VAR, DocumentError, extract_pages, resolve_document, r
 SCHEMA_VERSION = 1
 MAX_DEPTH = 5
 MAX_PAGES = 100
+MAX_TIMEOUT = 300
 # Downloads are kept until the server ends or this is full; then the oldest go first.
 MAX_STORE_BYTES = 500 * 2**20
 MAX_STORED_SOURCES = 5_000
@@ -160,6 +161,7 @@ async def discover(
     include: list[str] | None = None,
     exclude: list[str] | None = None,
     formats: list[str] | None = None,
+    timeout: float = 60,
     **web_options: Any,
 ) -> dict[str, Any]:
     """The inventory of a website, a folder or a single document."""
@@ -167,6 +169,8 @@ async def discover(
         raise DocumentError(f"max_depth must be between 0 and {MAX_DEPTH}.")
     if not 1 <= max_pages <= MAX_PAGES:
         raise DocumentError(f"max_pages must be between 1 and {MAX_PAGES}.")
+    if not 1 <= timeout <= MAX_TIMEOUT:
+        raise DocumentError(f"timeout must be between 1 and {MAX_TIMEOUT} seconds.")
     if unknown := set(formats or ()) - set(FORMATS):
         raise DocumentError(f"Unknown format: {', '.join(sorted(unknown))}. {_SUPPORTED}")
     limits = {
@@ -177,7 +181,7 @@ async def discover(
         "formats": formats,
     }
     if _is_url(source):
-        found, warnings = await _crawl(source, **limits, **web_options)
+        found, warnings = await _crawl(source, **limits, timeout=timeout, **web_options)
     else:
         found, warnings = await asyncio.to_thread(_discover_local, source, **limits)
     statuses = Counter(item.status for item in found)

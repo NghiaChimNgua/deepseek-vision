@@ -269,7 +269,11 @@ async def test_folder_inventory(root):
 
 
 @pytest.mark.parametrize(
-    "options", [{"max_depth": 6}, {"max_depth": -1}, {"max_pages": 0}, {"max_pages": 101}, {"formats": ["exe"]}]
+    "options",
+    [
+        {"max_depth": 6}, {"max_depth": -1}, {"max_pages": 0}, {"max_pages": 101}, {"timeout": 0}, {"timeout": 301},
+        {"formats": ["exe"]},
+    ],  # fmt: skip
 )
 async def test_discover_limits(root, options):
     with pytest.raises(DocumentError, match="must be between|Unknown format"):
