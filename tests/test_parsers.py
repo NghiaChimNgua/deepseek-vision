@@ -1841,3 +1841,45 @@ def test_html_vertical_align_super_and_post_superscript_digits(tmp_path):
     parts, _ = parse(p, "html")
     assert_valid_parts(parts)
     assert parts[0].text.splitlines() == ["10^2", "10^6 5", "10^6 5", "10^6 5", "10^6."]
+
+
+def test_xlsx_richtext_superscripts_subscripts_and_stored_large_floats(tmp_path):
+    import zipfile
+
+    import openpyxl
+    from openpyxl.cell.rich_text import CellRichText, TextBlock
+    from openpyxl.cell.text import InlineFont
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Nums"
+    # S3 & S8: rich text superscript + trailing digit + subscript
+    ws["A1"] = CellRichText("1,000", TextBlock(InlineFont(vertAlign="superscript"), "1"))
+    ws["B1"] = CellRichText("10", TextBlock(InlineFont(vertAlign="superscript"), "6"), "5")
+    ws["C1"] = CellRichText("H", TextBlock(InlineFont(vertAlign="subscript"), "2"), "O")
+    ws["D1"] = CellRichText("10", TextBlock(InlineFont(vertAlign="subscript"), "2"))
+    # S4: placeholders patched in XML to exact stored 1234567890123456.7 and 1e400
+    ws["A2"] = 111
+    ws["B2"] = 222
+
+    p_raw = tmp_path / "rt_raw.xlsx"
+    wb.save(p_raw)
+    p = tmp_path / "rt.xlsx"
+    with zipfile.ZipFile(p_raw) as zin, zipfile.ZipFile(p, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+        for item in zin.infolist():
+            data = zin.read(item.filename)
+            if item.filename == "xl/worksheets/sheet1.xml":
+                data = data.replace(b"<v>111</v>", b"<v>1234567890123456.7</v>").replace(
+                    b"<v>222</v>", b"<v>1e400</v>"
+                )
+            zout.writestr(item.filename, data)
+
+    parts, _ = parse(p, "xlsx")
+    assert_valid_parts(parts)
+    by_loc = {s.location: parts[0].text[s.start : s.end] for s in parts[0].spans}
+    assert by_loc["A1"] == "1,000^1"
+    assert by_loc["B1"] == "10^6 5"
+    assert by_loc["C1"] == "H2O"
+    assert by_loc["D1"] == "10_2"
+    assert by_loc["A2"] == "1234567890123456.7"
+    assert by_loc["B2"] == "1e400"

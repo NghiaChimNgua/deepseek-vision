@@ -2139,7 +2139,7 @@ def _format_xlsx_timedelta(value: dt.timedelta) -> str:
 
 
 def _format_xlsx_value(value: object, raw_value: str | None = None) -> str:
-    """Format a raw XLSX cell value cleanly without float noise, preserving big integers and ISO dates."""
+    """Format a raw XLSX cell value cleanly without float noise, preserving stored large numbers and ISO dates."""
     if value is None:
         return ""
     if isinstance(value, bool):
@@ -2147,17 +2147,21 @@ def _format_xlsx_value(value: object, raw_value: str | None = None) -> str:
     if isinstance(value, int):
         return str(value)
     if isinstance(value, float):
-        if math.isnan(value) or math.isinf(value):
+        if math.isnan(value):
             return str(value)
+        if math.isinf(value):
+            return raw_value.strip() if raw_value else str(value)
         if value == 0.0:
             return "0"
         if abs(value) >= 1e15 and raw_value:
+            raw_clean = raw_value.strip()
             try:
-                dec = Decimal(raw_value.strip())
-                if dec == dec.to_integral_value() and abs(value) < 1e25:
-                    return format(dec.to_integral_value(), "f")
+                dec = Decimal(raw_clean)
+                if -20 <= dec.adjusted() <= 25:
+                    return format(dec.normalize(), "f")
             except Exception:
                 pass
+            return raw_clean
         sig = f"{value:.15g}"
         if 1e-6 <= abs(value) < 1e15:
             dec = Decimal(sig).normalize()
@@ -2173,6 +2177,80 @@ def _format_xlsx_value(value: object, raw_value: str | None = None) -> str:
     if isinstance(value, dt.timedelta):
         return _format_xlsx_timedelta(value)
     return str(value).replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _xlsx_rich_element_text(container: etree._Element) -> str | None:
+    """Format a SpreadsheetML <si> or <is> with <r> rich-text runs, preserving superscripts/subscripts."""
+    runs = [ch for ch in container if isinstance(ch.tag, str) and ch.tag.rsplit("}", 1)[-1] == "r"]
+    if not runs:
+        return None
+    pieces: list[str] = []
+    last_ch = ""
+    prev_kind: str | None = None
+    for run in runs:
+        kind: str | None = None
+        run_txt = ""
+        for ch in run:
+            local = ch.tag.rsplit("}", 1)[-1] if isinstance(ch.tag, str) else ""
+            if local == "rPr":
+                for prop in ch:
+                    if isinstance(prop.tag, str) and prop.tag.rsplit("}", 1)[-1] == "vertAlign":
+                        val = (prop.get("val") or "").lower()
+                        if val == "superscript":
+                            kind = "sup"
+                        elif val == "subscript":
+                            kind = "sub"
+            elif local == "t" and ch.text:
+                run_txt += ch.text
+        if not run_txt:
+            continue
+        if (
+            kind == "sup"
+            and prev_kind != "sup"
+            and last_ch.isdigit()
+            and not run_txt[0].isspace()
+            and not run_txt.startswith("^")
+        ):
+            pieces.append("^")
+        elif (
+            kind == "sub"
+            and prev_kind != "sub"
+            and last_ch.isdigit()
+            and not run_txt[0].isspace()
+            and not run_txt.startswith("_")
+        ):
+            pieces.append("_")
+        elif kind is None and prev_kind in ("sup", "sub") and last_ch.isdigit() and run_txt[0].isdigit():
+            pieces.append(" ")
+        pieces.append(run_txt)
+        last_ch = run_txt[-1]
+        prev_kind = kind
+    return "".join(pieces)
+
+
+def _xlsx_patch_rich_shared_strings(path: Path, shared_strings: list[str]) -> list[str]:
+    """Update shared_strings entries that contain <vertAlign> superscript/subscript rich-text runs."""
+    try:
+        with zipfile.ZipFile(path, "r") as zf:
+            ss_name = next((n for n in zf.namelist() if n.lower() == "xl/sharedstrings.xml"), None)
+            if ss_name is None:
+                return shared_strings
+            raw = zf.read(ss_name)
+            if b"vertAlign" not in raw:
+                return shared_strings
+            root = etree.fromstring(raw, parser=_SAFE_XML_PARSER)
+            updated = list(shared_strings)
+            idx = 0
+            for ch in root:
+                if isinstance(ch.tag, str) and ch.tag.rsplit("}", 1)[-1] == "si":
+                    if idx < len(updated):
+                        rich = _xlsx_rich_element_text(ch)
+                        if rich is not None:
+                            updated[idx] = rich
+                    idx += 1
+            return updated
+    except Exception:
+        return shared_strings
 
 
 def _xlsx_scan_skipped_objects(path: Path) -> dict[str, int]:
@@ -2228,7 +2306,7 @@ def _parse_xlsx(path: Path) -> tuple[list[PartTuple], list[str]]:
     """Parse an XLSX workbook sheet-by-sheet in streaming read-only mode."""
     import openpyxl
     from openpyxl.utils import get_column_letter
-    from openpyxl.worksheet._reader import FORMULA_TAG, VALUE_TAG, WorkSheetParser
+    from openpyxl.worksheet._reader import FORMULA_TAG, INLINE_STRING, VALUE_TAG, WorkSheetParser
     from openpyxl.worksheet.formula import ArrayFormula, DataTableFormula
 
     _validate_ooxml_zip(path, "xlsx")
@@ -2242,6 +2320,12 @@ def _parse_xlsx(path: Path) -> tuple[list[PartTuple], list[str]]:
             raw_v = element.findtext(VALUE_TAG, None)
             cell = super().parse_cell(element)
             cell["raw_value"] = raw_v
+            if element.get("t") == "inlineStr":
+                inline_el = element.find(INLINE_STRING)
+                if inline_el is not None:
+                    rich = _xlsx_rich_element_text(inline_el)
+                    if rich is not None:
+                        cell["value"] = rich
             if element.find(FORMULA_TAG) is not None:
                 cell["formula"] = self.parse_formula(element)
             return cell
@@ -2251,6 +2335,7 @@ def _parse_xlsx(path: Path) -> tuple[list[PartTuple], list[str]]:
     except Exception:
         raise DocumentError("The xlsx file is corrupt or could not be opened.") from None
 
+    rich_shared_strings: list[str] | None = None
     all_parts: list[PartTuple] = []
     total_chars = 0
     try:
@@ -2259,6 +2344,8 @@ def _parse_xlsx(path: Path) -> tuple[list[PartTuple], list[str]]:
             if not hasattr(ws, "_get_source"):
                 warnings.append(f'Skipped non-worksheet tab "{sheet_name}".')
                 continue
+            if rich_shared_strings is None:
+                rich_shared_strings = _xlsx_patch_rich_shared_strings(path, ws._shared_strings)
             if ws.sheet_state != "visible":
                 warnings.append(f'Sheet "{sheet_name}" is hidden ({ws.sheet_state}); its contents were included.')
 
@@ -2273,7 +2360,7 @@ def _parse_xlsx(path: Path) -> tuple[list[PartTuple], list[str]]:
                 with ws._get_source() as src:
                     parser = _DualSheetParser(
                         src,
-                        ws._shared_strings,
+                        rich_shared_strings,
                         data_only=True,
                         epoch=wb.epoch,
                         date_formats=wb._date_formats,
