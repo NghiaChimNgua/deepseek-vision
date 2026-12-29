@@ -824,6 +824,11 @@ def _html_skip_reason(el: object) -> str | None:
     return None
 
 
+def _html_keeps_place(el: object) -> bool:
+    """Return True for visibility:hidden/collapse (keeps layout place), False for display:none."""
+    return _html_skip_reason(el) == "display_none" and not _DISPLAY_NONE_RE.search(el.attrib.get("style") or "")
+
+
 def _html_is_sup(el: object, tag: str | None) -> bool:
     if tag == "sup":
         return True
@@ -844,6 +849,10 @@ def _html_input_value(el: object) -> str:
     if itype not in _HTML_VISIBLE_INPUT_TYPES:
         return ""
     return (el.attrib.get("value") or "").strip()
+
+
+def _html_is_hidden_input(el: object) -> bool:
+    return (el.attrib.get("type") or "").strip().lower() == "hidden"
 
 
 def _html_select_selected_options(select_el: object) -> list[object] | None:
@@ -895,8 +904,8 @@ def _last_nonempty_char(pieces: list[str]) -> str:
     return ""
 
 
-def _html_compute_pure_inline(root: object) -> tuple[set[object], set[object], set[object]]:
-    """Bottom-up O(N) pass: returns (pure_inline_contents, style_block_elements, holds_real_table)."""
+def _html_compute_pure_inline(root: object) -> tuple[set[object], set[object], set[object], set[object]]:
+    """Bottom-up O(N) pass: returns (pure_inline_contents, style_block_elements, holds_real_table, has_text)."""
     pure_contents: set[object] = set()
     style_blocks: set[object] = set()
     has_text: set[object] = set()
@@ -969,7 +978,7 @@ def _html_compute_pure_inline(root: object) -> tuple[set[object], set[object], s
                     has_real_row.add(el)
             if el_holds_real:
                 holds_real_table.add(el)
-    return pure_contents, style_blocks, holds_real_table
+    return pure_contents, style_blocks, holds_real_table, has_text
 
 
 def _needs_touch_space(left_ch: str, right_ch: str) -> bool:
@@ -1018,7 +1027,9 @@ def _html_collect_inline(
         phase, node, meta = stack.pop()
         if phase == 1:
             if node.tail:
-                if prev_closed_inline == "sup" and last_ch.isdigit() and node.tail[0].isdigit():
+                if (prev_closed_inline == "sup" and last_ch.isdigit() and node.tail[0].isdigit()) or (
+                    prev_closed_inline == "input" and last_ch.isalnum() and node.tail[0].isalnum()
+                ):
                     emit(" ", clear_touch=True)
                 emit(node.tail, clear_touch=True)
             continue
@@ -1032,19 +1043,25 @@ def _html_collect_inline(
                 if first_ch:
                     prev_closed_inline = "sup"
             elif kind == "strike":
-                _, start_nonws, tag_name, touch_slot, prev_ch, saved_prev = meta  # type: ignore[misc]
+                _, start_nonws, tag_name, touch_slot, prev_ch, saved_prev, from_input = meta  # type: ignore[misc]
                 if nonws_count > start_nonws:
                     state["strikethrough"] += 1
                 if touch_slot is not None:
                     first_ch = first_nonempty_char_after(touch_slot)
-                    if first_ch and _needs_touch_space(prev_ch, first_ch):
+                    if first_ch and (
+                        (from_input and prev_ch.isalnum() and first_ch.isalnum())
+                        or _needs_touch_space(prev_ch, first_ch)
+                    ):
                         pieces[touch_slot] = " "
                 prev_closed_inline = tag_name if nonws_count > start_nonws else saved_prev
             elif kind == "inline":
-                _, start_nonws, tag_name, touch_slot, prev_ch, saved_prev = meta  # type: ignore[misc]
+                _, start_nonws, tag_name, touch_slot, prev_ch, saved_prev, from_input = meta  # type: ignore[misc]
                 if touch_slot is not None:
                     first_ch = first_nonempty_char_after(touch_slot)
-                    if first_ch and _needs_touch_space(prev_ch, first_ch):
+                    if first_ch and (
+                        (from_input and prev_ch.isalnum() and first_ch.isalnum())
+                        or _needs_touch_space(prev_ch, first_ch)
+                    ):
                         pieces[touch_slot] = " "
                 prev_closed_inline = tag_name if nonws_count > start_nonws else saved_prev
             elif kind == "sep":
@@ -1054,16 +1071,24 @@ def _html_collect_inline(
                 if len(pieces) > start_len:
                     emit(" ", clear_touch=True)
             elif kind == "row":
-                _, start_len = meta  # type: ignore[misc]
+                _, start_len, strike_nonws = meta  # type: ignore[misc]
+                if strike_nonws is not None and nonws_count > strike_nonws:
+                    state["strikethrough"] += 1
                 if len(pieces) > start_len:
                     emit("\n", clear_touch=True)
                     has_nested_row_break = True
+            elif kind == "strike_only":
+                _, start_nonws = meta  # type: ignore[misc]
+                if nonws_count > start_nonws:
+                    state["strikethrough"] += 1
             continue
 
         if node is not root:
             reason = _html_skip_reason(node)
             if reason == "display_none":
                 state["display_none"] += 1
+                if _html_keeps_place(node):
+                    emit(" ", clear_touch=True)
                 continue
             if reason == "skip":
                 continue
@@ -1078,9 +1103,12 @@ def _html_collect_inline(
         if tag == "input":
             val = _html_input_value(node)
             if val:
-                if last_ch and _needs_touch_space(last_ch, val[0]):
+                if last_ch.isalnum() and val[0].isalnum():
                     emit(" ", clear_touch=True)
                 emit(val, clear_touch=True)
+                prev_closed_inline = "input"
+            elif not _html_is_hidden_input(node):
+                emit(" ", clear_touch=True)
             continue
 
         if node is not root:
@@ -1099,10 +1127,12 @@ def _html_collect_inline(
                 if pieces and not last_ch == "\n":
                     emit("\n", clear_touch=True)
                     has_nested_row_break = True
-                stack.append((2, node, ("row", len(pieces))))
+                stack.append((2, node, ("row", len(pieces), nonws_count if is_strike_node else None)))
             elif tag in ("td", "th"):
                 if pieces and not pieces[-1].endswith(("\n", " | ")):
                     emit(" | ", clear_touch=True)
+                if is_strike_node:
+                    stack.append((2, node, ("strike_only", nonws_count)))
             elif tag not in _HTML_INLINE_TAGS or is_sb:
                 if pieces and last_ch not in (" ", "\n") and not pieces[-1].endswith(" | "):
                     emit(" ", clear_touch=True)
@@ -1111,10 +1141,11 @@ def _html_collect_inline(
                 touch_slot: int | None = None
                 prev_ch = ""
                 saved_prev = prev_closed_inline
+                from_input = prev_closed_inline == "input"
                 if (
                     prev_closed_inline is not None
                     and (
-                        prev_closed_inline == "sup"
+                        prev_closed_inline in ("sup", "input")
                         or (
                             prev_closed_inline not in _HTML_OWN_RULE_INLINE
                             and tag not in _HTML_OWN_RULE_INLINE
@@ -1126,9 +1157,9 @@ def _html_collect_inline(
                     prev_ch = last_ch
                 prev_closed_inline = None
                 if is_strike_node:
-                    stack.append((2, node, ("strike", nonws_count, tag, touch_slot, prev_ch, saved_prev)))
+                    stack.append((2, node, ("strike", nonws_count, tag, touch_slot, prev_ch, saved_prev, from_input)))
                 else:
-                    stack.append((2, node, ("inline", nonws_count, tag, touch_slot, prev_ch, saved_prev)))
+                    stack.append((2, node, ("inline", nonws_count, tag, touch_slot, prev_ch, saved_prev, from_input)))
 
         if tag == "select":
             selected_opts = _html_select_selected_options(node)
@@ -1205,10 +1236,13 @@ def _html_extract_table(
     state: dict[str, int],
     style_blocks: set[object],
     holds_real_table: set[object],
+    has_text: set[object],
     walk_container: Callable[[object], Iterable[Block]],
 ) -> Iterable[Block]:
     """Extract one HTML table row by row, walking layout rows with real nested tables cell by cell."""
     t_idx = 0
+    if table_el in has_text and _html_is_strike(table_el, "table"):
+        state["strikethrough"] += 1
 
     def ensure_table_idx() -> int:
         nonlocal t_idx
@@ -1218,9 +1252,15 @@ def _html_extract_table(
         return t_idx
 
     row_idx = 0
-    active_rowspans: dict[int, int] = {}
+    active_rowspans: dict[int, float] = {}  # column -> last 1-based row covered from above
 
-    def emit_row(cells: list[object], stray_texts: list[str], *, from_tr: bool = False) -> Iterable[Block]:
+    def emit_row(
+        cells: list[object],
+        stray_texts: list[str],
+        *,
+        from_tr: bool = False,
+        hidden_row: bool = False,
+    ) -> Iterable[Block]:
         nonlocal row_idx
         for stray in stray_texts:
             cleaned = _WS_RE.sub(" ", stray).strip()
@@ -1232,29 +1272,18 @@ def _html_extract_table(
         if not cells:
             if from_tr:
                 row_idx += 1
-                for col in list(active_rowspans):
-                    if active_rowspans[col] > 0:
-                        active_rowspans[col] -= 1
-                        if active_rowspans[col] <= 0:
-                            del active_rowspans[col]
             return
         row_idx += 1
         items: list[tuple[str, str, dict[str, str]]] = []
         col_cursor = 0
         cell_idx = 0
-        is_layout_row = any(cell in holds_real_table for cell in cells)
+        is_layout_row = not hidden_row and any(cell in holds_real_table for cell in cells)
 
         def consume_rowspans() -> None:
             nonlocal col_cursor
-            while col_cursor in active_rowspans:
+            while active_rowspans.get(col_cursor, 0) >= row_idx:
                 if not is_layout_row:
                     items.append(("", "", {}))
-                rem = active_rowspans[col_cursor]
-                if rem > 0:
-                    if rem <= 1:
-                        del active_rowspans[col_cursor]
-                    else:
-                        active_rowspans[col_cursor] = rem - 1
                 col_cursor += 1
 
         if is_layout_row:
@@ -1270,21 +1299,12 @@ def _html_extract_table(
                         rowspan = 1
                 width = min(colspan, _MAX_COLSPAN_PAD)
                 height = rowspan
-                if rowspan == 0:
-                    for offset in range(width):
-                        active_rowspans[col_cursor + offset] = -1
-                elif height > 1:
-                    for offset in range(width):
-                        cur = active_rowspans.get(col_cursor + offset, 0)
-                        if cur != -1:
-                            active_rowspans[col_cursor + offset] = max(cur, height - 1)
+                if rowspan != 1:
+                    last_row = row_idx + height - 1 if rowspan else float("inf")
+                    for col in range(col_cursor, min(col_cursor + width, MAX_TABLE_COLSPAN)):
+                        active_rowspans[col] = max(active_rowspans.get(col, 0), last_row)
                 col_cursor += width
                 yield from walk_container(cell)
-            for col in list(active_rowspans):
-                if col >= col_cursor and active_rowspans[col] > 0:
-                    active_rowspans[col] -= 1
-                    if active_rowspans[col] <= 0:
-                        del active_rowspans[col]
             return
 
         tbl_no = ensure_table_idx()
@@ -1301,27 +1321,21 @@ def _html_extract_table(
                     rowspan = 1
             width = min(colspan, _MAX_COLSPAN_PAD)
             height = rowspan
-            text = _html_collect_inline(cell, state, style_blocks=style_blocks)
+            if hidden_row or _html_skip_reason(cell) is not None:
+                if not hidden_row:
+                    state["display_none"] += 1
+                text = ""
+            else:
+                text = _html_collect_inline(cell, state, style_blocks=style_blocks)
             loc = _html_with_headings(headings, f"table {tbl_no}, row {row_idx}, cell {cell_idx}")
             items.append((text, loc, {}))
-            if rowspan == 0:
-                for offset in range(width):
-                    active_rowspans[col_cursor + offset] = -1
-            elif height > 1:
-                for offset in range(width):
-                    cur = active_rowspans.get(col_cursor + offset, 0)
-                    if cur != -1:
-                        active_rowspans[col_cursor + offset] = max(cur, height - 1)
+            if rowspan != 1:
+                last_row = row_idx + height - 1 if rowspan else float("inf")
+                for col in range(col_cursor, min(col_cursor + width, MAX_TABLE_COLSPAN)):
+                    active_rowspans[col] = max(active_rowspans.get(col, 0), last_row)
             for _ in range(width - 1):
                 items.append(("", "", {}))
             col_cursor += width
-
-        # Decrement any remaining active rowspans in columns beyond the last explicit cell.
-        for col in list(active_rowspans):
-            if col >= col_cursor and active_rowspans[col] > 0:
-                active_rowspans[col] -= 1
-                if active_rowspans[col] <= 0:
-                    del active_rowspans[col]
 
         block = _join_cells(items)
         if block.text:
@@ -1346,12 +1360,15 @@ def _html_extract_table(
                 continue
             node = payload
             reason = _html_skip_reason(node)
+            tag = _html_tag(node)
+            if tag in ("td", "th") and _html_keeps_place(node):
+                cells.append(node)
+                continue
             if reason == "display_none":
                 state["display_none"] += 1
                 continue
             if reason == "skip":
                 continue
-            tag = _html_tag(node)
             if tag in ("td", "th"):
                 cells.append(node)
             elif tag != "table" and _html_contains_table_part(node, frozenset({"td", "th"})):
@@ -1405,12 +1422,20 @@ def _html_extract_table(
 
         node = payload
         reason = _html_skip_reason(node)
+        tag = _html_tag(node)
+        if tag in ("td", "th") and _html_keeps_place(node):
+            loose_cells.append(node)
+            continue
         if reason == "display_none":
             state["display_none"] += 1
+            if tag == "tr" and _html_keeps_place(node):
+                yield from flush_loose()
+                counted = state["display_none"]
+                yield from emit_row(collect_tr_cells(node)[0], [], from_tr=True, hidden_row=True)
+                state["display_none"] = counted
             continue
         if reason == "skip":
             continue
-        tag = _html_tag(node)
         if tag == "caption":
             yield from flush_loose()
             cap = _html_collect_inline(node, state, style_blocks=style_blocks)
@@ -1420,12 +1445,16 @@ def _html_extract_table(
                 yield Block(cap, [(0, len(cap), loc, {})], None)
         elif tag == "tr":
             yield from flush_loose()
+            if node in has_text and _html_is_strike(node, tag):
+                state["strikethrough"] += 1
             cells, stray = collect_tr_cells(node)
             yield from emit_row(cells, stray, from_tr=True)
         elif tag in ("td", "th"):
             loose_cells.append(node)
         elif tag in ("thead", "tbody", "tfoot"):
             yield from flush_loose()
+            if node in has_text and _html_is_strike(node, tag):
+                state["strikethrough"] += 1
             active_rowspans.clear()
             stack.append(("end_group", None))
             for sub in reversed(list(node)):
@@ -1444,7 +1473,9 @@ def _html_extract_table(
                 stack.append(("text", node.text))
         elif tag == "table":
             yield from flush_loose()
-            yield from _html_extract_table(node, headings, state, style_blocks, holds_real_table, walk_container)
+            yield from _html_extract_table(
+                node, headings, state, style_blocks, holds_real_table, has_text, walk_container
+            )
         else:
             yield from flush_loose()
             txt = _html_collect_inline(node, state, style_blocks=style_blocks)
@@ -1485,7 +1516,7 @@ def _parse_html(path: Path) -> tuple[list[PartTuple], list[str]]:
 
     # Walk the full parsed root (head is skipped by _HTML_SKIP_TAGS), so multiple bodies are all visited.
     root = doc
-    pure_inline_contents, style_blocks, holds_real_table = _html_compute_pure_inline(root)
+    pure_inline_contents, style_blocks, holds_real_table, has_text = _html_compute_pure_inline(root)
 
     state: dict[str, int] = {
         "display_none": 0,
@@ -1544,7 +1575,9 @@ def _parse_html(path: Path) -> tuple[list[PartTuple], list[str]]:
             action, payload = stack.pop()
             if action == "tail":
                 if isinstance(payload, str) and payload:
-                    if prev_buf_inline == "sup" and last_buf_ch.isdigit() and payload[0].isdigit():
+                    if (prev_buf_inline == "sup" and last_buf_ch.isdigit() and payload[0].isdigit()) or (
+                        prev_buf_inline == "input" and last_buf_ch.isalnum() and payload[0].isalnum()
+                    ):
                         append_inline(" ", closed_tag=None)
                     append_inline(payload, closed_tag=None)
                 continue
@@ -1558,6 +1591,8 @@ def _parse_html(path: Path) -> tuple[list[PartTuple], list[str]]:
             reason = _html_skip_reason(el)
             if reason == "display_none":
                 state["display_none"] += 1
+                if _html_keeps_place(el):
+                    append_inline(" ", closed_tag=None)
                 continue
             if reason == "skip":
                 continue
@@ -1572,9 +1607,11 @@ def _parse_html(path: Path) -> tuple[list[PartTuple], list[str]]:
             if tag == "input":
                 val = _html_input_value(el)
                 if val:
-                    if last_buf_ch and _needs_touch_space(last_buf_ch, val[0]):
+                    if last_buf_ch.isalnum() and val[0].isalnum():
                         append_inline(" ", closed_tag=None)
-                    append_inline(val, closed_tag=None)
+                    append_inline(val, closed_tag="input")
+                elif not _html_is_hidden_input(el):
+                    append_inline(" ", closed_tag=None)
                 continue
             if tag == "select":
                 selected_opts = _html_select_selected_options(el)
@@ -1605,7 +1642,9 @@ def _parse_html(path: Path) -> tuple[list[PartTuple], list[str]]:
                 blk = flush_inline()
                 if blk is not None:
                     yield blk
-                yield from _html_extract_table(el, headings, state, style_blocks, holds_real_table, iter_blocks_from)
+                yield from _html_extract_table(
+                    el, headings, state, style_blocks, holds_real_table, has_text, iter_blocks_from
+                )
                 continue
 
             is_pure_kids = el in pure_inline_contents
@@ -1635,6 +1674,7 @@ def _parse_html(path: Path) -> tuple[list[PartTuple], list[str]]:
                     and prev_buf_inline is not None
                     and (
                         (prev_buf_inline == "sup" and last_buf_ch.isdigit() and inline_text[0].isdigit())
+                        or (prev_buf_inline == "input" and last_buf_ch.isalnum() and inline_text[0].isalnum())
                         or (
                             prev_buf_inline not in _HTML_OWN_RULE_INLINE
                             and tag not in _HTML_OWN_RULE_INLINE
@@ -1647,7 +1687,7 @@ def _parse_html(path: Path) -> tuple[list[PartTuple], list[str]]:
                     append_inline(inline_text, closed_tag="sup" if is_sup_el else tag)
                 continue
 
-            if _html_is_strike(el, tag):
+            if el in has_text and _html_is_strike(el, tag):
                 state["strikethrough"] += 1
             blk = flush_inline()
             if blk is not None:

@@ -3315,3 +3315,179 @@ def test_audit_g4_23_large_rowspan_and_colspan_up_to_100(tmp_path):
     parts_p, _ = parse(p_pptx, "pptx")
     assert_valid_parts(parts_p)
     assert parts_p[0].text.count(" | ") + 1 == 61 and parts_p[0].text.endswith(" | AfterSpan")
+
+
+def test_audit_h1_input_separation_and_no_gluing(tmp_path):
+    """HTML review H1 (f1): inputs without readable value separate neighbors; alnum borders get a space."""
+    from deepseek_vision.quotes import verify_quote
+
+    cases = [
+        (
+            '<p>Payment terms (days): <input type="radio" name="t">30'
+            '<input type="radio" name="t" checked>60<input type="radio" name="t">90</p>',
+            "Payment terms (days): 30 60 90",
+            ("30", "60", "90"),
+            ("306090",),
+        ),
+        (
+            '<table><tr><td>Pallet</td><td><input type="checkbox">80'
+            '<input type="checkbox" checked>120</td><td>500</td></tr></table>',
+            "Pallet | 80 120 | 500",
+            ("80", "120"),
+            ("80120",),
+        ),
+        ('<p>Open 500<input type="submit" value="Pay">20 left</p>', "Open 500 20 left", ("500",), ("50020",)),
+        ('<p>Net 1<input type="text">2<input type="text">3</p>', "Net 1 2 3", ("2",), ("123",)),
+        (
+            '<p>Insured: <input type="radio">Yes<input type="radio" checked>No</p>',
+            "Insured: Yes No",
+            ("Yes",),
+            ("YesNo",),
+        ),
+        (
+            '<table><tr><td>Qty</td><td><input value="10"><span>20</span></td></tr></table>',
+            "Qty | 10 20",
+            ("10",),
+            ("1020",),
+        ),
+        ('<p><input value="John"><input value="Smith"></p>', "John Smith", ("Smith",), ("JohnSmith",)),
+        ('<p><input value="John"><span>Smith</span></p>', "John Smith", ("John", "Smith"), ("JohnSmith",)),
+        ('<div><input value="John"><span>Smith</span></div>', "John Smith", ("John", "Smith"), ("JohnSmith",)),
+        ('<p><span>John</span><input value="Smith"></p>', "John Smith", ("John", "Smith"), ("JohnSmith",)),
+        (
+            '<p>Price $<input value="99.00">, tax <input value="10">%</p>',
+            "Price $99.00, tax 10%",
+            ("$99.00", "10%"),
+            (),
+        ),
+        ('<p>10<input type="hidden" value="x">20</p>', "1020", ("1020",), ()),
+    ]
+    for idx, (html, expected, good_q, bad_q) in enumerate(cases):
+        parts, _ = parse(make_html(tmp_path / f"h1_{idx}.html", html), "html")
+        assert_valid_parts(parts)
+        assert parts[0].text == expected, (html, parts[0].text)
+        texts = {1: parts[0].text}
+        for q in good_q:
+            assert verify_quote(q, texts)["status"] == "verified", (html, q)
+        for q in bad_q:
+            assert verify_quote(q, texts)["status"] == "not_found", (html, q)
+
+
+def test_audit_h2_visibility_hidden_keeps_place_in_table_and_line(tmp_path):
+    """HTML review H2 (f2): visibility:hidden/collapse keeps empty cell/row/inline space; display:none removes it."""
+    h_corner = (
+        '<table><tr><th style="visibility:hidden">x</th><th>Q1</th><th>Q2</th></tr>'
+        "<tr><td>North</td><td>10</td><td>20</td></tr></table>"
+    )
+    parts, warnings = parse(make_html(tmp_path / "h2_corner.html", h_corner), "html")
+    assert_valid_parts(parts)
+    assert parts[0].text.splitlines() == [" | Q1 | Q2", "North | 10 | 20"]
+    assert any("1 element(s)" in w for w in warnings), warnings
+
+    h_disc = (
+        "<table><tr><th>Item</th><th>Discount</th><th>Amount</th></tr>"
+        '<tr><td>Widget</td><td style="visibility:hidden">0</td><td>100</td></tr>'
+        "<tr><td>Gadget</td><td>5</td><td>95</td></tr></table>"
+    )
+    parts, warnings = parse(make_html(tmp_path / "h2_disc.html", h_disc), "html")
+    assert_valid_parts(parts)
+    assert parts[0].text.splitlines() == ["Item | Discount | Amount", "Widget |  | 100", "Gadget | 5 | 95"]
+    assert any("1 element(s)" in w for w in warnings), warnings
+
+    h_row = (
+        '<table><tr><td rowspan="2">North</td><td>Widget</td><td>10</td></tr>'
+        '<tr style="visibility:collapse"><td>Gadget</td><td>20</td></tr>'
+        "<tr><td>South</td><td>Widget</td><td>30</td></tr></table>"
+    )
+    parts, warnings = parse(make_html(tmp_path / "h2_row.html", h_row), "html")
+    assert_valid_parts(parts)
+    assert parts[0].text.splitlines() == ["North | Widget | 10", "South | Widget | 30"]
+    assert any("1 element(s)" in w for w in warnings), warnings
+
+    h_line_vis = '<p>Net 30<span style="visibility:hidden">45</span>60</p>'
+    parts, warnings = parse(make_html(tmp_path / "h2_line_vis.html", h_line_vis), "html")
+    assert_valid_parts(parts)
+    assert parts[0].text == "Net 30 60"
+    assert any("1 element(s)" in w for w in warnings), warnings
+
+    h_line_none = '<p>Net 30<span style="display:none">45</span>60</p>'
+    parts, warnings = parse(make_html(tmp_path / "h2_line_none.html", h_line_none), "html")
+    assert_valid_parts(parts)
+    assert parts[0].text == "Net 3060"
+
+    h_ctrl = (
+        '<table><tr><th>Item</th><th style="display:none">Cost</th><th>Amount</th></tr>'
+        '<tr><td>Widget</td><td style="display:none">60</td><td>100</td></tr></table>'
+    )
+    parts, _ = parse(make_html(tmp_path / "h2_ctrl.html", h_ctrl), "html")
+    assert parts[0].text.splitlines() == ["Item | Amount", "Widget | 100"]
+
+
+def test_audit_h3_line_through_on_table_rows_groups_and_inline_cells(tmp_path):
+    """HTML review H3 (f3): line-through on tr, thead/tbody/tfoot, table, and inline 1-col table tr/td warns."""
+    s_attr = ' style="text-decoration:line-through"'
+    head = "<tr><th>Item</th><th>Amount</th></tr>"
+    row = "<tr><td>Widget</td><td>100</td></tr>"
+    cases = [
+        f"<table>{head}{row}<tr{s_attr}><td>Gadget</td><td>200</td></tr></table>",
+        f"<table><thead{s_attr}>{head}</thead><tbody>{row}</tbody></table>",
+        f"<table><thead>{head}</thead><tbody{s_attr}>{row}</tbody></table>",
+        f"<table><tfoot><tr{s_attr}><td>Total</td><td>100</td></tr></tfoot></table>",
+        f"<table{s_attr}>{head}{row}</table>",
+        (
+            f"<table>{head}<tr><td>Widget</td><td><table><tr><td{s_attr}>100</td></tr>"
+            "<tr><td>90</td></tr></table></td></tr></table>"
+        ),
+        (
+            f"<table>{head}<tr><td>Widget</td><td><table><tr{s_attr}><td>100</td></tr>"
+            "<tr><td>90</td></tr></table></td></tr></table>"
+        ),
+    ]
+    for idx, html in enumerate(cases):
+        parts, warnings = parse(make_html(tmp_path / f"h3_{idx}.html", html), "html")
+        assert_valid_parts(parts)
+        assert any("struck-through" in w for w in warnings), (idx, html, warnings)
+
+
+def test_audit_h4_html_rowspan_overlap_and_blank_spans_fast(tmp_path):
+    """HTML review H4 (f6 & f7): overlapping colspan/rowspan keeps alignment; blank large spans stay fast."""
+    import time
+
+    overlap_html = (
+        "<table><tr><th>Item</th><th>Net</th><th>Gross</th></tr>"
+        '<tr><td>Widget</td><td>10</td><td rowspan="2">12</td></tr>'
+        '<tr><td colspan="3">Section B</td></tr>'
+        "<tr><td>Gadget</td><td>20</td><td>24</td></tr></table>"
+    )
+    parts, _ = parse(make_html(tmp_path / "h4_overlap.html", overlap_html), "html")
+    assert_valid_parts(parts)
+    assert parts[0].text.splitlines()[-1] == "Gadget | 20 | 24"
+
+    blank_1 = (
+        "<table><tr>" + "<td colspan=100 rowspan=1000>" * 1000 + "</tr>"
+        + "<tr></tr>" * 999 + "</table><p>Total 90</p>"
+    )
+    blank_2 = "<table>" + "<tr><td rowspan=1000 colspan=100>" * 3000 + "</table><p>Total 90</p>"
+    for idx, html in enumerate((blank_1, blank_2)):
+        t0 = time.monotonic()
+        parts, _ = parse(make_html(tmp_path / f"h4_blank_{idx}.html", html), "html")
+        elapsed = time.monotonic() - t0
+        assert elapsed < 2.0, f"blank span case {idx} took {elapsed:.2f}s"
+        assert_valid_parts(parts)
+        assert parts[0].text == "Total 90"
+
+
+def test_audit_h5_empty_struck_block_no_false_warning(tmp_path):
+    """HTML review H5 (f4): struck blocks without visible text must not emit a struck-through warning."""
+    no_warn_cases = [
+        "<del><p></p></del><p>Total 90</p>",
+        '<div>Price <s><div style="display:none">100</div></s> 90</div>',
+        '<div style="text-decoration:line-through"><div></div></div><p>Total 90</p>',
+        '<table style="text-decoration:line-through"><tr><td></td></tr></table><p>Total 90</p>',
+        '<table><tr style="text-decoration:line-through"><td></td></tr><tr><td>Total 90</td></tr></table>',
+        "<p>Price <s></s> 90</p>",
+    ]
+    for idx, html in enumerate(no_warn_cases):
+        parts, warnings = parse(make_html(tmp_path / f"h5_{idx}.html", html), "html")
+        assert_valid_parts(parts)
+        assert not any("struck-through" in w for w in warnings), (idx, html, warnings)
