@@ -12,6 +12,7 @@ import gzip
 import http.server
 import json
 import os
+import ssl
 import subprocess
 import threading
 import zipfile
@@ -1218,3 +1219,140 @@ async def test_api_key_never_leaks_in_errors_or_logs(
     captured = capfd.readouterr()
     assert API_KEY_CANARY not in caplog.text
     assert API_KEY_CANARY not in captured.out + captured.err
+
+
+# --- 11. Round 3 crawler security regressions (proxy isolation, TLS, cleanup) -
+
+
+async def test_browser_subrequests_worker_webrtc_and_weird_ips_cannot_bypass_proxy(
+    env_root: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+):
+    """Browser fetch, WebSocket, EventSource, sendBeacon, Worker, WebRTC, and weird IPs never bypass EgressProxy."""
+    trap_hits: list[str] = []
+
+    def trap_handler(path: str, _hdrs: dict[str, str]):
+        trap_hits.append(path)
+        return (200, "text/plain", b"DIRECT_BYPASS_SECRET", {"Access-Control-Allow-Origin": "*"})
+
+    with local_site(trap_handler) as trap:
+        page = (
+            "<!doctype html><html><head>"
+            f'<link rel="prefetch" href="http://127.0.0.1:{trap.port}/prefetch">'
+            f'<link rel="preconnect" href="http://127.0.0.1:{trap.port}">'
+            "</head><body><h1>Probe</h1>"
+            f'<img src="http://127.0.0.1:{trap.port}/img.png">'
+            f'<iframe src="http://127.0.0.1:{trap.port}/iframe"></iframe>'
+            '<div id="out">init</div><script>'
+            "const w = new Worker('/w.js');"
+            "w.onmessage = e => document.getElementById('out').textContent = e.data;"
+            f"try {{ new WebSocket('ws://127.0.0.1:{trap.port}/ws'); }} catch(e) {{}}"
+            f"try {{ new EventSource('http://127.0.0.1:{trap.port}/sse'); }} catch(e) {{}}"
+            f"try {{ navigator.sendBeacon('http://127.0.0.1:{trap.port}/beacon', 'x'); }} catch(e) {{}}"
+            f"try {{ window.open('http://127.0.0.1:{trap.port}/popup'); }} catch(e) {{}}"
+            f"['http://0.0.0.0:{trap.port}/z','http://127.0.0.2:{trap.port}/l2',"
+            f"'http://127.1:{trap.port}/s','http://2130706433:{trap.port}/d']"
+            ".forEach(u => fetch(u).catch(()=>0));"
+            "</script></body></html>"
+        ).encode("utf-8")
+        worker_js = (
+            f"fetch('http://127.0.0.1:{trap.port}/wfetch')"
+            ".then(()=>postMessage('LEAKED')).catch(()=>postMessage('BLOCKED'));"
+        ).encode("utf-8")
+
+        with static_routes(
+            {
+                "/": (200, "text/html; charset=utf-8", page, {}),
+                "/w.js": (200, "application/javascript", worker_js, {}),
+            }
+        ) as site:
+            monkeypatch.setenv("DEEPSEEK_VISION_PRIVATE_HOSTS", site.host_port)
+            disc = await call("discover_sources", source=site.url("/"), render_js=True, timeout=30)
+            assert not disc.is_error, text_of(disc)
+            inv = structured_of(disc)
+            ready = [s for s in inv["sources"] if s["status"] == "ready"]
+            assert ready
+            read_res = await call("read_source", path=ready[0]["id"])
+            assert "DIRECT_BYPASS_SECRET" not in text_of(read_res)
+            assert "LEAKED" not in text_of(read_res)
+            assert trap_hits == [], f"Request bypassed EgressProxy to hit unlisted listener: {trap_hits}"
+
+
+async def test_self_signed_tls_certificate_is_rejected_in_both_strategies(
+    env_root: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+):
+    """Both HTTP and render_js=True reject invalid/self-signed HTTPS certificates."""
+    root, _ = env_root
+    cert = root / "cert.pem"
+    key = root / "key.pem"
+    subprocess.run(
+        [
+            "openssl",
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-keyout",
+            str(key),
+            "-out",
+            str(cert),
+            "-days",
+            "1",
+            "-nodes",
+            "-subj",
+            "/CN=127.0.0.1",
+        ],
+        check=True,
+        capture_output=True,
+    )
+
+    class TLSHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            body = b"<html><body>TLS_SECRET_BODY</body></html>"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+    httpd = _QuietHTTPServer(("127.0.0.1", 0), TLSHandler)
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(certfile=str(cert), keyfile=str(key))
+    httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True)
+    port = httpd.server_port
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    try:
+        monkeypatch.setenv("DEEPSEEK_VISION_PRIVATE_HOSTS", f"127.0.0.1:{port}")
+        for render_js in (False, True):
+            disc = await call(
+                "discover_sources",
+                source=f"https://127.0.0.1:{port}/",
+                render_js=render_js,
+                timeout=30,
+            )
+            assert not disc.is_error, text_of(disc)
+            inv = structured_of(disc)
+            assert not [s for s in inv["sources"] if s["status"] == "ready"], inv
+            assert "TLS_SECRET_BODY" not in text_of(disc)
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        thread.join(timeout=5)
+
+
+async def test_endless_javascript_terminates_at_timeout_without_leaking(
+    env_root: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+):
+    """An infinite JS loop under render_js=True stops at the crawl timeout and returns cleanly."""
+    with static_routes(
+        {"/": (200, "text/html; charset=utf-8", b"<html><body><script>while(true){}</script></body></html>", {})}
+    ) as site:
+        monkeypatch.setenv("DEEPSEEK_VISION_PRIVATE_HOSTS", site.host_port)
+        disc = await call("discover_sources", source=site.url("/"), render_js=True, timeout=5)
+        assert not disc.is_error, text_of(disc)
+        inv = structured_of(disc)
+        assert not [s for s in inv["sources"] if s["status"] == "ready"], inv
+        assert any("time limit" in w.lower() for w in inv["warnings"]), inv
