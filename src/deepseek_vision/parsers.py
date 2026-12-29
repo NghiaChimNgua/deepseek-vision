@@ -571,12 +571,13 @@ _HTML_SKIP_TAGS = frozenset({"head", "script", "style", "noscript", "template", 
 _HTML_HEADING_TAGS: dict[str, int] = {"h1": 1, "h2": 2, "h3": 3, "h4": 4, "h5": 5, "h6": 6}
 _HTML_INLINE_TAGS = frozenset(
     {
-        "a", "abbr", "b", "bdi", "bdo", "big", "cite", "code", "data", "del", "dfn", "em", "font", "i", "ins",
-        "kbd", "mark", "q", "rp", "rt", "ruby", "s", "samp", "small", "span", "strike", "strong", "sub", "sup",
-        "time", "tt", "u", "var", "wbr",
+        "a", "abbr", "acronym", "b", "bdi", "bdo", "big", "cite", "code", "data", "del", "dfn", "em", "font", "i",
+        "ins", "kbd", "mark", "nobr", "output", "q", "rp", "rt", "ruby", "s", "samp", "slot", "small", "span",
+        "strike", "strong", "sub", "sup", "time", "tt", "u", "var", "wbr",
     }
 )
 _HTML_STRIKE_TAGS = frozenset({"del", "s", "strike"})
+_HTML_OWN_RULE_INLINE = frozenset({"sup", "sub", "wbr"})
 _HTML_BLOCK_LABELS: dict[str, tuple[str, str]] = {
     "p": ("paragraph", "paragraph"),
     "li": ("list_item", "list item"),
@@ -592,7 +593,13 @@ _HTML_BLOCK_LABELS: dict[str, tuple[str, str]] = {
     "label": ("label", "label"),
 }
 _DISPLAY_NONE_RE = re.compile(r"(?:^|;)\s*display\s*:\s*none(?:\s*!important)?\s*(?:;|$)", re.IGNORECASE)
+_STYLE_DISPLAY_RE = re.compile(r"(?:^|;)\s*display\s*:\s*([a-z-]+)", re.IGNORECASE)
+_STYLE_FLOAT_RE = re.compile(r"(?:^|;)\s*float\s*:\s*(left|right|inline-start|inline-end)\b", re.IGNORECASE)
+_STYLE_POS_RE = re.compile(r"(?:^|;)\s*position\s*:\s*(absolute|fixed)\b", re.IGNORECASE)
 _XML_DECL_RE = re.compile(r"^\s*<\?xml\b[^>]*\?>", re.IGNORECASE)
+_HTML_COMMENT_BYTES_RE = re.compile(rb"<!--.*?-->", re.DOTALL)
+_CLOSING_BODY_HTML_RE = re.compile(r"</(?:body|html)\s*>", re.IGNORECASE)
+_CLOSING_P_RE = re.compile(r"</p\s*>", re.IGNORECASE)
 _WS_RE = re.compile(r"[ \t\r\n\f]+")
 _HSPACE_RE = re.compile(r"[ \t\r\f]+")
 _META_CHARSET_RE = re.compile(
@@ -600,9 +607,100 @@ _META_CHARSET_RE = re.compile(
     re.IGNORECASE,
 )
 
+# WHATWG Encoding Standard labels accepted by browsers; non-browser codecs (utf-7, punycode, etc.) are excluded.
+_HTML_CHARSET_MAP: dict[str, str] = {
+    "utf-8": "utf-8",
+    "utf8": "utf-8",
+    "unicode-1-1-utf-8": "utf-8",
+    # Per HTML spec, <meta charset="utf-16*"> is treated as UTF-8 when no UTF-16 BOM is present.
+    "utf-16": "utf-8",
+    "utf-16le": "utf-8",
+    "utf-16be": "utf-8",
+    "iso-8859-1": "cp1252",
+    "iso8859-1": "cp1252",
+    "iso88591": "cp1252",
+    "iso_8859-1": "cp1252",
+    "latin1": "cp1252",
+    "latin-1": "cp1252",
+    "l1": "cp1252",
+    "ascii": "cp1252",
+    "us-ascii": "cp1252",
+    "ansi_x3.4-1968": "cp1252",
+    "cp1252": "cp1252",
+    "windows-1252": "cp1252",
+    "x-cp1252": "cp1252",
+    "gb2312": "gbk",
+    "gb_2312": "gbk",
+    "gb_2312-80": "gbk",
+    "csgb2312": "gbk",
+    "chinese": "gbk",
+    "gbk": "gbk",
+    "x-gbk": "gbk",
+    "gb18030": "gb18030",
+    "shift_jis": "cp932",
+    "shift-jis": "cp932",
+    "sjis": "cp932",
+    "s_jis": "cp932",
+    "ms_kanji": "cp932",
+    "csshiftjis": "cp932",
+    "x-sjis": "cp932",
+    "cp932": "cp932",
+    "windows-31j": "cp932",
+    "euc-kr": "cp949",
+    "cseuckr": "cp949",
+    "korean": "cp949",
+    "ks_c_5601-1987": "cp949",
+    "ks_c_5601-1989": "cp949",
+    "ksc5601": "cp949",
+    "ksc_5601": "cp949",
+    "cp949": "cp949",
+    "windows-949": "cp949",
+    "euc-jp": "euc_jp",
+    "iso-2022-jp": "iso2022_jp",
+    "big5": "big5hkscs",
+    "big5-hkscs": "big5hkscs",
+    "koi8-r": "koi8_r",
+    "koi8-u": "koi8_u",
+    "ibm866": "cp866",
+    "cp866": "cp866",
+    "macintosh": "mac_roman",
+    "x-mac-cyrillic": "mac_cyrillic",
+    "tis-620": "cp874",
+    "windows-874": "cp874",
+    "iso-8859-2": "iso8859_2",
+    "iso-8859-3": "iso8859_3",
+    "iso-8859-4": "iso8859_4",
+    "iso-8859-5": "iso8859_5",
+    "iso-8859-6": "iso8859_6",
+    "iso-8859-7": "iso8859_7",
+    "iso-8859-8": "iso8859_8",
+    "iso-8859-8-i": "iso8859_8",
+    "iso-8859-10": "iso8859_10",
+    "iso-8859-13": "iso8859_13",
+    "iso-8859-14": "iso8859_14",
+    "iso-8859-15": "iso8859_15",
+    "iso-8859-16": "iso8859_16",
+    "windows-1250": "cp1250",
+    "cp1250": "cp1250",
+    "windows-1251": "cp1251",
+    "cp1251": "cp1251",
+    "windows-1253": "cp1253",
+    "cp1253": "cp1253",
+    "windows-1254": "cp1254",
+    "cp1254": "cp1254",
+    "windows-1255": "cp1255",
+    "cp1255": "cp1255",
+    "windows-1256": "cp1256",
+    "cp1256": "cp1256",
+    "windows-1257": "cp1257",
+    "cp1257": "cp1257",
+    "windows-1258": "cp1258",
+    "cp1258": "cp1258",
+}
+
 
 def _decode_html_bytes(raw: bytes, warnings: list[str]) -> str:
-    """Decode HTML bytes: BOM wins over <meta charset>, else honor declared charset, else UTF-8/cp1252."""
+    """Decode HTML bytes per browser rules: BOM wins, then non-comment <meta charset>, else UTF-8/cp1252."""
     _reject_binary_bytes(raw, "html")
     if not raw:
         return ""
@@ -610,22 +708,38 @@ def _decode_html_bytes(raw: bytes, warnings: list[str]) -> str:
         try:
             return raw.decode("utf-8-sig")
         except UnicodeDecodeError:
-            pass
+            warnings.append("HTML file contained invalid UTF-8 byte(s); invalid bytes were replaced.")
+            return raw.decode("utf-8-sig", errors="replace")
     if raw[:4] in (b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff") or raw[:2] in (b"\xff\xfe", b"\xfe\xff"):
         return _decode_text(raw, "html", warnings)
 
-    head = raw[:4096]
+    # Strip HTML comments before scanning for <meta charset=...> so commented tags are ignored.
+    head = _HTML_COMMENT_BYTES_RE.sub(b"", raw[:4096])
     match = _META_CHARSET_RE.search(head)
     if match:
-        declared = match.group(1).decode("ascii", errors="ignore").strip()
-        try:
-            info = codecs.lookup(declared)
-            if getattr(info, "_is_text_encoding", True):
-                return raw.decode(info.name)
-        except (LookupError, UnicodeDecodeError):
-            pass
+        declared = match.group(1).decode("ascii", errors="ignore").strip().lower()
+        codec_name = _HTML_CHARSET_MAP.get(declared)
+        if codec_name:
+            try:
+                return raw.decode(codec_name)
+            except UnicodeDecodeError:
+                warnings.append(f"HTML file contained invalid {codec_name} byte(s); invalid bytes were replaced.")
+                return raw.decode(codec_name, errors="replace")
 
-    return _decode_text(raw, "html", warnings)
+    try:
+        return raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        replaced = raw.decode("utf-8-sig", errors="replace")
+        valid_mb = sum(1 for ch in replaced if ord(ch) >= 0x80 and ch != "\ufffd")
+        bad_count = replaced.count("\ufffd")
+        if valid_mb > 0 and bad_count <= max(2, valid_mb) and bad_count * 20 <= len(replaced):
+            warnings.append("HTML file contained invalid UTF-8 byte(s); invalid bytes were replaced.")
+            return replaced
+        warnings.append("File is not valid UTF-8; decoded as cp1252.")
+        try:
+            return raw.decode("cp1252")
+        except UnicodeDecodeError:
+            return raw.decode("cp1252", errors="replace")
 
 
 def _html_tag(el: object) -> str | None:
@@ -640,10 +754,30 @@ def _html_skip_reason(el: object) -> str | None:
     attrib = el.attrib
     if "hidden" in attrib:
         return "skip"
+    if tag == "dialog" and "open" not in attrib:
+        return "skip"
     style = attrib.get("style")
     if style and _DISPLAY_NONE_RE.search(style):
         return "display_none"
     return None
+
+
+def _html_style_layout(el: object) -> tuple[bool, bool]:
+    """Return (is_block_by_style, children_are_blocks) from an element's inline style."""
+    style = el.attrib.get("style")
+    if not style:
+        return False, False
+    is_block = False
+    kids_block = False
+    for m in _STYLE_DISPLAY_RE.finditer(style):
+        val = m.group(1).lower()
+        if val not in ("inline", "none", "contents"):
+            is_block = True
+        if val in ("flex", "inline-flex", "grid", "inline-grid"):
+            kids_block = True
+    if not is_block and (_STYLE_FLOAT_RE.search(style) or _STYLE_POS_RE.search(style)):
+        is_block = True
+    return is_block, kids_block
 
 
 def _html_with_headings(headings: list[tuple[int, str]], elem_loc: str) -> str:
@@ -660,39 +794,117 @@ def _last_nonempty_char(pieces: list[str]) -> str:
     return ""
 
 
+def _html_compute_pure_inline(root: object) -> tuple[set[object], set[object]]:
+    """Bottom-up O(N) pass: returns (pure_inline_contents, style_block_elements)."""
+    pure_contents: set[object] = set()
+    style_blocks: set[object] = set()
+    # Iterative post-order: (el, visited, parent_kids_block)
+    stack: list[tuple[object, bool, bool]] = [(root, False, False)]
+    while stack:
+        el, visited, parent_kids_block = stack.pop()
+        if not visited:
+            if _html_skip_reason(el) is not None:
+                continue
+            is_sb, kids_block = _html_style_layout(el)
+            if is_sb or parent_kids_block:
+                style_blocks.add(el)
+            stack.append((el, True, parent_kids_block))
+            for child in el:
+                stack.append((child, False, kids_block))
+        else:
+            ok = True
+            for child in el:
+                if _html_skip_reason(child) is not None:
+                    continue
+                ctag = _html_tag(child)
+                if ctag in ("br", "img"):
+                    continue
+                if ctag not in _HTML_INLINE_TAGS or child in style_blocks or child not in pure_contents:
+                    ok = False
+                    break
+            if ok:
+                pure_contents.add(el)
+    return pure_contents, style_blocks
+
+
 def _html_collect_inline(
-    root: object, state: dict[str, int], *, preserve_ws: bool = False, strip: bool = True
+    root: object,
+    state: dict[str, int],
+    *,
+    style_blocks: set[object] | None = None,
+    preserve_ws: bool = False,
+    strip: bool = True,
 ) -> str:
-    """Iteratively collect visible text under root, separating any nested block/cell/unknown elements."""
+    """Iteratively collect visible text under root in O(N), separating blocks and digit-adjacent touching inlines."""
     pieces: list[str] = []
-    # Stack entries: (phase, node, meta)
-    # phase 0: enter node; phase 1: emit node.tail; phase 2: exit block/cell/sup/strike wrapper.
-    stack: list[tuple[int, object, object]] = [(0, root, None)]
+    last_ch = ""
+    nonws_count = 0
+    # When two inline elements touch directly (close then open with nothing between) and a digit stands on either side,
+    # insert a space so CSS-laid-out numbers (e.g. flex spans) cannot fuse; sup/sub/wbr keep their own rules.
+    prev_closed_inline: str | None = None
     has_nested_row_break = False
+
+    def emit(s: str, *, clear_touch: bool = True) -> None:
+        nonlocal last_ch, nonws_count, prev_closed_inline
+        if not s:
+            return
+        pieces.append(s)
+        last_ch = s[-1]
+        if any(not ch.isspace() for ch in s):
+            nonws_count += 1
+        if clear_touch:
+            prev_closed_inline = None
+
+    def first_nonempty_char_after(idx: int) -> str:
+        for i in range(idx + 1, len(pieces)):
+            if pieces[i]:
+                return pieces[i][0]
+        return ""
+
+    # Stack entries: (phase, node, meta)
+    # phase 0: enter node; phase 1: emit node.tail; phase 2: exit wrapper.
+    stack: list[tuple[int, object, object]] = [(0, root, None)]
     while stack:
         phase, node, meta = stack.pop()
         if phase == 1:
             if node.tail:
-                pieces.append(node.tail)
+                emit(node.tail, clear_touch=True)
             continue
         if phase == 2:
-            kind, start_idx = meta  # type: ignore[misc]
+            kind = meta[0]  # type: ignore[index]
             if kind == "sup":
-                # If a digit immediately preceded <sup> and the superscript produced text, prefix '^'.
-                if start_idx > 0:
-                    prev_ch = _last_nonempty_char(pieces[:start_idx])
-                    sup_txt = "".join(pieces[start_idx:])
-                    if prev_ch.isdigit() and sup_txt and not sup_txt[0].isspace() and not sup_txt.startswith("^"):
-                        pieces.insert(start_idx, "^")
+                _, slot, need_caret = meta  # type: ignore[misc]
+                first_ch = first_nonempty_char_after(slot)
+                if need_caret and first_ch and not first_ch.isspace() and first_ch != "^":
+                    pieces[slot] = "^"
+                if first_ch:
+                    prev_closed_inline = "sup"
             elif kind == "strike":
-                if "".join(pieces[start_idx:]).strip():
+                _, start_nonws, tag_name, touch_slot, prev_digit = meta  # type: ignore[misc]
+                if nonws_count > start_nonws:
                     state["strikethrough"] += 1
+                if touch_slot is not None:
+                    first_ch = first_nonempty_char_after(touch_slot)
+                    if first_ch and not first_ch.isspace() and (prev_digit or first_ch.isdigit()):
+                        pieces[touch_slot] = " "
+                if nonws_count > start_nonws:
+                    prev_closed_inline = tag_name
+            elif kind == "inline":
+                _, start_nonws, tag_name, touch_slot, prev_digit = meta  # type: ignore[misc]
+                if touch_slot is not None:
+                    first_ch = first_nonempty_char_after(touch_slot)
+                    if first_ch and not first_ch.isspace() and (prev_digit or first_ch.isdigit()):
+                        pieces[touch_slot] = " "
+                if nonws_count > start_nonws:
+                    prev_closed_inline = tag_name
             elif kind == "sep":
-                if len(pieces) > start_idx:
-                    pieces.append(" ")
+                _, start_len = meta  # type: ignore[misc]
+                if len(pieces) > start_len:
+                    emit(" ", clear_touch=True)
             elif kind == "row":
-                if len(pieces) > start_idx:
-                    pieces.append("\n")
+                _, start_len = meta  # type: ignore[misc]
+                if len(pieces) > start_len:
+                    emit("\n", clear_touch=True)
                     has_nested_row_break = True
             continue
 
@@ -709,30 +921,50 @@ def _html_collect_inline(
             state["images"] += 1
             continue
         if tag == "br":
-            pieces.append("\n" if preserve_ws else " ")
+            emit("\n" if preserve_ws else " ", clear_touch=True)
             continue
 
         if node is not root:
-            if tag == "sup":
-                stack.append((2, node, ("sup", len(pieces))))
-            elif tag in _HTML_STRIKE_TAGS:
-                stack.append((2, node, ("strike", len(pieces))))
+            is_sb = (style_blocks is not None and node in style_blocks) or (
+                style_blocks is None and _html_style_layout(node)[0]
+            )
+            if tag == "sup" and not is_sb:
+                need_caret = last_ch.isdigit()
+                slot = len(pieces)
+                pieces.append("")
+                prev_closed_inline = None
+                stack.append((2, node, ("sup", slot, need_caret)))
             elif tag == "tr":
-                if pieces and not pieces[-1].endswith("\n"):
-                    pieces.append("\n")
+                if pieces and not last_ch == "\n":
+                    emit("\n", clear_touch=True)
                     has_nested_row_break = True
                 stack.append((2, node, ("row", len(pieces))))
             elif tag in ("td", "th"):
                 if pieces and not pieces[-1].endswith(("\n", " | ")):
-                    pieces.append(" | ")
-            elif tag not in _HTML_INLINE_TAGS:
-                # Any non-inline element (div, p, option, unknown custom tag, etc.) separates text.
-                if pieces and not pieces[-1].endswith((" ", "\n", " | ")):
-                    pieces.append(" ")
+                    emit(" | ", clear_touch=True)
+            elif tag not in _HTML_INLINE_TAGS or is_sb:
+                if pieces and last_ch not in (" ", "\n") and not pieces[-1].endswith(" | "):
+                    emit(" ", clear_touch=True)
                 stack.append((2, node, ("sep", len(pieces))))
+            else:
+                touch_slot: int | None = None
+                prev_digit = False
+                if (
+                    prev_closed_inline is not None
+                    and prev_closed_inline not in _HTML_OWN_RULE_INLINE
+                    and tag not in _HTML_OWN_RULE_INLINE
+                ):
+                    touch_slot = len(pieces)
+                    pieces.append("")
+                    prev_digit = last_ch.isdigit()
+                prev_closed_inline = None
+                if tag in _HTML_STRIKE_TAGS:
+                    stack.append((2, node, ("strike", nonws_count, tag, touch_slot, prev_digit)))
+                else:
+                    stack.append((2, node, ("inline", nonws_count, tag, touch_slot, prev_digit)))
 
         if node.text:
-            pieces.append(node.text)
+            emit(node.text, clear_touch=True)
 
         children = list(node)
         for child in reversed(children):
@@ -753,20 +985,6 @@ def _html_collect_inline(
     return collapsed.strip() if strip else collapsed
 
 
-def _html_is_pure_inline_subtree(el: object) -> bool:
-    """Return True if every visible descendant of el is a known inline phrasing tag (or br/img)."""
-    stack = list(el)
-    while stack:
-        child = stack.pop()
-        if _html_skip_reason(child) is not None:
-            continue
-        tag = _html_tag(child)
-        if tag not in _HTML_INLINE_TAGS and tag not in ("br", "img"):
-            return False
-        stack.extend(child)
-    return True
-
-
 def _html_parse_span_attr(val: str | None) -> int:
     if not val:
         return 1
@@ -777,69 +995,205 @@ def _html_parse_span_attr(val: str | None) -> int:
         return 1
 
 
+def _html_contains_table_part(el: object, targets: frozenset[str]) -> bool:
+    """Return True if el has a visible descendant in targets without crossing into a nested <table>."""
+    stack = list(el)
+    while stack:
+        child = stack.pop()
+        if _html_skip_reason(child) is not None:
+            continue
+        ctag = _html_tag(child)
+        if ctag == "table":
+            continue
+        if ctag in targets:
+            return True
+        stack.extend(child)
+    return False
+
+
 def _html_extract_table(
-    table_el: object, headings: list[tuple[int, str]], state: dict[str, int]
+    table_el: object,
+    headings: list[tuple[int, str]],
+    state: dict[str, int],
+    style_blocks: set[object],
 ) -> Iterable[Block]:
-    """Extract one HTML table row by row, keeping empty cells and bounded colspan alignment."""
+    """Extract one HTML table row by row, including irregular wrappers, stray content, colspan, and rowspan."""
     state["table"] += 1
     t_idx = state["table"]
     row_idx = 0
+    active_rowspans: dict[int, int] = {}
 
-    rows: list[object] = []
-    for child in table_el:
-        reason = _html_skip_reason(child)
-        if reason == "display_none":
-            state["display_none"] += 1
-            continue
-        if reason == "skip":
-            continue
-        tag = _html_tag(child)
-        if tag == "caption":
-            cap = _html_collect_inline(child, state)
-            if cap:
-                loc = _html_with_headings(headings, f"table {t_idx}, caption")
-                yield Block(cap, [(0, len(cap), loc, {})], None)
-        elif tag == "tr":
-            rows.append(child)
-        elif tag in ("thead", "tbody", "tfoot"):
-            for sub in child:
-                sub_reason = _html_skip_reason(sub)
-                if sub_reason == "display_none":
-                    state["display_none"] += 1
-                    continue
-                if sub_reason == "skip":
-                    continue
-                if _html_tag(sub) == "tr":
-                    rows.append(sub)
-
-    for tr in rows:
+    def emit_row(cells: list[object], stray_texts: list[str]) -> Iterable[Block]:
+        nonlocal row_idx
+        for stray in stray_texts:
+            cleaned = _WS_RE.sub(" ", stray).strip()
+            if cleaned:
+                state["block"] += 1
+                loc = _html_with_headings(headings, f"table {t_idx}, text block {state['block']}")
+                yield Block(cleaned, [(0, len(cleaned), loc, {})], None)
+        if not cells:
+            return
         row_idx += 1
         items: list[tuple[str, str, dict[str, str]]] = []
+        col_cursor = 0
         cell_idx = 0
-        for cell in tr:
-            c_reason = _html_skip_reason(cell)
-            if c_reason == "display_none":
-                state["display_none"] += 1
-                continue
-            if c_reason == "skip":
-                continue
-            if _html_tag(cell) not in ("td", "th"):
-                continue
+
+        def consume_rowspans() -> None:
+            nonlocal col_cursor
+            while active_rowspans.get(col_cursor, 0) > 0:
+                items.append(("", "", {}))
+                active_rowspans[col_cursor] -= 1
+                if active_rowspans[col_cursor] <= 0:
+                    del active_rowspans[col_cursor]
+                col_cursor += 1
+
+        for cell in cells:
+            consume_rowspans()
             cell_idx += 1
             colspan = _html_parse_span_attr(cell.attrib.get("colspan"))
             rowspan = _html_parse_span_attr(cell.attrib.get("rowspan"))
             if colspan > MAX_TABLE_COLSPAN or rowspan > MAX_TABLE_COLSPAN:
                 state["huge_spans"] += 1
-                colspan = 1
-            text = _html_collect_inline(cell, state)
+                if colspan > MAX_TABLE_COLSPAN:
+                    colspan = 1
+                if rowspan > MAX_TABLE_COLSPAN:
+                    rowspan = 1
+            width = min(colspan, _MAX_COLSPAN_PAD)
+            height = min(rowspan, _MAX_COLSPAN_PAD)
+            text = _html_collect_inline(cell, state, style_blocks=style_blocks)
             loc = _html_with_headings(headings, f"table {t_idx}, row {row_idx}, cell {cell_idx}")
             items.append((text, loc, {}))
-            if 2 <= colspan <= _MAX_COLSPAN_PAD:
-                for _ in range(colspan - 1):
-                    items.append(("", "", {}))
+            if height > 1:
+                for offset in range(width):
+                    active_rowspans[col_cursor + offset] = max(
+                        active_rowspans.get(col_cursor + offset, 0), height - 1
+                    )
+            for _ in range(width - 1):
+                items.append(("", "", {}))
+            col_cursor += width
+
+        # Decrement any remaining active rowspans in columns beyond the last explicit cell.
+        for col in list(active_rowspans):
+            if col >= col_cursor:
+                active_rowspans[col] -= 1
+                if active_rowspans[col] <= 0:
+                    del active_rowspans[col]
+
         block = _join_cells(items)
         if block.text:
             yield block
+
+    def collect_tr_cells(tr_el: object) -> tuple[list[object], list[str]]:
+        """Collect all td/th cells inside a tr (unwrapping forms/custom wrappers) plus any stray text."""
+        cells: list[object] = []
+        stray: list[str] = []
+        if tr_el.text and tr_el.text.strip():
+            stray.append(tr_el.text)
+        # Iterative DFS inside tr: (kind, payload)
+        stack: list[tuple[str, object]] = []
+        for child in reversed(list(tr_el)):
+            if child.tail and child.tail.strip():
+                stack.append(("text", child.tail))
+            stack.append(("el", child))
+        while stack:
+            kind, payload = stack.pop()
+            if kind == "text":
+                stray.append(str(payload))
+                continue
+            node = payload
+            reason = _html_skip_reason(node)
+            if reason == "display_none":
+                state["display_none"] += 1
+                continue
+            if reason == "skip":
+                continue
+            tag = _html_tag(node)
+            if tag in ("td", "th"):
+                cells.append(node)
+            elif tag != "table" and _html_contains_table_part(node, frozenset({"td", "th"})):
+                if node.text and node.text.strip():
+                    stray.append(node.text)
+                for sub in reversed(list(node)):
+                    if sub.tail and sub.tail.strip():
+                        stack.append(("text", sub.tail))
+                    stack.append(("el", sub))
+            else:
+                txt = _html_collect_inline(node, state, style_blocks=style_blocks)
+                if txt:
+                    stray.append(txt)
+        return cells, stray
+
+    # Walk all children of table_el, unwrapping thead/tbody/tfoot and any wrapper containing tr/td/th.
+    loose_cells: list[object] = []
+    loose_stray: list[str] = []
+
+    def flush_loose() -> Iterable[Block]:
+        if loose_cells or loose_stray:
+            c, s = list(loose_cells), list(loose_stray)
+            loose_cells.clear()
+            loose_stray.clear()
+            yield from emit_row(c, s)
+
+    stack: list[tuple[str, object]] = []
+    for child in reversed(list(table_el)):
+        if child.tail and child.tail.strip():
+            stack.append(("text", child.tail))
+        stack.append(("el", child))
+    if table_el.text and table_el.text.strip():
+        stack.append(("text", table_el.text))
+
+    row_or_cell = frozenset({"tr", "td", "th"})
+    while stack:
+        kind, payload = stack.pop()
+        if kind == "text":
+            txt = _WS_RE.sub(" ", str(payload)).strip()
+            if txt:
+                yield from flush_loose()
+                state["block"] += 1
+                loc = _html_with_headings(headings, f"table {t_idx}, text block {state['block']}")
+                yield Block(txt, [(0, len(txt), loc, {})], None)
+            continue
+
+        node = payload
+        reason = _html_skip_reason(node)
+        if reason == "display_none":
+            state["display_none"] += 1
+            continue
+        if reason == "skip":
+            continue
+        tag = _html_tag(node)
+        if tag == "caption":
+            yield from flush_loose()
+            cap = _html_collect_inline(node, state, style_blocks=style_blocks)
+            if cap:
+                loc = _html_with_headings(headings, f"table {t_idx}, caption")
+                yield Block(cap, [(0, len(cap), loc, {})], None)
+        elif tag == "tr":
+            yield from flush_loose()
+            cells, stray = collect_tr_cells(node)
+            yield from emit_row(cells, stray)
+        elif tag in ("td", "th"):
+            loose_cells.append(node)
+        elif tag in ("thead", "tbody", "tfoot") or (tag != "table" and _html_contains_table_part(node, row_or_cell)):
+            yield from flush_loose()
+            for sub in reversed(list(node)):
+                if sub.tail and sub.tail.strip():
+                    stack.append(("text", sub.tail))
+                stack.append(("el", sub))
+            if node.text and node.text.strip():
+                stack.append(("text", node.text))
+        elif tag == "table":
+            yield from flush_loose()
+            yield from _html_extract_table(node, headings, state, style_blocks)
+        else:
+            yield from flush_loose()
+            txt = _html_collect_inline(node, state, style_blocks=style_blocks)
+            if txt:
+                state["block"] += 1
+                loc = _html_with_headings(headings, f"table {t_idx}, text block {state['block']}")
+                yield Block(txt, [(0, len(txt), loc, {})], None)
+
+    yield from flush_loose()
 
 
 def _parse_html(path: Path) -> tuple[list[PartTuple], list[str]]:
@@ -851,6 +1205,11 @@ def _parse_html(path: Path) -> tuple[list[PartTuple], list[str]]:
         return [PartTuple("html", "", [])], warnings
 
     cleaned = _XML_DECL_RE.sub("", text, count=1)
+    # Strip optional closing </body>/</html> so trailing content or second documents are not dropped by libxml2,
+    # and turn stray </p> into an empty paragraph boundary matching browser rendering.
+    cleaned = _CLOSING_BODY_HTML_RE.sub("", cleaned)
+    cleaned = _CLOSING_P_RE.sub("</p><p></p>", cleaned)
+
     parser = lxml_html.HTMLParser(no_network=True, huge_tree=False, recover=True, remove_comments=False)
     try:
         doc = lxml_html.fromstring(cleaned, parser=parser)
@@ -863,8 +1222,9 @@ def _parse_html(path: Path) -> tuple[list[PartTuple], list[str]]:
         if err.type_name == "ERR_RESOURCE_LIMIT" or "Excessive depth" in err.message:
             raise DocumentError("HTML document exceeds the maximum nesting depth.")
 
-    body = doc.find("body")
-    root = body if body is not None else doc
+    # Walk the full parsed root (head is skipped by _HTML_SKIP_TAGS), so multiple bodies are all visited.
+    root = doc
+    pure_inline_contents, style_blocks = _html_compute_pure_inline(root)
 
     state: dict[str, int] = {
         "display_none": 0,
@@ -890,12 +1250,27 @@ def _parse_html(path: Path) -> tuple[list[PartTuple], list[str]]:
 
     def iter_blocks() -> Iterable[Block]:
         inline_buf: list[str] = []
+        last_buf_ch = ""
+        prev_buf_inline: str | None = None
+
+        def append_inline(s: str, *, closed_tag: str | None = None) -> None:
+            nonlocal last_buf_ch, prev_buf_inline
+            if not s:
+                return
+            inline_buf.append(s)
+            last_buf_ch = s[-1]
+            prev_buf_inline = closed_tag
 
         def flush_inline() -> Block | None:
+            nonlocal last_buf_ch, prev_buf_inline
             if not inline_buf:
+                last_buf_ch = ""
+                prev_buf_inline = None
                 return None
             joined = _WS_RE.sub(" ", "".join(inline_buf)).strip()
             inline_buf.clear()
+            last_buf_ch = ""
+            prev_buf_inline = None
             if not joined:
                 return None
             state["block"] += 1
@@ -908,7 +1283,7 @@ def _parse_html(path: Path) -> tuple[list[PartTuple], list[str]]:
             action, payload = stack.pop()
             if action == "tail":
                 if isinstance(payload, str) and payload:
-                    inline_buf.append(payload)
+                    append_inline(payload, closed_tag=None)
                 continue
             if action == "flush":
                 blk = flush_inline()
@@ -929,7 +1304,7 @@ def _parse_html(path: Path) -> tuple[list[PartTuple], list[str]]:
                 state["images"] += 1
                 continue
             if tag == "br":
-                inline_buf.append(" ")
+                append_inline(" ", closed_tag=None)
                 continue
 
             if tag in _HTML_HEADING_TAGS:
@@ -937,7 +1312,7 @@ def _parse_html(path: Path) -> tuple[list[PartTuple], list[str]]:
                 if blk is not None:
                     yield blk
                 level = _HTML_HEADING_TAGS[tag]
-                heading_text = _html_collect_inline(el, state)
+                heading_text = _html_collect_inline(el, state, style_blocks=style_blocks)
                 if heading_text:
                     while headings and headings[-1][0] >= level:
                         headings.pop()
@@ -950,31 +1325,43 @@ def _parse_html(path: Path) -> tuple[list[PartTuple], list[str]]:
                 blk = flush_inline()
                 if blk is not None:
                     yield blk
-                yield from _html_extract_table(el, headings, state)
+                yield from _html_extract_table(el, headings, state, style_blocks)
                 continue
 
-            if tag in _HTML_BLOCK_LABELS and _html_is_pure_inline_subtree(el):
+            is_pure_kids = el in pure_inline_contents
+            is_sb = el in style_blocks
+
+            if tag in _HTML_BLOCK_LABELS and is_pure_kids:
                 blk = flush_inline()
                 if blk is not None:
                     yield blk
                 key, label_name = _HTML_BLOCK_LABELS[tag]
-                content = _html_collect_inline(el, state, preserve_ws=(tag == "pre"))
+                content = _html_collect_inline(el, state, style_blocks=style_blocks, preserve_ws=(tag == "pre"))
                 if content:
                     state[key] += 1
                     loc = _html_with_headings(headings, f"{label_name} {state[key]}")
                     yield Block(content, [(0, len(content), loc, {})], None)
                 continue
 
-            # Only known phrasing elements without structural children stay inline; everything else is a container.
-            if tag in _HTML_INLINE_TAGS and _html_is_pure_inline_subtree(el):
-                inline_text = _html_collect_inline(el, state, strip=False)
+            # Only known phrasing elements without structural children or block/flex/float style stay inline.
+            if tag in _HTML_INLINE_TAGS and not is_sb and is_pure_kids:
+                inline_text = _html_collect_inline(el, state, style_blocks=style_blocks, strip=False)
                 if tag == "sup" and inline_text and not inline_text[0].isspace() and not inline_text.startswith("^"):
-                    if _last_nonempty_char(inline_buf).isdigit():
-                        inline_buf.append("^")
+                    if last_buf_ch.isdigit():
+                        append_inline("^", closed_tag=None)
+                elif (
+                    inline_text
+                    and prev_buf_inline is not None
+                    and prev_buf_inline not in _HTML_OWN_RULE_INLINE
+                    and tag not in _HTML_OWN_RULE_INLINE
+                    and not inline_text[0].isspace()
+                    and (last_buf_ch.isdigit() or inline_text[0].isdigit())
+                ):
+                    append_inline(" ", closed_tag=None)
                 if tag in _HTML_STRIKE_TAGS and inline_text.strip():
                     state["strikethrough"] += 1
                 if inline_text:
-                    inline_buf.append(inline_text)
+                    append_inline(inline_text, closed_tag=tag)
                 continue
 
             blk = flush_inline()

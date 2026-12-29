@@ -1432,3 +1432,125 @@ def test_docx_and_pptx_xml_text_coverage_property(tmp_path):
                 if not txt or txt.isdigit():
                     continue
                 assert txt in full_pptx, f"PPTX XML text {txt!r} from {name} lost without warning"
+
+
+@pytest.mark.parametrize(
+    ("html", "expected"),
+    [
+        ("<table><tr><td><p>100</p><p>200</p></td><td>300</td></tr></table>", "100 200 300"),
+        ("<a href=x><div>Pump</div><div>450</div></a><a href=y><h3>Fan</h3><span>90</span></a>", "Pump 450 Fan 90"),
+        ("<span>1<div>2</div>3</span><b><p>4</p><p>5</p></b>", "1 2 3 4 5"),
+        ("<h2><div>1</div><div>2</div></h2>", "1 2"),
+        ("<x-app><p>1</p><p>2</p><table><tr><td>3</td><td>4</td></tr></table></x-app>", "1 2 3 4"),
+        ("<dl><div><dt>Price</dt><dd>5<br>6</dd></div><dt>Tax</dt><dd>7</dd></dl>", "Price 5 6 Tax 7"),
+        (
+            "<table><tr><td>1<table><caption>2</caption><tr><td>3</td></tr></table>4</td><td>5</td></tr></table>",
+            "1 2 3 4 5",
+        ),
+        ("<ul><li>1<li>2<ul><li>3</ul></ul><p>4<p>5", "1 2 3 4 5"),
+        ("<p>1<b>2</b>3<wbr>4<!-- 9 -->5</p>", "12345"),
+        # Lead Decision #3: touching inline elements with a digit on either side get a space
+        ("<p><span>Total</span><span>100</span></p>", "Total 100"),
+        ("<p><span>100</span><span>200</span></p>", "100 200"),
+        ("<p>1<b>2</b><i>3</i><wbr>4<!-- 9 -->5</p>", "12 345"),
+        ("<p>H<nobr>2</nobr>O and un<b>believ</b>able</p>", "H2O and unbelievable"),
+        ("<p>1&nbsp;2&#32;3&#x3000;4&ampx</p><pre>5\t6\n7</pre>", "1 2 3 4&x 5 6 7"),
+        ("<select><option>1<option>2</select><button>3</button> <label>4</label>", "1 2 3 4"),
+        # Irregular tables
+        ("<table><form><tr><td>1</td><td>2</td></tr></form></table>", "1 2"),
+        ("<table><tr><form><td>1</td><td>2</td></form></tr></table>", "1 2"),
+        ("<table><tbody><x-row><td>1</td><td>2</td></x-row></tbody></table>", "1 2"),
+        ("<table><td>1</td><td>2</td></table>", "1 2"),
+        ("<table><div>1</div><tr><td>2</td></tr></table>", "1 2"),
+        # Content after </html> and multiple bodies
+        ("<html><body><p>1</p></body></html><p>2</p>", "1 2"),
+        ("<html><body><p>1</p></body></html><html><body><p>2</p></body></html>", "1 2"),
+        # Inline layout styles, stray </p>, closed vs open <dialog>
+        ('<div style="display:flex"><span>100</span><span>200</span></div>', "100 200"),
+        ('<span style="display: block">1</span><span style="display: block">2</span>', "1 2"),
+        ('<span style="position:absolute">100</span>200', "100 200"),
+        ("100</p>200", "100 200"),
+        ("<dialog>Hidden</dialog><dialog open>Shown</dialog>", "Shown"),
+    ],
+)
+def test_html_browser_expected_words(tmp_path, html, expected):
+    p = make_html(tmp_path / "page.html", html)
+    parts, _ = parse(p, "html")
+    assert_valid_parts(parts)
+    got = " ".join(part.text for part in parts).replace(" | ", " ").split()
+    assert got == expected.split()
+
+
+@pytest.mark.parametrize(
+    ("charset", "codec", "text"),
+    [
+        ("iso-8859-1", "cp1252", "100\u20ac it\u2019s"),
+        ("latin1", "cp1252", "Price \u20ac100"),
+        ("gb2312", "gbk", "\u4ef7\u683c\u9555"),
+        ("shift_jis", "cp932", "\u2460\u4fa1\u683c"),
+        ("euc-kr", "cp949", "\ub620\uac00\uaca9"),
+        ("utf-16", "utf-8", "caf\u00e9"),
+    ],
+)
+def test_html_browser_charset_aliases(tmp_path, charset, codec, text):
+    html = f'<html><head><meta charset="{charset}"></head><body><p>{text}</p></body></html>'
+    p = tmp_path / "charset.html"
+    p.write_bytes(html.encode(codec))
+    parts, _ = parse(p, "html")
+    assert_valid_parts(parts)
+    assert parts[0].text == text
+
+
+def test_html_charset_comment_utf7_invalid_utf8_and_rowspan(tmp_path):
+    # Charset inside HTML comment must be ignored
+    p_cm = tmp_path / "comment_charset.html"
+    p_cm.write_bytes('<!-- <meta charset="windows-1251"> --><p>Tiếng Việt</p>'.encode("utf-8"))
+    parts, warnings = parse(p_cm, "html")
+    assert parts[0].text == "Tiếng Việt"
+    assert warnings == []
+
+    # Non-browser charset utf-7 must not be executed as UTF-7
+    p_u7 = tmp_path / "utf7.html"
+    p_u7.write_bytes(b'<meta charset="utf-7"><p>+ADw-x</p>')
+    parts, _ = parse(p_u7, "html")
+    assert parts[0].text == "+ADw-x"
+
+    # R4: One invalid byte in UTF-8 page replaces only the bad byte (does not turn Vietnamese into cp1252)
+    p_bad = tmp_path / "bad_utf8.html"
+    p_bad.write_bytes("<html><body><p>Tiếng Việt ".encode("utf-8") + b"\xff" + b"</p></body></html>")
+    parts, warnings = parse(p_bad, "html")
+    assert "Tiếng Việt" in parts[0].text
+    assert "Tiáº¿ng" not in parts[0].text
+    assert any("invalid" in w.lower() for w in warnings)
+
+    # R5: HTML rowspan preserves column alignment on subsequent rows
+    p_rs = make_html(
+        tmp_path / "rowspan.html",
+        "<table>"
+        "<tr><th>Item</th><th>2025</th><th>2026</th></tr>"
+        "<tr><td rowspan='2'>Rent</td><td>1</td><td>2</td></tr>"
+        "<tr><td>3</td><td>4</td></tr>"
+        "</table>",
+    )
+    parts, _ = parse(p_rs, "html")
+    assert_valid_parts(parts)
+    assert parts[0].text.splitlines() == ["Item | 2025 | 2026", "Rent | 1 | 2", " | 3 | 4"]
+
+
+@pytest.mark.parametrize(
+    "html",
+    [
+        "<p>" + "1<sup>2</sup>" * 50_000 + "</p>",
+        "<b>" * 200 + "<div>x</div>" + "<i>a</i>" * 25_000,
+    ],
+    ids=["superscripts", "nested inline tags"],
+)
+def test_html_linear_time_on_1mb_sup_and_nested_inline(tmp_path, html):
+    import time
+
+    p = make_html(tmp_path / "linear.html", html)
+    start = time.process_time()
+    parts, _ = parse(p, "html")
+    elapsed = time.process_time() - start
+    assert_valid_parts(parts)
+    assert elapsed < 2.0
