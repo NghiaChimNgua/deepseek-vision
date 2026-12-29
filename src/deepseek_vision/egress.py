@@ -15,6 +15,7 @@ from collections.abc import Awaitable, Callable
 
 PORTS = frozenset({80, 443, 8080, 8443})
 MAX_HEAD_BYTES = 65_536
+MAX_INTERIM_ANSWERS = 10  # such as 100 Continue
 CONNECT_SECONDS = 10
 CLOSE_SECONDS = 30
 
@@ -175,9 +176,14 @@ class EgressProxy:
                     return
                 length -= len(data)
                 await self._forward(data, upstream[1])
-            chunked = await self._answer(method, upstream[0], writer)
-            started = True
-            await _first(self._pipe(upstream[0], writer, chunked), _discard(reader))
+
+            async def deliver() -> None:
+                nonlocal started
+                chunked = await self._answer(method, upstream[0], writer)
+                started = True
+                await self._pipe(upstream[0], writer, chunked)
+
+            await _first(deliver(), _discard(reader))
         except (ValueError, _Malformed, asyncio.LimitOverrunError):
             _refuse(writer, b"400 Bad Request")
         except Refused:
@@ -196,7 +202,7 @@ class EgressProxy:
         Returns whether the body has to be sent in chunks. That is so if it would end with the connection, because
         clients then take an answer that was cut off for a complete one.
         """
-        while True:
+        for _ in range(MAX_INTERIM_ANSWERS + 1):
             try:
                 status, *lines = (await upstream.readuntil(b"\r\n\r\n"))[:-4].split(b"\r\n")
             except asyncio.LimitOverrunError:
@@ -205,6 +211,8 @@ class EgressProxy:
                 raise OSError("The answer is not HTTP.")
             if status[9:10] != b"1":
                 break
+        else:
+            raise OSError("The server sends only interim answers.")
         names = [line.partition(b":")[0].strip().lower() for line in lines]
         kept = [line for name, line in zip(names, lines, strict=True) if name not in _HOP_HEADERS]
         has_body = method != b"HEAD" and status[9:12] not in (b"204", b"304")

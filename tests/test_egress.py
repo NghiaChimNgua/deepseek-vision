@@ -359,3 +359,33 @@ async def test_no_private_hosts_by_default():
 async def test_malformed_private_hosts(value):
     with pytest.raises(ValueError):
         parse_private_hosts(value)
+
+
+INTERIM = b"HTTP/1.1 100 Continue\r\nX-Pad: a\r\n\r\n"
+
+
+@pytest.mark.parametrize(("count", "status"), [(10, b"200 OK"), (11, b"502 Bad Gateway")])
+async def test_interim_answers_are_limited(count, status):
+    async with Upstream(INTERIM * count + b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi") as upstream:
+        async with EgressProxy(private_hosts=frozenset({("127.0.0.1", upstream.port)})) as proxy:
+            answer = await exchange(proxy, b"GET http://127.0.0.1:%d/ HTTP/1.1\r\n\r\n" % upstream.port)
+    assert answer.startswith(b"HTTP/1.1 " + status)
+
+
+async def test_a_client_that_leaves_before_the_answer_ends_the_request():
+    left = asyncio.Event()
+
+    async def silent(reader, writer):
+        await reader.read()  # until the proxy hangs up
+        left.set()
+        writer.close()
+
+    async with await asyncio.start_server(silent, "127.0.0.1", 0) as server:
+        port = server.sockets[0].getsockname()[1]
+        async with EgressProxy(private_hosts=frozenset({("127.0.0.1", port)})) as proxy:
+            _, writer = await asyncio.open_connection("127.0.0.1", proxy.port)
+            writer.write(b"GET http://127.0.0.1:%d/ HTTP/1.1\r\n\r\n" % port)
+            await asyncio.sleep(0.2)
+            assert not left.is_set()
+            writer.close()
+            await asyncio.wait_for(left.wait(), 3)
