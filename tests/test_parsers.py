@@ -708,3 +708,137 @@ def test_pptx_hostile_inputs(tmp_path, monkeypatch):
     pptm.write_bytes(valid.read_bytes())
     with pytest.raises(DocumentError, match="Macro"):
         parse(pptm, "pptx")
+
+
+def test_all_formats_end_to_end_through_read_document_verify_quote_and_locate(tmp_path):
+    """Every format works through documents.read_document (child process), verify_quote, and locate with Unicode."""
+    from deepseek_vision.documents import locate, read_document
+    from deepseek_vision.quotes import verify_quote
+
+    samples = [
+        ("txt", make_txt(tmp_path / "u.txt", f"{UNICODE_VIETNAMESE}\n{UNICODE_COMBINING}\n{UNICODE_EMOJI}\n")),
+        ("md", make_md(tmp_path / "u.md", f"# {UNICODE_VIETNAMESE}\n{UNICODE_COMBINING}\n{UNICODE_EMOJI}\n")),
+        (
+            "csv",
+            make_csv(
+                tmp_path / "u.csv",
+                f'ColA,ColB\n"{UNICODE_VIETNAMESE}","{UNICODE_COMBINING}"\n"{UNICODE_EMOJI}",100\n',
+            ),
+        ),
+        (
+            "html",
+            make_html(
+                tmp_path / "u.html",
+                f"<html><body><h1>{UNICODE_VIETNAMESE}</h1>"
+                f"<p>{UNICODE_COMBINING}</p><p>{UNICODE_EMOJI}</p></body></html>",
+            ),
+        ),
+        ("docx", make_docx_rich(tmp_path / "u.docx")),
+        ("xlsx", make_xlsx_rich(tmp_path / "u.xlsx")),
+        ("pptx", make_pptx_rich(tmp_path / "u.pptx")),
+    ]
+    for fmt, path in samples:
+        doc = read_document(path, fmt)
+        assert doc.count >= 1
+        texts = {num: part.text for num, part in doc.parts.items()}
+        for needle in (UNICODE_VIETNAMESE, UNICODE_COMBINING, UNICODE_EMOJI):
+            checked = verify_quote(needle, texts)
+            assert checked["status"] == "verified", f"{fmt} failed to verify {needle!r}: {checked}"
+            places = locate(doc, checked["matches"][0])
+            assert places, f"{fmt} failed to locate {needle!r}"
+        # Every span in every part satisfies exact slice equality and bounds
+        assert_valid_parts(list(doc.parts.values()))
+
+
+def test_additional_hostile_and_edge_cases(tmp_path):
+    import struct
+    import zipfile
+
+    import docx
+    from lxml import etree
+    from pptx import Presentation
+
+    # 1. Zip-flag encrypted OOXML (flag_bits & 0x1)
+    valid_docx = make_docx_rich(tmp_path / "base.docx")
+    raw_zip = bytearray(valid_docx.read_bytes())
+    # Set general-purpose bit flag bit 0 on the first local file header (offset 6) and central directory entry
+    raw_zip[6] |= 0x01
+    cd_pos = raw_zip.find(b"PK\x01\x02")
+    assert cd_pos != -1
+    raw_zip[cd_pos + 8] |= 0x01
+    zip_enc = tmp_path / "zip_enc.docx"
+    zip_enc.write_bytes(bytes(raw_zip))
+    with pytest.raises(DocumentError, match="encrypted|password|corrupt"):
+        parse(zip_enc, "docx")
+
+    # 2. Lied uncompressed size in zip header (claims 10 bytes, actually inflates to 12 MB of zeros)
+    lied = tmp_path / "lied.docx"
+    with zipfile.ZipFile(lied, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+        zf.writestr("[Content_Types].xml", "<Types/>")
+        zf.writestr("word/document.xml", b"0" * (12 * 1024 * 1024))
+    lied_bytes = bytearray(lied.read_bytes())
+    # Patch uncompressed size of word/document.xml in central directory and local header to 10 bytes
+    big_size = struct.pack("<I", 12 * 1024 * 1024)
+    small_size = struct.pack("<I", 10)
+    patched = lied_bytes.replace(big_size, small_size)
+    lied.write_bytes(bytes(patched))
+    with pytest.raises(DocumentError, match="ratio|uncompressed|corrupt|limit"):
+        parse(lied, "docx")
+
+    # 3. Truncated UTF-16 file (odd byte count)
+    bad_u16 = tmp_path / "trunc_u16.txt"
+    bad_u16.write_bytes(b"\xff\xfeA\x00B")
+    with pytest.raises(DocumentError, match="UTF-16"):
+        parse(bad_u16, "txt")
+
+    # 4. DOCX table with huge gridSpan must not expand memory
+    doc = docx.Document()
+    tbl = doc.add_table(rows=1, cols=2)
+    tbl.cell(0, 0).text = "Left"
+    tbl.cell(0, 1).text = "Right"
+    w_ns = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+    tc_pr = tbl.cell(0, 0)._tc.get_or_add_tcPr()
+    etree.SubElement(tc_pr, f"{{{w_ns}}}gridSpan", {f"{{{w_ns}}}val": "10000000"})
+    p_grid = tmp_path / "gridspan.docx"
+    doc.save(p_grid)
+    parts, _ = parse(p_grid, "docx")
+    assert_valid_parts(parts)
+    assert parts[0].text == "Left | Right"
+
+    # 5. PPTX slide exceeding 20,000 chars splits cleanly into slide 1 (part 1), (part 2)
+    prs = Presentation()
+    sl = prs.slides.add_slide(prs.slide_layouts[1])
+    sl.shapes.title.text = "Dense Slide"
+    tf = sl.placeholders[1].text_frame
+    tf.text = "P001 " + ("x" * 995)
+    for i in range(2, 30):
+        tf.add_paragraph().text = f"P{i:03d} " + ("x" * 995)
+    p_dense = tmp_path / "dense.pptx"
+    prs.save(p_dense)
+    parts, _ = parse(p_dense, "pptx")
+    assert len(parts) >= 2
+    assert parts[0].label == "slide 1 (part 1)"
+    assert parts[1].label == "slide 1 (part 2)"
+    assert_valid_parts(parts)
+
+    # 6. XLSX boolean cells, -0.0, and compressed hidden row ranges (2-4, 7)
+    import openpyxl
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Misc"
+    ws["A1"] = True
+    ws["B1"] = False
+    ws["C1"] = -0.0
+    for r in (2, 3, 4, 7):
+        ws[f"A{r}"] = f"HiddenRow{r}"
+        ws.row_dimensions[r].hidden = True
+    p_misc = tmp_path / "misc.xlsx"
+    wb.save(p_misc)
+    parts, warnings = parse(p_misc, "xlsx")
+    assert_valid_parts(parts)
+    by_loc = {s.location: parts[0].text[s.start : s.end] for s in parts[0].spans}
+    assert by_loc["A1"] == "TRUE"
+    assert by_loc["B1"] == "FALSE"
+    assert by_loc["C1"] == "0"
+    assert any("2-4, 7" in w for w in warnings)
