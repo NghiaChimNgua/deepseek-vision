@@ -1381,3 +1381,70 @@ async def test_render_js_redirect_to_text_document_and_robots_pre_gate(
         rob_inv = structured_of(rob)
         assert not [s for s in rob_inv["sources"] if s["status"] == "ready"], rob_inv
         assert "/secret/x" not in site.paths(), f"Browser fetched robots-disallowed target: {site.paths()}"
+
+
+async def test_browser_gate_blocks_bounce_redirects_client_nav_popups_and_blob(
+    env_root: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+):
+    """Commit 9916c08 Browser.gate blocks out-of-scope bounces, client-side nav, popups, and blob: before fetch."""
+    with site_fixture.Site() as other, site_fixture.Site() as site:
+        other.robots = b"User-agent: *\nAllow: /\n"
+        other.pages = {
+            "/bounce-back": (302, {"Location": f"{site.url}/landed"}, b""),
+            "/out": site_fixture.html("<h1>OTHER_SECRET</h1>"),
+        }
+        site.pages.update(
+            {
+                "/landed": site_fixture.html("<h1>LANDED</h1>"),
+                "/bounce-out": (302, {"Location": f"http://localhost:{other.port}/bounce-back"}, b""),
+                "/bounce-robots": (302, {"Location": "/secret/hop"}, b""),
+                "/secret/hop": (302, {"Location": "/landed"}, b""),
+                "/meta-out": site_fixture.html(
+                    "m", f'<meta http-equiv="refresh" content="0;url=http://localhost:{other.port}/out">'
+                ),
+                "/js-delayed": site_fixture.html(
+                    f"<h1>hi</h1><script>setTimeout(()=>location.href='http://localhost:{other.port}/out',"
+                    "150);</script>"
+                ),
+                "/iframe-top": site_fixture.html(
+                    f'<iframe srcdoc="<script>top.location=\'http://localhost:{other.port}/out\';</script>"></iframe>'
+                ),
+                "/popup-out": site_fixture.html(
+                    f'<h1>Pop</h1><a id="a" href="http://localhost:{other.port}/out" target="_blank">x</a>'
+                    f"<script>window.open('http://localhost:{other.port}/out');"
+                    "document.getElementById('a').click();</script>"
+                ),
+                "/nav-blob": site_fixture.html(
+                    '<script>location.href=URL.createObjectURL(new Blob(["<h1>B</h1>"],{type:"text/html"}));</script>'
+                ),
+            }
+        )
+        monkeypatch.setenv("DEEPSEEK_VISION_PRIVATE_HOSTS", f"{site.host},localhost:{other.port}")
+
+        for path in ("/bounce-out", "/bounce-robots", "/meta-out", "/js-delayed", "/iframe-top", "/nav-blob"):
+            other.requests.clear()
+            site.requests.clear()
+            disc = await call(
+                "discover_sources",
+                source=f"{site.url}{path}",
+                allowed_domains=["127.0.0.1"],
+                render_js=True,
+                timeout=20,
+            )
+            assert not disc.is_error, text_of(disc)
+            inv = structured_of(disc)
+            assert not [s for s in inv["sources"] if s["status"] == "ready"], f"{path}: {inv}"
+            assert other.paths() == [], f"{path} contacted out-of-scope host before gating: {other.paths()}"
+            assert "/secret/hop" not in site.paths(), f"{path} contacted robots-disallowed hop: {site.paths()}"
+
+        # Popups (window.open and target=_blank) are blocked without contacting out-of-scope host.
+        other.requests.clear()
+        pop = await call(
+            "discover_sources",
+            source=f"{site.url}/popup-out",
+            allowed_domains=["127.0.0.1"],
+            render_js=True,
+            timeout=20,
+        )
+        assert not pop.is_error, text_of(pop)
+        assert other.paths() == [], f"Popup bypassed --block-new-web-contents: {other.paths()}"
