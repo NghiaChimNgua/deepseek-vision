@@ -7,12 +7,12 @@ requires-python = ">=3.11"
 dependencies = [
     "mcp>=2.4,<3",
     "pypdfium2>=5",
-    "pillow",
-    "httpx2",
-    "python-docx",
-    "openpyxl",
-    "python-pptx",
-    "lxml",
+    "pillow>=10.1",
+    "httpx2>=2.10",
+    "python-docx>=1.1",
+    "openpyxl>=3.1",
+    "python-pptx>=1",
+    "lxml>=6",
 ]
 
 [project.optional-dependencies]
