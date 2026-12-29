@@ -10,9 +10,9 @@ path | folder | URL ─► find and identify ─► numbered parts of text ─�
 | Format | One "page" is | Locations of a quote |
 |---|---|---|
 | PDF | a page | page and character offsets |
-| DOCX | a run of paragraphs | paragraph, table cell, header, footnote |
+| DOCX | a run of paragraphs | paragraph, table cell, header, footnote, endnote |
 | XLSX | a worksheet, or a part of a long one | cell, with its formula and number format |
-| PPTX | a slide | shape, table cell, notes |
+| PPTX | a slide | shape, table cell, chart value, notes |
 | HTML, web page | a run of blocks | heading and element |
 | CSV, TSV | a run of rows | row and column |
 | Markdown, TXT | a run of lines | line |
@@ -212,6 +212,10 @@ Files over a limit are refused with an error, not truncated. The exceptions say 
 ## Limitations
 
 - No OCR. Scanned PDF pages have no text to extract or verify; use the render tools. Images in other formats are not read; a warning gives their number.
+- How other formats become text: an empty table cell stays as an empty place (`Rent |  | 500`), a superscript after a digit is written `10^2`, and a fraction in a Word equation `2/3`. Quote it that way.
+- Not read, with a warning: comments in Word files and workbooks, charts in workbooks, SmartArt, symbols from a symbol font, hidden Word text, HTML elements hidden with `display:none`, and automatic list and clause numbers in Word files. Hidden sheets and slides and struck-through text are read, also with a warning.
+- Other parts of Word equations, such as roots and matrices, are only separated by spaces, so their structure is lost. An XY chart in a presentation gives only its y values.
+- The delimiter of a CSV file is guessed. A comma file without a header whose only column holds decimal commas (`1,5`) is read as two columns.
 - Not supported: old Office files (`.doc`, `.xls`, `.ppt`), files with macros, password-protected files, archives, e-mail, and pages behind a login.
 - Crawling: no company proxy. A link to a document that redirects to another host needs that host in `allowed_domains`. Failed pages count towards `max_pages`. `<meta>` refresh is followed only with `render_js`. `Crawl-delay` in `robots.txt` is ignored. Crawl4AI drops `ref` and `utm_*` parameters, and parameters without a value, from links.
 - A file whose name or MIME type contradicts its content is refused.
