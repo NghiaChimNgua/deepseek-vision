@@ -842,3 +842,1136 @@ def test_additional_hostile_and_edge_cases(tmp_path):
     assert by_loc["B1"] == "FALSE"
     assert by_loc["C1"] == "0"
     assert any("2-4, 7" in w for w in warnings)
+
+
+def test_html_no_gluing_across_blocks_cells_links_custom_elements_and_options(tmp_path):
+    cases = [
+        (
+            "cell_paras",
+            "<table><tr><td>Paid</td><td><p>100</p><p>200</p></td></tr></table>",
+            ["Paid", "100", "200"],
+            ["100200"],
+        ),
+        (
+            "cell_divs",
+            "<table><tr><td><div>12</div><div>34</div></td></tr></table>",
+            ["12", "34"],
+            ["1234"],
+        ),
+        (
+            "nested_table",
+            "<table><tr><td>Outer</td><td><table><tr><td>1</td><td>2</td></tr>"
+            "<tr><td>3</td><td>4</td></tr></table></td></tr></table>",
+            ["Outer", "1", "2", "3", "4"],
+            ["1234", "12", "34"],
+        ),
+        (
+            "link_card",
+            "<a href='x'><div>Price</div><div>100</div><div>20% off</div></a>",
+            ["Price", "100", "20% off"],
+            ["Price100", "10020%"],
+        ),
+        (
+            "custom_el",
+            "<app-root><p>Total 50</p><p>75 items</p><table><tr><td>A</td><td>9</td></tr></table></app-root>",
+            ["Total 50", "75 items", "A", "9"],
+            ["5075", "itemsA", "A9"],
+        ),
+        (
+            "my_row",
+            "<my-row><div>30</div><div>40</div></my-row>",
+            ["30", "40"],
+            ["3040"],
+        ),
+        (
+            "options_controls",
+            "<select><option>10</option><option>20</option></select><button>Buy</button><label>Qty</label>",
+            ["10", "20", "Buy", "Qty"],
+            ["1020", "20Buy", "BuyQty"],
+        ),
+    ]
+    for name, body, expected_tokens, forbidden in cases:
+        p = make_html(tmp_path / f"{name}.html", f"<html><body>{body}</body></html>")
+        parts, _ = parse(p, "html")
+        assert_valid_parts(parts)
+        full = "\n".join(pt.text for pt in parts)
+        for bad in forbidden:
+            assert bad not in full, f"{name}: glued {bad!r} in {full!r}"
+        pos = -1
+        for tok in expected_tokens:
+            nxt = full.find(tok, pos + 1)
+            assert nxt != -1, f"{name}: missing {tok!r} in {full!r}"
+            pos = nxt
+
+    # Custom element preserves inner paragraph & table locations
+    p_custom = make_html(
+        tmp_path / "custom_loc.html",
+        "<html><body><app-root><p>Total 50</p><table><tr><td>A</td><td>9</td></tr></table></app-root></body></html>",
+    )
+    parts, _ = parse(p_custom, "html")
+    locs = {s.location: parts[0].text[s.start : s.end] for s in parts[0].spans}
+    assert locs["paragraph 1"] == "Total 50"
+    assert locs["table 1, row 1, cell 1"] == "A"
+    assert locs["table 1, row 1, cell 2"] == "9"
+
+
+def test_html_empty_cells_and_colspan_preserve_columns(tmp_path):
+    p = make_html(
+        tmp_path / "empty_cols.html",
+        "<html><body><table>"
+        "<tr><th>Item</th><th>2025</th><th>2026</th></tr>"
+        "<tr><td>Rent</td><td></td><td>500</td></tr>"
+        "<tr><th colspan='2'>Group</th><th>Total</th></tr>"
+        "</table></body></html>",
+    )
+    parts, _ = parse(p, "html")
+    assert_valid_parts(parts)
+    lines = parts[0].text.splitlines()
+    assert lines[0] == "Item | 2025 | 2026"
+    assert lines[1] == "Rent |  | 500"
+    assert lines[2] == "Group |  | Total"
+    by_loc = {s.location: parts[0].text[s.start : s.end] for s in parts[0].spans}
+    assert by_loc["table 1, row 2, cell 1"] == "Rent"
+    assert "table 1, row 2, cell 2" not in by_loc
+    assert by_loc["table 1, row 2, cell 3"] == "500"
+
+
+def test_html_superscript_after_digit_and_strikethrough_warning(tmp_path):
+    p = make_html(
+        tmp_path / "sup_strike.html",
+        "<html><body>"
+        "<p>Amount 1,000<sup>1</sup> and 10<sup>2</sup> and m<sup>2</sup></p>"
+        "<p>Price <del>$100</del> <s>$90</s> $80</p>"
+        "</body></html>",
+    )
+    parts, warnings = parse(p, "html")
+    assert_valid_parts(parts)
+    assert "1,000^1" in parts[0].text
+    assert "10^2" in parts[0].text
+    assert "m2" in parts[0].text
+    assert "1,0001" not in parts[0].text
+    assert "102" not in parts[0].text
+    assert any("struck" in w.lower() or "strike" in w.lower() for w in warnings)
+
+
+def test_html_declared_charset_and_utf8_bom_precedence(tmp_path):
+    raw_1251 = "<html><head><meta charset=windows-1251></head><body><p>Итого 100</p></body></html>".encode("cp1251")
+    p1 = tmp_path / "cp1251.html"
+    p1.write_bytes(raw_1251)
+    parts, warnings = parse(p1, "html")
+    assert_valid_parts(parts)
+    assert parts[0].text == "Итого 100"
+    assert warnings == []
+
+    raw_equiv = (
+        '<html><head><meta http-equiv="Content-Type" content="text/html; charset=windows-1251"></head>'
+        "<body><p>Сумма 200</p></body></html>"
+    ).encode("cp1251")
+    p2 = tmp_path / "equiv.html"
+    p2.write_bytes(raw_equiv)
+    parts2, warnings2 = parse(p2, "html")
+    assert parts2[0].text == "Сумма 200"
+    assert warnings2 == []
+
+    # UTF-8 BOM must win over <meta charset=windows-1251>
+    raw_bom = b"\xef\xbb\xbf" + (
+        "<html><head><meta charset=windows-1251></head><body><p>Итого 300</p></body></html>"
+    ).encode("utf-8")
+    p3 = tmp_path / "bom_wins.html"
+    p3.write_bytes(raw_bom)
+    parts3, warnings3 = parse(p3, "html")
+    assert parts3[0].text == "Итого 300"
+    assert warnings3 == []
+
+
+def test_html_random_nested_property_no_gluing_no_loss(tmp_path):
+    """Property test: random nested HTML tokens come out separated, in order, exactly once."""
+    import random
+    import re
+
+    rng = random.Random(20261230)
+    containers = ["div", "section", "a", "my-card", "app-box", "p", "li", "button", "label"]
+
+    for trial in range(15):
+        tokens: list[str] = []
+
+        def next_tok() -> str:
+            t = f"TOK{len(tokens):04d}"
+            tokens.append(t)
+            return t
+
+        def build(depth: int) -> str:
+            if depth >= 4 or (depth > 0 and rng.random() < 0.35):
+                kind = rng.choice(["block", "select", "table", "br_inline", "link_card"])
+                if kind == "select":
+                    return f"<select><option>{next_tok()}</option><option>{next_tok()}</option></select>"
+                if kind == "table":
+                    return (
+                        f"<table><tr><td><div>{next_tok()}</div><div>{next_tok()}</div></td>"
+                        f"<td>{next_tok()}</td></tr></table>"
+                    )
+                if kind == "br_inline":
+                    return f"<div><span>{next_tok()}</span><br><b>{next_tok()}</b></div>"
+                if kind == "link_card":
+                    return f"<a href='x'><div>{next_tok()}</div><div>{next_tok()}</div></a>"
+                return f"<div>{next_tok()}</div>"
+            tag = rng.choice(containers)
+            if tag == "li":
+                inner = "".join(build(depth + 1) for _ in range(rng.randint(1, 3)))
+                return f"<ul><li>{inner}</li></ul>"
+            inner = "".join(build(depth + 1) for _ in range(rng.randint(2, 3)))
+            return f"<{tag}>{inner}</{tag}>"
+
+        body = "".join(build(0) for _ in range(4))
+        p = make_html(tmp_path / f"rand_{trial}.html", f"<html><body>{body}</body></html>")
+        parts, _ = parse(p, "html")
+        assert_valid_parts(parts)
+        full = "\n".join(pt.text for pt in parts)
+        found = re.findall(r"\bTOK\d{4}\b", full)
+        assert found == tokens, f"trial {trial}: mismatch\nfull={full!r}\nfound={found}\nexpected={tokens}"
+
+
+def test_csv_delimiter_priority_over_decimal_commas_and_empty_cell_slots(tmp_path):
+    # P5: semicolon with decimal commas (no header)
+    p_semi = make_csv(tmp_path / "semi.csv", "x;1,5\ny;2,5\nz;3,5\n")
+    parts, _ = parse(p_semi, "csv")
+    assert_valid_parts(parts)
+    assert parts[0].text == "x | 1,5\ny | 2,5\nz | 3,5"
+
+    # P5: tab with thousands commas (fewer columns than comma!)
+    p_tab = make_csv(tmp_path / "tab.tsv", "1,234\t5,678\n3,456\t7,890\n")
+    parts, _ = parse(p_tab, "csv")
+    assert_valid_parts(parts)
+    assert parts[0].text == "1,234 | 5,678\n3,456 | 7,890"
+
+    # P5: pipe with decimal commas
+    p_pipe = make_csv(tmp_path / "pipe.csv", "Item|1,50|2,50\nRent|3,00|4,00\n")
+    parts, _ = parse(p_pipe, "csv")
+    assert_valid_parts(parts)
+    assert parts[0].text == "Item | 1,50 | 2,50\nRent | 3,00 | 4,00"
+
+    # P2: empty cell keeps column alignment ("Rent |  | 500") with no span for empty cell
+    p_empty = make_csv(tmp_path / "empty.csv", "Item,2025,2026\nRent,,500\n")
+    parts, _ = parse(p_empty, "csv")
+    assert_valid_parts(parts)
+    assert parts[0].text.splitlines() == ["Item | 2025 | 2026", "Rent |  | 500"]
+    by_loc = {s.location: parts[0].text[s.start : s.end] for s in parts[0].spans}
+    assert by_loc["row 2, column 1 (Item)"] == "Rent"
+    assert "row 2, column 2 (2025)" not in by_loc
+    assert by_loc["row 2, column 3 (2026)"] == "500"
+
+
+def test_docx_sdt_tables_equations_symbols_endnotes_numbering_sup_strike_vanish_and_empty_cells(tmp_path):
+    import io
+    import zipfile
+
+    import docx
+    from docx.oxml import parse_xml
+
+    w_ns = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+    w_decl = f'xmlns:w="{w_ns}"'
+
+    d = docx.Document()
+    # P6: Automatic list numbering via style ("List Number")
+    d.add_paragraph("Clause one", style="List Number")
+    d.add_paragraph("Clause two", style="List Number")
+
+    # P3: w:sym + m:oMath + w:bdo + w:dir + w:customXml paragraph
+    p_sym = d.add_paragraph("Area is ")
+    p_sym._p.append(parse_xml(f'<w:r {w_decl}><w:sym w:font="Symbol" w:char="F0B3"/></w:r>'))
+    p_sym.add_run(" 5")
+
+    p_math = d.add_paragraph("Formula: ")
+    p_math._p.append(
+        parse_xml(
+            '<m:oMath xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math">'
+            "<m:r><m:t>x=42</m:t></m:r></m:oMath>"
+        )
+    )
+
+    p_bdo = d.add_paragraph("Dir: ")
+    p_bdo._p.append(parse_xml(f'<w:bdo {w_decl} w:val="ltr"><w:r><w:t>BDO_OK</w:t></w:r></w:bdo>'))
+    p_bdo._p.append(parse_xml(f'<w:dir {w_decl} w:val="ltr"><w:r><w:t> DIR_OK</w:t></w:r></w:dir>'))
+
+    d.element.body.append(
+        parse_xml(
+            f'<w:customXml {w_decl} w:element="clause">'
+            f"<w:p><w:r><w:t>CUSTOM_XML_TEXT</w:t></w:r></w:p></w:customXml>"
+        )
+    )
+    d.element.body.append(
+        parse_xml(
+            f'<w:altChunk {w_decl} '
+            f'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" r:id="rId99"/>'
+        )
+    )
+
+    # P4: superscript after digit vs after letter
+    p_sup = d.add_paragraph("Value 1,000")
+    r_sup = p_sup.add_run("1")
+    r_sup.font.superscript = True
+    p_sup.add_run(" and m")
+    r_sup2 = p_sup.add_run("2")
+    r_sup2.font.superscript = True
+
+    # P7: struck-through and hidden text
+    p_sv = d.add_paragraph("Price ")
+    r_strike = p_sv.add_run("$100")
+    r_strike.font.strike = True
+    p_sv.add_run(" ")
+    r_vanish = p_sv.add_run("SECRET_VANISH")
+    r_vanish.font.hidden = True
+    p_sv.add_run("$80")
+
+    # P2 & P3: table with empty cell, gridSpan=2, w:sdt-wrapped row AND w:sdt-wrapped cell
+    tbl = d.add_table(rows=4, cols=3)
+    for c_i, txt in enumerate(["Item", "2025", "2026"]):
+        tbl.cell(0, c_i).text = txt
+    tbl.cell(1, 0).text = "Rent"
+    tbl.cell(1, 1).text = ""
+    tbl.cell(1, 2).text = "500"
+    tbl.cell(2, 0).text = "SDT_ROW"
+    tbl.cell(2, 1).text = "SDT_CELL"
+    tbl.cell(2, 2).text = "AFTER_SDT_CELL"
+    tbl.cell(3, 0).text = "MergedHead"
+    tbl.cell(3, 2).text = "TailCol"
+    # Make row 3 cell 0 have gridSpan=2 and remove cell 1
+    tr3 = tbl._tbl.tr_lst[3]
+    tc3_0, tc3_1 = tr3.tc_lst[0], tr3.tc_lst[1]
+    tc3_0.get_or_add_tcPr().append(parse_xml(f'<w:gridSpan {w_decl} w:val="2"/>'))
+    tr3.remove(tc3_1)
+
+    # Wrap row 2 cell 1 in w:sdt, AND wrap row 2 itself in w:sdt
+    tr2 = tbl._tbl.tr_lst[2]
+    tc2_1 = tr2.tc_lst[1]
+    sdt_tc = parse_xml(f"<w:sdt {w_decl}><w:sdtContent/></w:sdt>")
+    tc2_1.addprevious(sdt_tc)
+    sdt_tc[0].append(tc2_1)
+    sdt_tr = parse_xml(f"<w:sdt {w_decl}><w:sdtContent/></w:sdt>")
+    tr2.addprevious(sdt_tr)
+    sdt_tr[0].append(tr2)
+
+    raw_buf = io.BytesIO()
+    d.save(raw_buf)
+    raw_buf.seek(0)
+
+    # Inject word/endnotes.xml and relationship
+    endnotes_xml = (
+        f'<?xml version="1.0" encoding="UTF-8"?>'
+        f'<w:endnotes {w_decl}>'
+        f'<w:endnote w:type="separator" w:id="-1"><w:p><w:r><w:t>---</w:t></w:r></w:p></w:endnote>'
+        f'<w:endnote w:id="1"><w:p><w:r><w:t>Endnote legal caveat</w:t></w:r></w:p></w:endnote>'
+        f"</w:endnotes>"
+    ).encode("utf-8")
+
+    out_path = tmp_path / "full_docx.docx"
+    with zipfile.ZipFile(raw_buf, "r") as zin, zipfile.ZipFile(out_path, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+        for item in zin.infolist():
+            data = zin.read(item.filename)
+            if item.filename == "word/_rels/document.xml.rels":
+                data = data.replace(
+                    b"</Relationships>",
+                    b'<Relationship Id="rIdEndnotes" '
+                    b'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/endnotes" '
+                    b'Target="endnotes.xml"/></Relationships>',
+                )
+            elif item.filename == "[Content_Types].xml":
+                data = data.replace(
+                    b"</Types>",
+                    b'<Override PartName="/word/endnotes.xml" '
+                    b'ContentType="application/vnd.openxmlformats-officedocument.'
+                    b'wordprocessingml.endnotes+xml"/></Types>',
+                )
+            zout.writestr(item, data)
+        zout.writestr("word/endnotes.xml", endnotes_xml)
+
+    parts, warnings = parse(out_path, "docx")
+    assert_valid_parts(parts)
+    full = "\n".join(pt.text for pt in parts)
+    by_loc = {s.location: parts[0].text[s.start : s.end] for s in parts[0].spans}
+
+    # P3: equations, bdo, dir, customXml, sdt row/cell, endnotes all present
+    assert "Formula: x=42" in full
+    assert "BDO_OK" in full and "DIR_OK" in full
+    assert "CUSTOM_XML_TEXT" in full
+    assert "SDT_ROW | SDT_CELL | AFTER_SDT_CELL" in full
+    assert by_loc["table 1, row 3, cell 2"] == "SDT_CELL"
+    assert by_loc["table 1, row 3, cell 3"] == "AFTER_SDT_CELL"
+    assert any("endnote" in loc and val == "Endnote legal caveat" for loc, val in by_loc.items())
+
+    # P2: empty cell slot & gridSpan=2 alignment
+    assert "Rent |  | 500" in full
+    assert "MergedHead |  | TailCol" in full
+
+    # P4: superscript after digit gets '^'
+    assert "1,000^1" in full
+    assert "1,0001" not in full
+    assert "m2" in full
+
+    # P7: hidden text skipped, struck-through warned
+    assert "SECRET_VANISH" not in full
+    assert "$80" in full
+
+    # Warnings cover numbering (P6), symbol (P3), altChunk (P3), vanish (P7), strike (P7)
+    joined_w = " | ".join(warnings).lower()
+    assert "number" in joined_w
+    assert "symbol" in joined_w or "w:sym" in joined_w
+    assert "altchunk" in joined_w
+    assert "hidden" in joined_w or "vanish" in joined_w
+    assert "struck" in joined_w or "strike" in joined_w
+
+
+def test_xlsx_empty_cells_comments_charts_textboxes_durations_big_ints_and_dtd_bin(tmp_path):
+    import datetime as dt
+    import zipfile
+
+    import openpyxl
+    from openpyxl.chart import BarChart, Reference
+    from openpyxl.comments import Comment
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Report"
+    ws["A1"] = "Item"
+    ws["B1"] = "2025"
+    ws["C1"] = "2026"
+    ws["A2"] = "Rent"
+    ws["C2"] = 500  # B2 is empty -> must produce "Rent |  | 500"
+    ws["A3"] = "Far"
+    ws["AZ3"] = "End"  # gap > 20 columns -> capped padding
+    ws["A4"] = dt.timedelta(hours=36)
+    ws["A4"].number_format = "[h]:mm"
+    ws["B4"] = dt.timedelta(hours=36, minutes=5, seconds=12)
+    ws["B4"].number_format = "[h]:mm:ss"
+    ws["C4"] = 12345678901234567  # 17 digits stored by openpyxl as 1.234567890123457e+16
+    ws["A1"].comment = Comment("excludes tax", "author")
+
+    chart = BarChart()
+    chart.add_data(Reference(ws, min_col=3, min_row=1, max_row=2))
+    ws.add_chart(chart, "E5")
+
+    p = tmp_path / "extra.xlsx"
+    wb.save(p)
+
+    # Also inject a drawing text box (<xdr:sp><xdr:txBody>...) into xl/drawings/drawing1.xml
+    p2 = tmp_path / "extra_tb.xlsx"
+    tb_xml = (
+        b'<xdr:twoCellAnchor xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing">'
+        b"<xdr:sp><xdr:txBody><a:p xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\">"
+        b"<a:r><a:t>BOX_TEXT</a:t></a:r></a:p></xdr:txBody></xdr:sp></xdr:twoCellAnchor>"
+    )
+    with zipfile.ZipFile(p, "r") as zin, zipfile.ZipFile(p2, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+        for item in zin.infolist():
+            data = zin.read(item.filename)
+            if item.filename == "xl/drawings/drawing1.xml":
+                data = data.replace(b"</xdr:wsDr>", tb_xml + b"</xdr:wsDr>").replace(
+                    b"</wsDr>", tb_xml + b"</wsDr>"
+                )
+            zout.writestr(item, data)
+
+    parts, warnings = parse(p2, "xlsx")
+    assert_valid_parts(parts)
+    lines = parts[0].text.splitlines()
+    assert lines[0] == "Item | 2025 | 2026"
+    assert lines[1] == "Rent |  | 500"
+    assert lines[2] == "Far |  | End"
+    by_loc = {s.location: parts[0].text[s.start : s.end] for s in parts[0].spans}
+    assert by_loc["A4"] == "36:00"
+    assert by_loc["B4"] == "36:05:12"
+    assert by_loc["C4"] == "12345678901234570"
+
+    joined_w = " | ".join(warnings).lower()
+    assert "comment" in joined_w
+    assert "chart" in joined_w
+    assert "text box" in joined_w
+
+    # P10: DTD inside a non-.xml member (e.g. sheet1.bin) is also refused
+    p_dtd = tmp_path / "dtd_bin.xlsx"
+    with zipfile.ZipFile(p, "r") as zin, zipfile.ZipFile(p_dtd, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+        for item in zin.infolist():
+            zout.writestr(item, zin.read(item.filename))
+        zout.writestr("xl/worksheets/sheet1.bin", XXE_XML)
+    with pytest.raises(DocumentError, match="DTD|entity"):
+        parse(p_dtd, "xlsx")
+
+
+def test_pptx_charts_hidden_slide_odd_shape_linebreaks_empty_cells_smartart_and_altcontent(tmp_path):
+    from lxml import etree
+    from pptx import Presentation
+    from pptx.chart.data import CategoryChartData
+    from pptx.enum.chart import XL_CHART_TYPE
+    from pptx.util import Inches
+
+    prs = Presentation()
+    s1 = prs.slides.add_slide(prs.slide_layouts[5])
+    s1.shapes.title.text = "Sales\x0bOverview"  # P11: vertical tab line break
+
+    # P8: Chart with categories and series
+    cd = CategoryChartData()
+    cd.categories = ["Q1", "Q2"]
+    cd.add_series("Rev", (10, 20))
+    chart_shape = s1.shapes.add_chart(XL_CHART_TYPE.COLUMN_CLUSTERED, Inches(1), Inches(1), Inches(4), Inches(3), cd)
+    chart_shape.chart.has_title = True
+    chart_shape.chart.chart_title.text_frame.text = "Quarterly Rev"
+
+    # P2: Table with empty middle cell
+    tbl = s1.shapes.add_table(2, 3, Inches(1), Inches(4.5), Inches(6), Inches(1.2)).table
+    tbl.cell(0, 0).text = "Item"
+    tbl.cell(0, 1).text = "2025"
+    tbl.cell(0, 2).text = "2026"
+    tbl.cell(1, 0).text = "Rent"
+    tbl.cell(1, 1).text = ""
+    tbl.cell(1, 2).text = "500"
+
+    # P9: Odd <p:sp> with neither geometry nor txBox="1" (triggers NotImplementedError on shape.shape_type)
+    p_ns = "http://schemas.openxmlformats.org/presentationml/2006/main"
+    a_ns = "http://schemas.openxmlformats.org/drawingml/2006/main"
+    mc_ns = "http://schemas.openxmlformats.org/markup-compatibility/2006"
+    odd_sp = etree.fromstring(
+        f'<p:sp xmlns:p="{p_ns}" xmlns:a="{a_ns}">'
+        f'<p:nvSpPr><p:cNvPr id="99" name="Odd"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>'
+        f"<p:spPr/>"
+        f"<p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>ODD_SHAPE_OK</a:t></a:r></a:p></p:txBody>"
+        f"</p:sp>"
+    )
+    s1.shapes._spTree.append(odd_sp)
+
+    # P8: SmartArt / generic graphicFrame (neither table nor chart)
+    smartart_gf = etree.fromstring(
+        f'<p:graphicFrame xmlns:p="{p_ns}" xmlns:a="{a_ns}">'
+        f'<p:nvGraphicFramePr><p:cNvPr id="100" name="Diagram"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr>'
+        f'<p:xfrm><a:off x="0" y="0"/><a:ext cx="1000" cy="1000"/></p:xfrm>'
+        f'<a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/diagram"/></a:graphic>'
+        f"</p:graphicFrame>"
+    )
+    s1.shapes._spTree.append(smartart_gf)
+
+    # P8: mc:AlternateContent shape on slide
+    alt_el = etree.fromstring(
+        f'<mc:AlternateContent xmlns:mc="{mc_ns}" xmlns:p="{p_ns}" xmlns:a="{a_ns}">'
+        f'<mc:Choice Requires="p14"><p:sp><p:nvSpPr><p:cNvPr id="101" name="Alt"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>'
+        f"<p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:t>ALT_CONTENT_TEXT</a:t></a:r></a:p></p:txBody></p:sp></mc:Choice>"
+        f"</mc:AlternateContent>"
+    )
+    s1.shapes._spTree.append(alt_el)
+
+    # P8: Hidden slide
+    s1._element.set("show", "0")
+
+    p = tmp_path / "adv.pptx"
+    prs.save(p)
+
+    parts, warnings = parse(p, "pptx")
+    assert_valid_parts(parts)
+    text = parts[0].text
+    assert "\x0b" not in text
+    assert "Sales\nOverview" in text
+    assert "Quarterly Rev" in text
+    assert "Q1" in text and "Q2" in text and "Rev" in text and "10" in text and "20" in text
+    assert "Rent |  | 500" in text
+    assert "ODD_SHAPE_OK" in text
+    assert "ALT_CONTENT_TEXT" in text
+
+    joined_w = " | ".join(warnings).lower()
+    assert "hidden" in joined_w and "slide 1" in joined_w
+    assert "graphic" in joined_w or "smartart" in joined_w
+
+
+def test_docx_and_pptx_xml_text_coverage_property(tmp_path):
+    """Every text token in DOCX/PPTX XML is either returned in part.text or accounted for by a warning."""
+    import zipfile
+
+    from lxml import etree
+
+    # DOCX coverage across body, tables, sdt, customXml, bdo, math, headers/footers, footnotes, endnotes
+    p_docx = make_docx_rich(tmp_path / "cov.docx")
+    parts, warnings = parse(p_docx, "docx")
+    full_docx = "\n".join(pt.text for pt in parts)
+    w_ns = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+    t_tag = f"{{{w_ns}}}t"
+    del_tag = f"{{{w_ns}}}del"
+    txbx_tag = f"{{{w_ns}}}txbxContent"
+
+    with zipfile.ZipFile(p_docx, "r") as zf:
+        for name in zf.namelist():
+            if not (name.startswith("word/") and name.endswith(".xml")):
+                continue
+            if name in ("word/styles.xml", "word/settings.xml", "word/fontTable.xml", "word/numbering.xml"):
+                continue
+            if name == "word/comments.xml":
+                assert any("comment" in w.lower() for w in warnings)
+                continue
+            root = etree.fromstring(zf.read(name))
+            for t_el in root.iter(t_tag):
+                txt = (t_el.text or "").strip()
+                if not txt or txt == "---":
+                    continue
+                ancestors = {a.tag for a in t_el.iterancestors()}
+                if del_tag in ancestors:
+                    assert txt not in full_docx
+                elif txbx_tag in ancestors:
+                    assert any("text box" in w.lower() for w in warnings)
+                else:
+                    assert txt in full_docx, f"DOCX XML text {txt!r} from {name} lost without warning"
+
+    # PPTX coverage across slides, groups, tables, charts, notes
+    p_pptx = make_pptx_rich(tmp_path / "cov.pptx")
+    parts, warnings = parse(p_pptx, "pptx")
+    full_pptx = "\n".join(pt.text for pt in parts)
+    a_t_tag = "{http://schemas.openxmlformats.org/drawingml/2006/main}t"
+    with zipfile.ZipFile(p_pptx, "r") as zf:
+        for name in zf.namelist():
+            if not (
+                (name.startswith("ppt/slides/slide") or name.startswith("ppt/notesSlides/notesSlide"))
+                and name.endswith(".xml")
+            ):
+                continue
+            root = etree.fromstring(zf.read(name))
+            for t_el in root.iter(a_t_tag):
+                txt = (t_el.text or "").strip()
+                if not txt or txt.isdigit():
+                    continue
+                assert txt in full_pptx, f"PPTX XML text {txt!r} from {name} lost without warning"
+
+
+@pytest.mark.parametrize(
+    ("html", "expected"),
+    [
+        ("<table><tr><td><p>100</p><p>200</p></td><td>300</td></tr></table>", "100 200 300"),
+        ("<a href=x><div>Pump</div><div>450</div></a><a href=y><h3>Fan</h3><span>90</span></a>", "Pump 450 Fan 90"),
+        ("<span>1<div>2</div>3</span><b><p>4</p><p>5</p></b>", "1 2 3 4 5"),
+        ("<h2><div>1</div><div>2</div></h2>", "1 2"),
+        ("<x-app><p>1</p><p>2</p><table><tr><td>3</td><td>4</td></tr></table></x-app>", "1 2 3 4"),
+        ("<dl><div><dt>Price</dt><dd>5<br>6</dd></div><dt>Tax</dt><dd>7</dd></dl>", "Price 5 6 Tax 7"),
+        (
+            "<table><tr><td>1<table><caption>2</caption><tr><td>3</td></tr></table>4</td><td>5</td></tr></table>",
+            "1 2 3 4 5",
+        ),
+        ("<ul><li>1<li>2<ul><li>3</ul></ul><p>4<p>5", "1 2 3 4 5"),
+        ("<p>1<b>2</b>3<wbr>4<!-- 9 -->5</p>", "12345"),
+        # Touching inline elements get a space when both touching chars are alphanumeric and at least one is a digit
+        ("<p><span>Total</span><span>100</span></p>", "Total 100"),
+        ("<p><span>100</span><span>200</span></p>", "100 200"),
+        ("<p>1<b>2</b><i>3</i><wbr>4<!-- 9 -->5</p>", "12 345"),
+        ("<p>H<nobr>2</nobr>O and un<b>believ</b>able</p>", "H2O and unbelievable"),
+        ("<p>1&nbsp;2&#32;3&#x3000;4&ampx</p><pre>5\t6\n7</pre>", "1 2 3 4&x 5 6 7"),
+        ("<select><option>1<option>2</select><button>3</button> <label>4</label>", "1 2 3 4"),
+        # Irregular tables
+        ("<table><form><tr><td>1</td><td>2</td></tr></form></table>", "1 2"),
+        ("<table><tr><form><td>1</td><td>2</td></form></tr></table>", "1 2"),
+        ("<table><tbody><x-row><td>1</td><td>2</td></x-row></tbody></table>", "1 2"),
+        ("<table><td>1</td><td>2</td></table>", "1 2"),
+        ("<table><div>1</div><tr><td>2</td></tr></table>", "1 2"),
+        # Content after </html> and multiple bodies
+        ("<html><body><p>1</p></body></html><p>2</p>", "1 2"),
+        ("<html><body><p>1</p></body></html><html><body><p>2</p></body></html>", "1 2"),
+        # Inline layout styles, stray </p>, closed vs open <dialog>
+        ('<div style="display:flex"><span>100</span><span>200</span></div>', "100 200"),
+        ('<span style="display: block">1</span><span style="display: block">2</span>', "1 2"),
+        ('<span style="position:absolute">100</span>200', "100 200"),
+        ("100</p>200", "100 200"),
+        ("<dialog>Hidden</dialog><dialog open>Shown</dialog>", "Shown"),
+    ],
+)
+def test_html_browser_expected_words(tmp_path, html, expected):
+    p = make_html(tmp_path / "page.html", html)
+    parts, _ = parse(p, "html")
+    assert_valid_parts(parts)
+    got = " ".join(part.text for part in parts).replace(" | ", " ").split()
+    assert got == expected.split()
+
+
+@pytest.mark.parametrize(
+    ("charset", "codec", "text"),
+    [
+        ("iso-8859-1", "cp1252", "100\u20ac it\u2019s"),
+        ("latin1", "cp1252", "Price \u20ac100"),
+        ("gb2312", "gbk", "\u4ef7\u683c\u9555"),
+        ("shift_jis", "cp932", "\u2460\u4fa1\u683c"),
+        ("euc-kr", "cp949", "\ub620\uac00\uaca9"),
+        ("utf-16", "utf-8", "caf\u00e9"),
+    ],
+)
+def test_html_browser_charset_aliases(tmp_path, charset, codec, text):
+    html = f'<html><head><meta charset="{charset}"></head><body><p>{text}</p></body></html>'
+    p = tmp_path / "charset.html"
+    p.write_bytes(html.encode(codec))
+    parts, _ = parse(p, "html")
+    assert_valid_parts(parts)
+    assert parts[0].text == text
+
+
+def test_html_charset_comment_utf7_invalid_utf8_and_rowspan(tmp_path):
+    # Charset inside HTML comment must be ignored
+    p_cm = tmp_path / "comment_charset.html"
+    p_cm.write_bytes('<!-- <meta charset="windows-1251"> --><p>Tiếng Việt</p>'.encode("utf-8"))
+    parts, warnings = parse(p_cm, "html")
+    assert parts[0].text == "Tiếng Việt"
+    assert warnings == []
+
+    # Non-browser charset utf-7 must not be executed as UTF-7
+    p_u7 = tmp_path / "utf7.html"
+    p_u7.write_bytes(b'<meta charset="utf-7"><p>+ADw-x</p>')
+    parts, _ = parse(p_u7, "html")
+    assert parts[0].text == "+ADw-x"
+
+    # R4: One invalid byte in UTF-8 page replaces only the bad byte (does not turn Vietnamese into cp1252)
+    p_bad = tmp_path / "bad_utf8.html"
+    p_bad.write_bytes("<html><body><p>Tiếng Việt ".encode("utf-8") + b"\xff" + b"</p></body></html>")
+    parts, warnings = parse(p_bad, "html")
+    assert "Tiếng Việt" in parts[0].text
+    assert "Tiáº¿ng" not in parts[0].text
+    assert any("invalid" in w.lower() for w in warnings)
+
+    # R5: HTML rowspan preserves column alignment on subsequent rows
+    p_rs = make_html(
+        tmp_path / "rowspan.html",
+        "<table>"
+        "<tr><th>Item</th><th>2025</th><th>2026</th></tr>"
+        "<tr><td rowspan='2'>Rent</td><td>1</td><td>2</td></tr>"
+        "<tr><td>3</td><td>4</td></tr>"
+        "</table>",
+    )
+    parts, _ = parse(p_rs, "html")
+    assert_valid_parts(parts)
+    assert parts[0].text.splitlines() == ["Item | 2025 | 2026", "Rent | 1 | 2", " | 3 | 4"]
+
+
+@pytest.mark.parametrize(
+    "html",
+    [
+        "<p>" + "1<sup>2</sup>" * 50_000 + "</p>",
+        "<b>" * 200 + "<div>x</div>" + "<i>a</i>" * 25_000,
+    ],
+    ids=["superscripts", "nested inline tags"],
+)
+def test_html_linear_time_on_1mb_sup_and_nested_inline(tmp_path, html):
+    import time
+
+    p = make_html(tmp_path / "linear.html", html)
+    start = time.process_time()
+    parts, _ = parse(p, "html")
+    elapsed = time.process_time() - start
+    assert_valid_parts(parts)
+    assert elapsed < 2.0
+
+
+def test_csv_title_row_above_table_does_not_disqualify_semicolon_or_tab(tmp_path):
+    # R2: Title line above a semicolon table with decimal commas
+    p1 = make_csv(tmp_path / "titled.csv", "Report\n\nitem;q1;q2\na;1,5;2,5\nb;3,5;4,5\n")
+    parts, _ = parse(p1, "csv")
+    assert_valid_parts(parts)
+    lines = parts[0].text.splitlines()
+    assert lines[0] == "Report"
+    assert lines[1] == "item | q1 | q2"
+    assert lines[2] == "a | 1,5 | 2,5"
+    assert lines[3] == "b | 3,5 | 4,5"
+
+    # Comma CSV with quoted semicolons must still choose comma (not split inside quotes)
+    p3 = make_csv(tmp_path / "quoted_semi.csv", 'name,note\nx,"a;b"\ny,"c;d"\n')
+    parts3, _ = parse(p3, "csv")
+    assert parts3[0].text.splitlines() == ["name | note", "x | a;b", "y | c;d"]
+
+    # Short title row containing the delimiter ("Bericht;") + decimal commas must choose semicolon
+    p4 = make_csv(tmp_path / "bericht.csv", "Bericht;\nPos;2024;2023\na;1,5;2,5\nb;3,5;4,5\n")
+    parts4, _ = parse(p4, "csv")
+    assert parts4[0].text.splitlines() == ["Bericht", "Pos | 2024 | 2023", "a | 1,5 | 2,5", "b | 3,5 | 4,5"]
+
+    # Comma CSV with semicolon inside an unquoted label on one row must still choose comma
+    p5 = make_csv(tmp_path / "label_semi.csv", "Pos,2020,2021\nA; B,1.5,2.5\nRent,3,4\nTotal,5,6\n")
+    parts5, _ = parse(p5, "csv")
+    assert parts5[0].text.splitlines() == ["Pos | 2020 | 2021", "A; B | 1.5 | 2.5", "Rent | 3 | 4", "Total | 5 | 6"]
+
+
+def test_docx_math_structure_gridbefore_ptab_sym_ruby_fnref_and_multirun_sup(tmp_path):
+    import docx
+    from docx.oxml import parse_xml
+
+    w_ns = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+    m_ns = "http://schemas.openxmlformats.org/officeDocument/2006/math"
+    w_decl = f'xmlns:w="{w_ns}"'
+    m_decl = f'xmlns:m="{m_ns}"'
+
+    d = docx.Document()
+
+    # R1: OMML fraction 10/25 followed by 3^2 must not glue into "102532"
+    p_eq = d.add_paragraph("Calc: ")
+    p_eq._p.append(
+        parse_xml(
+            f"<m:oMath {m_decl}>"
+            "<m:f><m:num><m:r><m:t>10</m:t></m:r></m:num><m:den><m:r><m:t>25</m:t></m:r></m:den></m:f>"
+            "<m:sSup><m:e><m:r><m:t>3</m:t></m:r></m:e><m:sup><m:r><m:t>2</m:t></m:r></m:sup></m:sSup>"
+            "</m:oMath>"
+        )
+    )
+
+    # R6: w:ptab and w:sym between digits must not glue
+    p_ptab = d.add_paragraph("12")
+    p_ptab._p.append(
+        parse_xml(f'<w:r {w_decl}><w:ptab w:relativeTo="margin" w:alignment="right" w:leader="none"/></w:r>')
+    )
+    p_ptab.add_run("34")
+
+    p_sym = d.add_paragraph("56")
+    p_sym._p.append(parse_xml(f'<w:r {w_decl}><w:sym w:font="Symbol" w:char="F0B3"/></w:r>'))
+    p_sym.add_run("78")
+
+    # R7: w:ruby, w:footnoteReference between digits, and 2-run superscript ("1,000^12", not "1,000^1^2")
+    p_ruby = d.add_paragraph("Ruby: ")
+    p_ruby._p.append(
+        parse_xml(
+            f"<w:r {w_decl}><w:ruby>"
+            "<w:rt><w:r><w:t>にほん</w:t></w:r></w:rt>"
+            "<w:rubyBase><w:r><w:t>日本</w:t></w:r></w:rubyBase>"
+            "</w:ruby></w:r>"
+        )
+    )
+
+    p_fn = d.add_paragraph("100")
+    p_fn._p.append(parse_xml(f'<w:r {w_decl}><w:footnoteReference w:id="1"/></w:r>'))
+    p_fn.add_run("200")
+
+    p_sup2 = d.add_paragraph("1,000")
+    r1 = p_sup2.add_run("1")
+    r1.font.superscript = True
+    r2 = p_sup2.add_run("2")
+    r2.font.superscript = True
+
+    # R5: w:gridBefore leaves empty leading column slot
+    tbl = d.add_table(rows=2, cols=3)
+    tbl.cell(0, 0).text = "Item"
+    tbl.cell(0, 1).text = "2025"
+    tbl.cell(0, 2).text = "2026"
+    tbl.cell(1, 1).text = "3"
+    tbl.cell(1, 2).text = "4"
+    tr1 = tbl._tbl.tr_lst[1]
+    tr1.remove(tr1.tc_lst[0])
+    tr1.get_or_add_trPr().append(parse_xml(f'<w:gridBefore {w_decl} w:val="1"/>'))
+
+    p = tmp_path / "docx_r1_r7.docx"
+    d.save(p)
+
+    parts, warnings = parse(p, "docx")
+    assert_valid_parts(parts)
+    full = "\n".join(pt.text for pt in parts)
+
+    assert "10/25 3^2" in full and "102532" not in full
+    assert "12\t34" in full and "1234" not in full
+    assert "56 78" in full and "5678" not in full
+    assert "日本" in full
+    assert "100 200" in full and "100200" not in full
+    assert "1,000^12" in full and "1,000^1^2" not in full
+    assert " | 3 | 4" in full
+    assert any("symbol" in w.lower() for w in warnings)
+
+
+def test_xlsx_literal_17_digit_int_and_docx_linear_time_superscripts(tmp_path):
+    import time
+    import zipfile
+
+    import docx
+    import openpyxl
+
+    # Literal <v>12345678901234567</v> in XLSX XML preserves every digit verbatim
+    p_raw = tmp_path / "raw_int.xlsx"
+    wb = openpyxl.Workbook()
+    wb.active["A1"] = 1
+    wb.save(p_raw)
+    p_big = tmp_path / "big_int.xlsx"
+    with zipfile.ZipFile(p_raw) as zin, zipfile.ZipFile(p_big, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+        for item in zin.infolist():
+            data = zin.read(item.filename)
+            if item.filename == "xl/worksheets/sheet1.xml":
+                data = data.replace(b"<v>1</v>", b"<v>12345678901234567</v>")
+            zout.writestr(item, data)
+    parts, _ = parse(p_big, "xlsx")
+    assert_valid_parts(parts)
+    assert parts[0].text == "12345678901234567"
+
+    # Linear time on 20,000 superscript runs in one DOCX paragraph
+    p_doc = tmp_path / "many_sup.docx"
+    d = docx.Document()
+    d.save(p_doc)
+    w_ns = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+    sup_runs = (
+        '<w:r><w:t>1</w:t></w:r>'
+        '<w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>2</w:t></w:r>'
+    ) * 20_000
+    doc_xml = f'<w:document xmlns:w="{w_ns}"><w:body><w:p>{sup_runs}</w:p></w:body></w:document>'.encode()
+    p_many = tmp_path / "many_sup2.docx"
+    with zipfile.ZipFile(p_doc) as zin, zipfile.ZipFile(p_many, "w", compression=zipfile.ZIP_STORED) as zout:
+        for item in zin.infolist():
+            zout.writestr(item.filename, doc_xml if item.filename == "word/document.xml" else zin.read(item.filename))
+    t0 = time.process_time()
+    parts, _ = parse(p_many, "docx")
+    elapsed = time.process_time() - t0
+    assert_valid_parts(parts)
+    assert elapsed < 2.0
+    assert parts[0].text.startswith("1^2 1^2")
+
+
+def test_pptx_alternate_content_preserves_order_and_inside_groups(tmp_path):
+    from lxml import etree
+    from pptx import Presentation
+    from pptx.util import Inches
+
+    mc_ns = "http://schemas.openxmlformats.org/markup-compatibility/2006"
+    prs = Presentation()
+    s = prs.slides.add_slide(prs.slide_layouts[6])
+    tb1 = s.shapes.add_textbox(Inches(1), Inches(1), Inches(2), Inches(1))
+    tb1.text_frame.text = "FIRST_ALT"
+    tb2 = s.shapes.add_textbox(Inches(1), Inches(2), Inches(2), Inches(1))
+    tb2.text_frame.text = "SECOND_NORMAL"
+    grp = s.shapes.add_group_shape()
+    gtb = grp.shapes.add_textbox(Inches(1), Inches(3), Inches(2), Inches(1))
+    gtb.text_frame.text = "THIRD_GROUPED_ALT"
+
+    # Wrap tb1 (slide-level) and gtb (inside group) in mc:AlternateContent
+    for shape in (tb1, gtb):
+        el = shape._element
+        parent = el.getparent()
+        alt = etree.fromstring(
+            f'<mc:AlternateContent xmlns:mc="{mc_ns}">'
+            '<mc:Choice Requires="a14"/><mc:Fallback/></mc:AlternateContent>'
+        )
+        parent.replace(el, alt)
+        alt[0].append(el)
+
+    p = tmp_path / "alt_order.pptx"
+    prs.save(p)
+    parts, _ = parse(p, "pptx")
+    assert_valid_parts(parts)
+    assert parts[0].text.splitlines() == ["FIRST_ALT", "SECOND_NORMAL", "THIRD_GROUPED_ALT"]
+
+
+def test_docx_equation_borders_grouping_parens_and_post_superscript_digits(tmp_path):
+    import docx
+    from docx.oxml import parse_xml
+
+    m_ns = "http://schemas.openxmlformats.org/officeDocument/2006/math"
+    m_decl = f'xmlns:m="{m_ns}"'
+
+    d = docx.Document()
+
+    # S8: run "10" + m:oMath fraction 2/3 + run "5" => "10 2/3 5"
+    p1 = d.add_paragraph("10")
+    p1._p.append(
+        parse_xml(
+            f"<m:oMath {m_decl}><m:f>"
+            "<m:num><m:r><m:t>2</m:t></m:r></m:num>"
+            "<m:den><m:r><m:t>3</m:t></m:r></m:den>"
+            "</m:f></m:oMath>"
+        )
+    )
+    p1.add_run("5")
+
+    # S8: m:sSup 10^6 followed by run "5" => "10^6 5"
+    p2 = d.add_paragraph()
+    p2._p.append(
+        parse_xml(
+            f"<m:oMath {m_decl}><m:sSup>"
+            "<m:e><m:r><m:t>10</m:t></m:r></m:e>"
+            "<m:sup><m:r><m:t>6</m:t></m:r></m:sup>"
+            "</m:sSup></m:oMath>"
+        )
+    )
+    p2.add_run("5")
+
+    # S8: run "10" + m:acc over 8 + run "5" => "10 8 5"
+    p3 = d.add_paragraph("10")
+    p3._p.append(parse_xml(f"<m:oMath {m_decl}><m:acc><m:e><m:r><m:t>8</m:t></m:r></m:e></m:acc></m:oMath>"))
+    p3.add_run("5")
+
+    # S8: run "10" + superscript run "6" + run "5" => "10^6 5"
+    p4 = d.add_paragraph("10")
+    r_sup = p4.add_run("6")
+    r_sup.font.superscript = True
+    p4.add_run("5")
+
+    # S9: compound fractions & superscripts get grouping parentheses
+    p5 = d.add_paragraph()
+    p5._p.append(
+        parse_xml(
+            f"<m:oMath {m_decl}><m:f>"
+            "<m:num><m:r><m:t>a+b</m:t></m:r></m:num>"
+            "<m:den><m:r><m:t>c+d</m:t></m:r></m:den>"
+            "</m:f></m:oMath>"
+        )
+    )
+    p6 = d.add_paragraph()
+    p6._p.append(
+        parse_xml(
+            f"<m:oMath {m_decl}><m:f>"
+            "<m:num><m:r><m:t>1</m:t></m:r><m:f>"
+            "<m:num><m:r><m:t>2</m:t></m:r></m:num><m:den><m:r><m:t>3</m:t></m:r></m:den>"
+            "</m:f></m:num>"
+            "<m:den><m:r><m:t>4</m:t></m:r></m:den>"
+            "</m:f></m:oMath>"
+        )
+    )
+    p7 = d.add_paragraph()
+    p7._p.append(
+        parse_xml(
+            f"<m:oMath {m_decl}><m:sSup>"
+            "<m:e><m:r><m:t>2</m:t></m:r></m:e>"
+            "<m:sup><m:r><m:t>n+1</m:t></m:r></m:sup>"
+            "</m:sSup></m:oMath>"
+        )
+    )
+
+    p = tmp_path / "docx_s8_s9.docx"
+    d.save(p)
+    parts, _ = parse(p, "docx")
+    assert_valid_parts(parts)
+    lines = parts[0].text.splitlines()
+    assert lines == ["10 2/3 5", "10^6 5", "10 8 5", "10^6 5", "(a+b)/(c+d)", "(1 2/3)/4", "2^(n+1)"]
+
+
+def test_html_vertical_align_super_and_post_superscript_digits(tmp_path):
+    p = make_html(
+        tmp_path / "s7_s8.html",
+        "<html><body>"
+        '<p>10<span style="vertical-align:super">2</span></p>'
+        "<p>10<sup>6</sup>5</p>"
+        '<p>10<span style="vertical-align: super">6</span>5</p>'
+        "<p>10<sup>6</sup><span>5</span></p>"
+        "<p>10<sup>6</sup>.</p>"
+        "</body></html>",
+    )
+    parts, _ = parse(p, "html")
+    assert_valid_parts(parts)
+    assert parts[0].text.splitlines() == ["10^2", "10^6 5", "10^6 5", "10^6 5", "10^6."]
+
+
+def test_xlsx_richtext_superscripts_subscripts_and_stored_large_floats(tmp_path):
+    import zipfile
+
+    import openpyxl
+    from openpyxl.cell.rich_text import CellRichText, TextBlock
+    from openpyxl.cell.text import InlineFont
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Nums"
+    # S3 & S8: rich text superscript + trailing digit + subscript
+    ws["A1"] = CellRichText("1,000", TextBlock(InlineFont(vertAlign="superscript"), "1"))
+    ws["B1"] = CellRichText("10", TextBlock(InlineFont(vertAlign="superscript"), "6"), "5")
+    ws["C1"] = CellRichText("H", TextBlock(InlineFont(vertAlign="subscript"), "2"), "O")
+    ws["D1"] = CellRichText("10", TextBlock(InlineFont(vertAlign="subscript"), "2"))
+    # S4: placeholders patched in XML to exact stored 1234567890123456.7 and 1e400
+    ws["A2"] = 111
+    ws["B2"] = 222
+
+    p_raw = tmp_path / "rt_raw.xlsx"
+    wb.save(p_raw)
+    p = tmp_path / "rt.xlsx"
+    with zipfile.ZipFile(p_raw) as zin, zipfile.ZipFile(p, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+        for item in zin.infolist():
+            data = zin.read(item.filename)
+            if item.filename == "xl/worksheets/sheet1.xml":
+                data = data.replace(b"<v>111</v>", b"<v>1234567890123456.7</v>").replace(
+                    b"<v>222</v>", b"<v>1e400</v>"
+                )
+            zout.writestr(item.filename, data)
+
+    parts, _ = parse(p, "xlsx")
+    assert_valid_parts(parts)
+    by_loc = {s.location: parts[0].text[s.start : s.end] for s in parts[0].spans}
+    assert by_loc["A1"] == "1,000^1"
+    assert by_loc["B1"] == "10^6 5"
+    assert by_loc["C1"] == "H2O"
+    assert by_loc["D1"] == "10_2"
+    assert by_loc["A2"] == "1234567890123456.7"
+    assert by_loc["B2"] == "1e400"
+
+
+def test_pptx_baseline_superscripts_subscripts_and_xy_chart(tmp_path):
+    from pptx import Presentation
+    from pptx.chart.data import XyChartData
+    from pptx.enum.chart import XL_CHART_TYPE
+    from pptx.util import Inches
+
+    prs = Presentation()
+    s = prs.slides.add_slide(prs.slide_layouts[6])
+
+    # S3 & S8: baseline="30000" superscript, trailing digit, and negative baseline subscript
+    tb = s.shapes.add_textbox(Inches(1), Inches(1), Inches(5), Inches(2))
+    p1 = tb.text_frame.paragraphs[0]
+    p1.add_run().text = "1,000"
+    r_sup = p1.add_run()
+    r_sup.text = "1"
+    r_sup._r.get_or_add_rPr().set("baseline", "30000")
+
+    p2 = tb.text_frame.add_paragraph()
+    p2.add_run().text = "10"
+    r_sup2 = p2.add_run()
+    r_sup2.text = "6"
+    r_sup2._r.get_or_add_rPr().set("baseline", "30000")
+    p2.add_run().text = "5"
+
+    p3 = tb.text_frame.add_paragraph()
+    p3.add_run().text = "10"
+    r_sub = p3.add_run()
+    r_sub.text = "2"
+    r_sub._r.get_or_add_rPr().set("baseline", "-25000")
+
+    p4 = tb.text_frame.add_paragraph()
+    p4.add_run().text = "H"
+    r_sub2 = p4.add_run()
+    r_sub2.text = "2"
+    r_sub2._r.get_or_add_rPr().set("baseline", "-25000")
+    p4.add_run().text = "O"
+
+    # S5: XY scatter chart with both X and Y values
+    xy = XyChartData()
+    ser = xy.add_series("Growth")
+    ser.add_data_point(2024, 150)
+    ser.add_data_point(2025, 225)
+    s.shapes.add_chart(XL_CHART_TYPE.XY_SCATTER, Inches(1), Inches(3.5), Inches(4), Inches(3), xy)
+
+    p = tmp_path / "s3_s5.pptx"
+    prs.save(p)
+    parts, _ = parse(p, "pptx")
+    assert_valid_parts(parts)
+    lines = parts[0].text.splitlines()
+    assert lines[0] == "1,000^1"
+    assert lines[1] == "10^6 5"
+    assert lines[2] == "10_2"
+    assert lines[3] == "H2O"
+    full = parts[0].text
+    assert "2024" in full and "2025" in full
+    assert "150" in full and "225" in full
+
+
+def test_html_touching_inline_rule_preserves_formatted_numbers_and_quotes(tmp_path):
+    from deepseek_vision.quotes import verify_quote
+
+    cases = [
+        ("<span>100</span><span>200</span>", "100 200"),
+        ("<b>Q</b><b>1</b>", "Q 1"),
+        ("<b>1,</b><b>250</b>", "1,250"),
+        ("<span>12<span>.</span></span><span>99</span>", "12.99"),
+        ("<b>12</b><b>.</b><b>99</b>", "12.99"),
+        ("<b>$</b><b>100</b>", "$100"),
+        ("<b>12</b><i>%</i>", "12%"),
+        ("<b>(</b><b>5</b><b>)</b>", "(5)"),
+        ("<b>-</b><b>45</b>", "-45"),
+        ("<b>Hel</b><i>lo</i>", "Hello"),
+        ("<b>100</b><b></b><b>200</b>", "100 200"),
+        ("<b>100</b><!-- c --><b>200</b>", "100 200"),
+        ("<b>€</b><b>1</b><b>.</b><b>250</b><b>,</b><b>50</b>", "€1.250,50"),
+    ]
+    for idx, (snippet, expected) in enumerate(cases):
+        for wrap in ("<p>%s</p>", "<div>%s</div>", "<table><tr><td>%s</td></tr></table>"):
+            p = make_html(tmp_path / f"ti_{idx}.html", f"<html><body>{wrap % snippet}</body></html>")
+            parts, _ = parse(p, "html")
+            assert_valid_parts(parts)
+            assert parts[0].text == expected, f"{wrap % snippet}: got {parts[0].text!r}"
+
+    # Formatted number across touching inline tags verifies as "1,250" and NOT as partial "250"
+    p_quote = make_html(tmp_path / "split_num.html", "<html><body><p>Total <b>1,</b><b>250</b> USD</p></body></html>")
+    parts, _ = parse(p_quote, "html")
+    assert parts[0].text == "Total 1,250 USD"
+    texts = {1: parts[0].text}
+    assert verify_quote("1,250", texts)["status"] == "verified"
+    assert verify_quote("250", texts)["status"] == "not_found"
