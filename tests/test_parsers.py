@@ -1029,3 +1029,33 @@ def test_html_random_nested_property_no_gluing_no_loss(tmp_path):
         full = "\n".join(pt.text for pt in parts)
         found = re.findall(r"\bTOK\d{4}\b", full)
         assert found == tokens, f"trial {trial}: mismatch\nfull={full!r}\nfound={found}\nexpected={tokens}"
+
+
+def test_csv_delimiter_priority_over_decimal_commas_and_empty_cell_slots(tmp_path):
+    # P5: semicolon with decimal commas (no header)
+    p_semi = make_csv(tmp_path / "semi.csv", "x;1,5\ny;2,5\nz;3,5\n")
+    parts, _ = parse(p_semi, "csv")
+    assert_valid_parts(parts)
+    assert parts[0].text == "x | 1,5\ny | 2,5\nz | 3,5"
+
+    # P5: tab with thousands commas (fewer columns than comma!)
+    p_tab = make_csv(tmp_path / "tab.tsv", "1,234\t5,678\n3,456\t7,890\n")
+    parts, _ = parse(p_tab, "csv")
+    assert_valid_parts(parts)
+    assert parts[0].text == "1,234 | 5,678\n3,456 | 7,890"
+
+    # P5: pipe with decimal commas
+    p_pipe = make_csv(tmp_path / "pipe.csv", "Item|1,50|2,50\nRent|3,00|4,00\n")
+    parts, _ = parse(p_pipe, "csv")
+    assert_valid_parts(parts)
+    assert parts[0].text == "Item | 1,50 | 2,50\nRent | 3,00 | 4,00"
+
+    # P2: empty cell keeps column alignment ("Rent |  | 500") with no span for empty cell
+    p_empty = make_csv(tmp_path / "empty.csv", "Item,2025,2026\nRent,,500\n")
+    parts, _ = parse(p_empty, "csv")
+    assert_valid_parts(parts)
+    assert parts[0].text.splitlines() == ["Item | 2025 | 2026", "Rent |  | 500"]
+    by_loc = {s.location: parts[0].text[s.start : s.end] for s in parts[0].spans}
+    assert by_loc["row 2, column 1 (Item)"] == "Rent"
+    assert "row 2, column 2 (2025)" not in by_loc
+    assert by_loc["row 2, column 3 (2026)"] == "500"

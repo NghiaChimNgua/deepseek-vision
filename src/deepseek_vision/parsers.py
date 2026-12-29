@@ -438,20 +438,21 @@ def _parse_lines(path: Path, fmt: str) -> tuple[list[PartTuple], list[str]]:
     return parts, warnings
 
 
-_CSV_DELIMITERS = (",", ";", "\t", "|")
+# Prefer tab, semicolon, pipe over comma when consistent (comma may be a decimal or thousands separator).
+_CSV_DELIMITERS = ("\t", ";", "|", ",")
 _CSV_NUMERIC_RE = re.compile(r"^[+-]?(?:\d[\d,._ ]*|\.\d+)(?:%|e[+-]?\d+)?$", re.IGNORECASE)
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 
 def _sniff_csv_delimiter(text: str) -> str:
-    """Pick the best delimiter among comma, semicolon, tab, and pipe."""
+    """Pick the best delimiter among tab, semicolon, pipe, and comma."""
     sample = text[:32_768]
     sample_lines = [line for line in sample.splitlines() if line.strip()][:20]
     if not sample_lines:
         return ","
 
     best_delim: str | None = None
-    best_score: tuple[int, int, int] = (0, 0, 0)
+    best_score: tuple[int, int] = (-1, -99)
     for priority, delim in enumerate(_CSV_DELIMITERS):
         counts: list[int] = []
         try:
@@ -461,11 +462,10 @@ def _sniff_csv_delimiter(text: str) -> str:
                     counts.append(len(row))
         except csv.Error:
             continue
-        if not counts or max(counts) < 2:
+        if not counts or min(counts) < 2:
             continue
         consistent = 1 if len(set(counts)) == 1 else 0
-        min_cols = min(counts)
-        score = (consistent, min_cols, -priority)
+        score = (consistent, -priority)
         if score > best_score:
             best_score = score
             best_delim = delim
@@ -527,6 +527,7 @@ def _parse_csv(path: Path) -> tuple[list[PartTuple], list[str]]:
                     for col_num, raw_cell in enumerate(row, start=1):
                         cell = raw_cell.replace("\r\n", "\n").replace("\r", "\n")
                         if not cell:
+                            items.append(("", "", {}))
                             continue
                         if len(cell) > MAX_BLOCK_CHARS:
                             raise DocumentError(
