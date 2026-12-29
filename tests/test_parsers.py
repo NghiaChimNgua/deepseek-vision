@@ -1449,7 +1449,7 @@ def test_docx_and_pptx_xml_text_coverage_property(tmp_path):
         ),
         ("<ul><li>1<li>2<ul><li>3</ul></ul><p>4<p>5", "1 2 3 4 5"),
         ("<p>1<b>2</b>3<wbr>4<!-- 9 -->5</p>", "12345"),
-        # Lead Decision #3: touching inline elements with a digit on either side get a space
+        # Touching inline elements get a space when both touching chars are alphanumeric and at least one is a digit
         ("<p><span>Total</span><span>100</span></p>", "Total 100"),
         ("<p><span>100</span><span>200</span></p>", "100 200"),
         ("<p>1<b>2</b><i>3</i><wbr>4<!-- 9 -->5</p>", "12 345"),

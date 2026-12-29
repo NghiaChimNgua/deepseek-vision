@@ -863,8 +863,8 @@ def _html_collect_inline(
     pieces: list[str] = []
     last_ch = ""
     nonws_count = 0
-    # When two inline elements touch directly (close then open with nothing between) and a digit stands on either side,
-    # insert a space so CSS-laid-out numbers (e.g. flex spans) cannot fuse; sup/sub/wbr keep their own rules.
+    # When two inline elements touch directly (close then open with nothing between), insert a space only if both
+    # touching characters are letters/digits (isalnum) and at least one is a digit; sup/sub/wbr keep their own rules.
     prev_closed_inline: str | None = None
     has_nested_row_break = False
 
