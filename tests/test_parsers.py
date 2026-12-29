@@ -1975,3 +1975,33 @@ def test_html_touching_inline_rule_preserves_formatted_numbers_and_quotes(tmp_pa
     texts = {1: parts[0].text}
     assert verify_quote("1,250", texts)["status"] == "verified"
     assert verify_quote("250", texts)["status"] == "not_found"
+
+
+@pytest.mark.parametrize("fmt", FORMATS)
+def test_parse_without_file_extension(tmp_path, fmt):
+    """Store files are saved without extensions (src_<id>); every format must parse identically without one."""
+    import shutil
+
+    builders = {
+        "docx": lambda p: make_docx_rich(p),
+        "xlsx": lambda p: make_xlsx_rich(p),
+        "pptx": lambda p: make_pptx_rich(p),
+        "html": lambda p: make_html(p, "<html><body><h1>Report</h1><p>Revenue <b>1,250</b></p></body></html>"),
+        "csv": lambda p: make_csv(p, "item,q1,q2\nRent,100,200\n"),
+        "md": lambda p: make_md(p, "# Summary\n\nTotal: 42\n"),
+        "txt": lambda p: make_txt(p, "Line 1\nLine 2\n"),
+    }
+    with_ext = builders[fmt](tmp_path / f"sample.{fmt}")
+    no_ext = tmp_path / f"src_{fmt}_0123456789"
+    shutil.copyfile(with_ext, no_ext)
+
+    parts_ext, warn_ext = parse(with_ext, fmt)
+    parts_no_ext, warn_no_ext = parse(no_ext, fmt)
+    assert_valid_parts(parts_no_ext)
+    assert parts_no_ext == parts_ext
+    assert warn_no_ext == warn_ext
+
+    if fmt in ("docx", "xlsx", "pptx"):
+        macro_no_ext = make_macro_zip(with_ext, tmp_path / f"src_{fmt}_macro")
+        with pytest.raises(DocumentError, match="Macro-enabled"):
+            parse(macro_no_ext, fmt)
