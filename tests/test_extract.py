@@ -569,3 +569,7 @@ DOLLARS = '"$"#,##0.00'
 )  # fmt: skip
 async def test_a_total_is_judged_as_its_cell_shows_it(run_cells, operation, cells, status):
     assert await run_cells(operation, *cells) == status
+
+
+def test_a_bracket_in_the_cell_before_leaves_the_sign_open():
+    assert [number for _, _, number in find_numbers("Loss ( | 1,234 | ) or ( | $ | 5 | )")] == [None, None]

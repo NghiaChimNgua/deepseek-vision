@@ -38,9 +38,11 @@ _CURRENCY = rf"(?:[A-Z]{{0,3}}{_SYMBOL}|\b(?:{_CODES_PATTERN}|RM)(?![A-Za-z])|\b
 _SYMBOL_RE = re.compile(_SYMBOL)
 _AMOUNT_RE = re.compile(rf"(?:{_CURRENCY} ?)?\.?\d(?:[\d.,]*\d)?(?: ?{_CURRENCY})?")
 _SIGN_RE = re.compile(rf"(?P<sign>[-+])(?P<space> ?)(?:{_CURRENCY} ?)?$")
-_OPEN_BRACKET_RE = re.compile(rf"\( ?(?:{_CURRENCY} ?)?$")
-_CLOSE_BRACKET_RE = re.compile(rf" ?(?:{_CURRENCY} ?)?\)")
-_OPEN_AMOUNT_END_RE = re.compile(rf"(?P<open>\( ?){_AMOUNT_RE.pattern}$")
+# A bracket may stand in another cell than its amount, with empty cells between them: "(1,234 |  | )".
+_GAP = r"(?: ?\|){0,6} ?"
+_OPEN_BRACKET_RE = re.compile(rf"\({_GAP}(?:{_CURRENCY}{_GAP})?$")
+_CLOSE_BRACKET_RE = re.compile(rf"{_GAP}(?:{_CURRENCY}{_GAP})?\)")
+_OPEN_AMOUNT_END_RE = re.compile(rf"(?P<open>\({_GAP}){_AMOUNT_RE.pattern}$")
 _TRAILING_CURRENCY_RE = re.compile(rf" ?{_CURRENCY}")
 _ENDS_WITH_AMOUNT_RE = re.compile(rf"\d(?: ?{_CURRENCY})?$")
 _ENDS_WITH_CURRENCY_RE = re.compile(rf"{_CURRENCY} ?$")

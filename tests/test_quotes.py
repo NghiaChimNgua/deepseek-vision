@@ -562,3 +562,29 @@ def test_long_quotes_are_fast(page: str, quote: str, status: str) -> None:
     started = time.process_time()
     assert verify_quote(quote, {1: page}, 1)["status"] == status
     assert time.process_time() - started < 10  # some of these once took minutes
+
+
+LOSSES = ["(1,234 | )", "(1,234 |  | )", "( | 1,234 | )", "$( | 1,234 | )", "( | $ | 1,234 | )", "(1,234 | USD | )"]
+
+
+@pytest.mark.parametrize("loss", LOSSES)
+def test_accounting_brackets_may_stand_in_other_cells(loss: str) -> None:
+    page = f"Revenue | $ | 5,000\nNet loss | $ | {loss}"
+    assert verify_quote("1,234", {1: page}, 1)["status"] == "not_found"
+    assert verify_quote("1,234 | )", {1: page}, 1)["status"] == "not_found"
+    assert verify_quote(loss, {1: page}, 1)["status"] == "verified"
+    assert verify_quote(f"Net loss | $ | {loss}", {1: page}, 1)["status"] == "verified"
+    assert verify_quote("5,000", {1: page}, 1)["status"] == "verified"
+
+
+@pytest.mark.parametrize(
+    ("page", "quote"),
+    [
+        ("Cash | - | 1,234", "1,234"),  # a dash for "nothing"
+        ("Cash | - | 1,234 | )", "1,234"),
+        ("(a) | 1,234 | (b)", "1,234"),
+        ("Note (3) | 1,234 | 5,000", "1,234"),
+    ],
+)
+def test_other_cells_do_not_change_an_amount(page: str, quote: str) -> None:
+    assert verify_quote(quote, {1: page}, 1)["status"] == "verified"

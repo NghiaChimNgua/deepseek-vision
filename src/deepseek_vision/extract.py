@@ -371,6 +371,7 @@ _HARMLESS_BEFORE = re.compile(rf"(?:^|[:|=\"“]|\.\.|…|(?:[^\W_]|[:|=.…,;)\
 _SIGN_BEFORE = re.compile(
     r"(?:^|\W)(?:cr|dr|db|minus|negative|âm)\.?\s\Z"  # "CR 5"
     r"|(?:^|[\s(:|])[-—] ?[^\s\d]{1,4}\s\Z"  # "-Rs. 5": an unknown currency after a minus
+    rf"|\((?: ?\|(?: ?(?:[A-Z]{{0,3}}[{_SIGNS}]|{_CODES}))?)+ ?\Z"  # an accounting bracket in a cell before
     r"|\d[.,'’]\n\Z",  # a number wrapped at its separator
     re.IGNORECASE,
 )
