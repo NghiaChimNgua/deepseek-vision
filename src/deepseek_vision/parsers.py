@@ -38,7 +38,8 @@ MAX_SLIDES = 500
 MAX_TABLE_COLSPAN = 1_000
 _MAX_COLSPAN_PAD = 100
 _MAX_XLSX_COL_GAP = 100
-_MAX_XLSX_SHEET_PAD = 100_000
+_MAX_XLSX_SHEET_PAD = 5_000_000
+_MAX_CHART_POINTS = 100_000
 
 _OLE2_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
 _ZIP_MAGIC = b"PK\x03\x04"
@@ -2387,60 +2388,81 @@ def _docx_extract_cell_text(
     return " ".join(parts)
 
 
-def _docx_compute_real_table_holders(root: etree._Element) -> set[etree._Element]:
-    """Bottom-up O(N) pass: return DOCX elements that contain a real nested table (>=2 text cells in a row)."""
-    tbl_tag = _wtag("tbl")
-    tr_tag = _wtag("tr")
-    tc_tag = _wtag("tc")
+def _docx_cell_has_visible_text(tc_el: etree._Element) -> bool:
+    """Return True if a DOCX table cell contains visible text outside deletions and text boxes."""
     t_tag = _wtag("t")
     mt_tag = f"{{{_M_NS}}}t"
-    skip_tags = {_wtag("del"), _wtag("moveFrom")}
-
-    has_text: set[etree._Element] = set()
-    real_rows: set[etree._Element] = set()
-    real_tables: set[etree._Element] = set()
-    holds_real: set[etree._Element] = set()
-
-    stack: list[tuple[etree._Element, bool]] = [(root, False)]
+    skip_tags = {_wtag("del"), _wtag("moveFrom"), _wtag("txbxContent")}
+    mc_alt = f"{{{_MC_NS}}}AlternateContent"
+    mc_choice = f"{{{_MC_NS}}}Choice"
+    mc_fallback = f"{{{_MC_NS}}}Fallback"
+    stack: list[etree._Element] = list(reversed(list(tc_el)))
     while stack:
-        el, visited = stack.pop()
-        if not visited:
-            if el.tag in skip_tags:
-                continue
-            stack.append((el, True))
-            for ch in _docx_iter_unwrapped(el):
-                if ch.tag not in skip_tags:
-                    stack.append((ch, False))
-        else:
-            tag = el.tag
-            el_has_text = tag in (t_tag, mt_tag) and bool(el.text and any(not c.isspace() for c in el.text))
-            el_holds_real = False
-            row_text_cells = 0
-            tbl_has_real_row = False
-            for ch in _docx_iter_unwrapped(el):
-                if ch.tag in skip_tags:
-                    continue
-                if ch in has_text:
-                    el_has_text = True
-                if ch.tag == tbl_tag:
-                    if ch in real_tables or ch in holds_real:
-                        el_holds_real = True
-                else:
-                    if ch in holds_real:
-                        el_holds_real = True
-                if tag == tr_tag and ch.tag == tc_tag and ch in has_text:
-                    row_text_cells += 1
-                if tag == tbl_tag and ch.tag == tr_tag and ch in real_rows:
-                    tbl_has_real_row = True
-            if el_has_text:
-                has_text.add(el)
-            if tag == tr_tag and row_text_cells >= 2:
-                real_rows.add(el)
-            if tag == tbl_tag and tbl_has_real_row:
-                real_tables.add(el)
-            if el_holds_real:
-                holds_real.add(el)
-    return holds_real
+        node = stack.pop()
+        tag = node.tag
+        if tag in skip_tags:
+            continue
+        if tag == mc_alt:
+            choice = node.find(mc_choice)
+            chosen = choice if (choice is not None and len(choice)) else node.find(mc_fallback)
+            if chosen is not None:
+                stack.extend(reversed(list(chosen)))
+            continue
+        if tag in (t_tag, mt_tag) and node.text and any(not c.isspace() for c in node.text):
+            return True
+        for ch in reversed(list(node)):
+            stack.append(ch)
+    return False
+
+
+def _docx_table_is_real(tbl_el: etree._Element) -> bool:
+    """Return True if a DOCX table has at least one row with two or more cells holding visible text."""
+    tr_tag = _wtag("tr")
+    tc_tag = _wtag("tc")
+    for tr in _docx_iter_unwrapped(tbl_el):
+        if tr.tag != tr_tag:
+            continue
+        text_cells = 0
+        for tc in _docx_iter_unwrapped(tr):
+            if tc.tag == tc_tag and _docx_cell_has_visible_text(tc):
+                text_cells += 1
+                if text_cells >= 2:
+                    return True
+    return False
+
+
+def _docx_compute_real_table_holders(root: etree._Element) -> set[etree._Element]:
+    """Return DOCX <w:tc> elements holding a real nested table; work scales with nested tables only."""
+    tbl_tag = _wtag("tbl")
+    tc_tag = _wtag("tc")
+    skip_tags = {_wtag("del"), _wtag("moveFrom"), _wtag("txbxContent")}
+    mc_fallback = f"{{{_MC_NS}}}Fallback"
+    mc_choice = f"{{{_MC_NS}}}Choice"
+
+    holders: set[etree._Element] = set()
+    for tbl in root.iter(tbl_tag):
+        anc_tcs: list[etree._Element] = []
+        skipped = False
+        for anc in tbl.iterancestors():
+            if anc is root:
+                break
+            atag = anc.tag
+            if atag in skip_tags:
+                skipped = True
+                break
+            if atag == mc_fallback:
+                parent = anc.getparent()
+                choice = parent.find(mc_choice) if parent is not None else None
+                if choice is not None and len(choice):
+                    skipped = True
+                    break
+            if atag == tc_tag:
+                anc_tcs.append(anc)
+        if skipped or not anc_tcs or all(tc in holders for tc in anc_tcs):
+            continue
+        if _docx_table_is_real(tbl):
+            holders.update(anc_tcs)
+    return holders
 
 
 def _docx_iter_container(
@@ -2614,21 +2636,15 @@ def _parse_docx(path: Path) -> tuple[list[PartTuple], list[str]]:
             skip_tags = (_wtag("del"), _wtag("moveFrom"))
             order: dict[str, int] = {}
             num = 0
-            walk_stack = list(reversed(list(doc.element.body)))
-            while walk_stack:
-                el = walk_stack.pop()
-                if el.tag in skip_tags:
+            for el in doc.element.body.iter(ref_tag):
+                if any(parent.tag in skip_tags for parent in el.iterancestors()):
                     continue
-                if el.tag == ref_tag:
-                    if (el.get(custom_attr) or "").lower() in ("1", "true", "on"):
-                        continue
-                    ref_id = el.get(id_attr, "")
-                    if ref_id and ref_id not in order:
-                        num += 1
-                        order[ref_id] = num
+                if (el.get(custom_attr) or "").lower() in ("1", "true", "on"):
                     continue
-                for ch in reversed(list(el)):
-                    walk_stack.append(ch)
+                ref_id = el.get(id_attr, "")
+                if ref_id and ref_id not in order:
+                    num += 1
+                    order[ref_id] = num
             return order
 
         fn_numbers = note_order_map("footnoteReference")
@@ -2869,7 +2885,7 @@ def _xlsx_patch_rich_shared_strings(path: Path, shared_strings: list[str]) -> tu
             if ss_name is None:
                 return shared_strings, struck_indices
             raw = zf.read(ss_name)
-            if b"vertAlign" not in raw and b"strike" not in raw:
+            if b"vertAlign" not in raw and b"strike" not in raw and b"x005F_" not in raw:
                 return shared_strings, struck_indices
             root = etree.fromstring(raw, parser=_SAFE_XML_PARSER)
             updated = list(shared_strings)
@@ -2878,6 +2894,8 @@ def _xlsx_patch_rich_shared_strings(path: Path, shared_strings: list[str]) -> tu
                 if isinstance(ch.tag, str) and ch.tag.rsplit("}", 1)[-1] == "si":
                     if idx < len(updated):
                         rich, has_strike = _xlsx_rich_element_info(ch)
+                        if rich is None:  # openpyxl already stripped x005F_ from plain shared strings
+                            rich = next((t.text or "" for t in ch if _xml_local(t) == "t"), None)
                         if rich is not None:
                             updated[idx] = rich
                         if has_strike:
@@ -3114,7 +3132,9 @@ def _parse_xlsx(path: Path) -> tuple[list[PartTuple], list[str]]:
                             col_idx = int(cell["column"])
                             gap = col_idx - prev_col - 1
                             if gap > 0:
-                                if gap <= _MAX_XLSX_COL_GAP and sheet_pad_count + gap <= _MAX_XLSX_SHEET_PAD:
+                                if gap <= 20:
+                                    pad = gap
+                                elif gap <= _MAX_XLSX_COL_GAP and sheet_pad_count + gap <= _MAX_XLSX_SHEET_PAD:
                                     pad = gap
                                     sheet_pad_count += pad
                                 else:
@@ -3179,7 +3199,8 @@ def _parse_xlsx(path: Path) -> tuple[list[PartTuple], list[str]]:
             if shortened_gap:
                 warnings.append(
                     f'Sheet "{sheet_name}" has cells that are far apart; '
-                    "some empty places between them are left out. Use the cell locations."
+                    "some empty places between them are left out, "
+                    "so values there may stand under another header. Use the cell locations."
                 )
             if hidden_rows:
                 hidden_rows.sort()
@@ -3368,6 +3389,7 @@ def _pptx_table_cell_text(tc_el: etree._Element, counters: dict[str, int] | None
 
 
 _PPTX_CHART_ALIASES: dict[str, str] = {
+    "area3DChart": "areaChart",
     "bar3DChart": "barChart",
     "line3DChart": "lineChart",
     "pie3DChart": "pieChart",
@@ -3377,17 +3399,20 @@ _PPTX_CHART_ALIASES: dict[str, str] = {
     "surface3DChart": "lineChart",
 }
 _PPTX_AXIS_TAGS = frozenset({"valAx", "catAx", "dateAx", "serAx"})
+_PPTX_AUTO_DLBL_FIELD_TYPES = frozenset(
+    {"VALUE", "CATEGORYNAME", "SERIESNAME", "PERCENTAGE", "XVALUE", "YVALUE", "BUBBLESIZE"}
+)
 
 
 def _pptx_series_num_values(series: object, tag_name: str) -> list[str]:
-    """Read numeric values from a chart series child element such as <c:xVal> or <c:bubbleSize>."""
+    """Read indexed values from a chart series element (<c:val>, <c:yVal>, <c:xVal>, or <c:bubbleSize>)."""
     ser_el = getattr(series, "_element", None)
     if ser_el is None:
         return []
     box = _xml_child(ser_el, tag_name)
     if box is None:
         return []
-    pts: list[tuple[int, str]] = []
+    by_idx: dict[int, str] = {}
     for pt in box.iter():
         if _xml_local(pt) != "pt":
             continue
@@ -3396,17 +3421,21 @@ def _pptx_series_num_values(series: object, tag_name: str) -> list[str]:
             continue
         raw = v_el.text.strip()
         try:
-            idx = int(pt.get("idx", str(len(pts))))
+            idx = int(pt.get("idx", str(len(by_idx))))
         except ValueError:
-            idx = len(pts)
+            idx = len(by_idx)
+        if not (0 <= idx < _MAX_CHART_POINTS):
+            continue
         try:
             num = int(raw) if ("." not in raw and "e" not in raw.lower()) else float(raw)
             formatted = _format_xlsx_value(num, raw)
         except ValueError:
             formatted = raw
-        pts.append((idx, formatted))
-    pts.sort(key=lambda pair: pair[0])
-    return [val for _, val in pts]
+        by_idx[idx] = formatted
+    if not by_idx:
+        return []
+    count = min(max(by_idx) + 1, _MAX_CHART_POINTS)
+    return [by_idx.get(i, "") for i in range(count)]
 
 
 def _pptx_chart_title_text(title_el: etree._Element, counters: dict[str, int] | None = None) -> str:
@@ -3477,21 +3506,44 @@ def _pptx_chart_categories(plot: object, epoch: dt.datetime) -> list[str]:
     from openpyxl.styles.numbers import is_date_format
     from openpyxl.utils.datetime import from_excel
 
-    try:
-        plot_cats = plot.categories
-        if getattr(plot_cats, "depth", 1) > 1:
-            return [
-                _pptx_clean_text(" ".join(p for p in (_pptx_clean_text(str(x)) for x in tup) if p))
-                for tup in plot_cats.flattened_labels
-            ]
-    except Exception:
-        pass
-
     plot_el = getattr(plot, "_element", None)
     if plot_el is not None:
         first_ser = _xml_child(plot_el, "ser")
         cat_el = _xml_child(first_ser, "cat") if first_ser is not None else None
         if cat_el is not None:
+            mlvl_ref = _xml_child(cat_el, "multiLvlStrRef")
+            mlvl_cache = _xml_child(mlvl_ref, "multiLvlStrCache") if mlvl_ref is not None else None
+            if mlvl_cache is not None:
+                levels: list[dict[int, str]] = []
+                max_idx = -1
+                for ch in mlvl_cache:
+                    if _xml_local(ch) != "lvl":
+                        continue
+                    lvl_map: dict[int, str] = {}
+                    for pt in ch:
+                        if _xml_local(pt) != "pt":
+                            continue
+                        v_el = _xml_child(pt, "v")
+                        if v_el is None:
+                            continue
+                        try:
+                            idx = int(pt.get("idx", str(len(lvl_map))))
+                        except ValueError:
+                            continue
+                        if not (0 <= idx < _MAX_CHART_POINTS):
+                            continue
+                        lvl_map[idx] = _pptx_clean_text(v_el.text or "")
+                        if idx > max_idx:
+                            max_idx = idx
+                    levels.append(lvl_map)
+                if levels and max_idx >= 0:
+                    count = min(max_idx + 1, _MAX_CHART_POINTS)
+                    current = [""] * len(levels)
+                    labels: list[str] = []
+                    for i in range(count):
+                        current = [lvl.get(i, "" if n == 0 else current[n]) for n, lvl in enumerate(levels)]
+                        labels.append(" ".join(text for text in reversed(current) if text))
+                    return labels
             num_ref = _xml_child(cat_el, "numRef")
             num_box = _xml_child(num_ref, "numCache") if num_ref is not None else _xml_child(cat_el, "numLit")
             if num_box is not None:
@@ -3509,6 +3561,8 @@ def _pptx_chart_categories(plot: object, epoch: dt.datetime) -> list[str]:
                         idx = int(ch.get("idx", str(len(pts))))
                     except ValueError:
                         idx = len(pts)
+                    if not (0 <= idx < _MAX_CHART_POINTS):
+                        continue
                     raw = v_el.text.strip()
                     pt_fmt = (ch.get("formatCode") or "").strip() or cache_fmt
                     formatted = raw
@@ -3524,12 +3578,8 @@ def _pptx_chart_categories(plot: object, epoch: dt.datetime) -> list[str]:
                     pts[idx] = formatted
                     if idx > max_idx:
                         max_idx = idx
-                pt_count_el = _xml_child(num_box, "ptCount")
-                try:
-                    count = max(int(pt_count_el.get("val", "0")) if pt_count_el is not None else 0, max_idx + 1)
-                except ValueError:
-                    count = max_idx + 1
-                if count > 0:
+                if max_idx >= 0:
+                    count = min(max_idx + 1, _MAX_CHART_POINTS)
                     return [pts.get(i, "") for i in range(count)]
 
     try:
@@ -3539,11 +3589,14 @@ def _pptx_chart_categories(plot: object, epoch: dt.datetime) -> list[str]:
 
 
 def _pptx_dlbl_unlinked_format(container: etree._Element | None) -> str:
-    """Return c:numFmt/@formatCode when sourceLinked is explicitly false ('0'/'false'), else ''."""
+    """Return c:numFmt/@formatCode when sourceLinked is false and label does not hide values (showVal=0)."""
     if container is None:
         return ""
     num_fmt = _xml_child(container, "numFmt")
     if num_fmt is None:
+        return ""
+    shows_value = _xml_child(container, "showVal")
+    if shows_value is not None and (shows_value.get("val") or "1").lower() in ("0", "false"):
         return ""
     if (num_fmt.get("sourceLinked", "1") or "").lower() in ("0", "false"):
         return (num_fmt.get("formatCode") or "").strip()
@@ -3619,8 +3672,8 @@ def _pptx_extract_chart_blocks(
         return blocks
 
     try:
-        if chart.has_title and chart.chart_title.has_text_frame:
-            title = " ".join(_pptx_extract_xml_paragraphs(chart.chart_title.text_frame._txBody, counters))
+        if chart.has_title:
+            title = _pptx_chart_title_text(chart.chart_title._element, counters)
             if title:
                 blocks.append(Block(title, [(0, len(title), f"{loc_prefix}, title", {})], None))
     except Exception:
@@ -3651,14 +3704,23 @@ def _pptx_extract_chart_blocks(
     if has_disp_units and counters is not None:
         counters["disp_units_charts"] += 1
 
-    # Count data labels that carry their own typed text (c:dLbl/c:tx/c:rich).
+    # Count data labels that carry their own typed text (ignoring automatic fields such as [VALUE]).
     if chart_space is not None and counters is not None:
         for el in chart_space.iter():
             if _xml_local(el) != "dLbl":
                 continue
             tx = _xml_child(el, "tx")
             rich = _xml_child(tx, "rich") if tx is not None else None
-            if rich is not None and _pptx_extract_xml_paragraphs(rich):
+            if rich is not None and any(
+                _xml_local(t) == "t"
+                and (t.text or "").strip()
+                and not (
+                    t.getparent() is not None
+                    and _xml_local(t.getparent()) == "fld"
+                    and t.getparent().get("type") in _PPTX_AUTO_DLBL_FIELD_TYPES
+                )
+                for t in rich.iter()
+            ):
                 counters["custom_dlbls"] += 1
 
     epoch = _pptx_chart_epoch(chart)
@@ -3704,8 +3766,8 @@ def _pptx_extract_chart_blocks(
                 items: list[tuple[str, str, dict[str, str]]] = [
                     (s_name, f"{loc_prefix}, series {s_idx}", {})
                 ]
-                for v_idx, val in enumerate(series.values, start=1):
-                    v_txt = _format_xlsx_value(val) if val is not None else ""
+                values = _pptx_series_num_values(series, "val") or _pptx_series_num_values(series, "yVal")
+                for v_idx, v_txt in enumerate(values, start=1):
                     if v_idx - 1 < len(cats) and cats[v_idx - 1]:
                         v_loc = f"{loc_prefix}, series {s_idx} ({s_name}), {cats[v_idx - 1]}"
                     elif v_idx - 1 < len(x_vals) and x_vals[v_idx - 1]:
@@ -3830,8 +3892,7 @@ def _parse_pptx(path: Path) -> tuple[list[PartTuple], list[str]]:
                 if local in ("nvGrpSpPr", "grpSpPr"):
                     continue
 
-                if _pptx_is_hidden_shape(el):
-                    hidden_shapes += 1
+                is_hidden = _pptx_is_hidden_shape(el)
 
                 shape = shape_map.get(el)
                 if shape is not None:
@@ -3844,6 +3905,8 @@ def _parse_pptx(path: Path) -> tuple[list[PartTuple], list[str]]:
                         image_count += 1
                         continue
                     if stype == MSO_SHAPE_TYPE.GROUP:
+                        if is_hidden:
+                            hidden_shapes += 1
                         if depth < 64:
                             group_num += 1
                             prefix = f"{grp_prefix}group {group_num}, "
@@ -3854,7 +3917,10 @@ def _parse_pptx(path: Path) -> tuple[list[PartTuple], list[str]]:
                         continue
 
                     if getattr(shape, "has_table", False):
-                        yield from iter_table_xml(shape.table._tbl, grp_prefix)
+                        tbl_blocks = list(iter_table_xml(shape.table._tbl, grp_prefix))
+                        if is_hidden and tbl_blocks:
+                            hidden_shapes += 1
+                        yield from tbl_blocks
                         continue
 
                     if getattr(shape, "has_chart", False):
@@ -3864,6 +3930,8 @@ def _parse_pptx(path: Path) -> tuple[list[PartTuple], list[str]]:
                             shape, f"{grp_prefix}chart {chart_num}", pptx_counters
                         )
                         if chart_blocks:
+                            if is_hidden:
+                                hidden_shapes += 1
                             yield from chart_blocks
                         elif pptx_counters["skipped_charts"] == prev_skipped:
                             pptx_counters["skipped_charts"] += 1
@@ -3881,6 +3949,8 @@ def _parse_pptx(path: Path) -> tuple[list[PartTuple], list[str]]:
                         paras = _pptx_extract_xml_paragraphs(shape.text_frame._txBody, pptx_counters)
                         if not paras:
                             continue
+                        if is_hidden:
+                            hidden_shapes += 1
                         if shape == title_shape:
                             base_loc = "title"
                         else:
@@ -3893,6 +3963,8 @@ def _parse_pptx(path: Path) -> tuple[list[PartTuple], list[str]]:
 
                 # Raw XML shape unwrapped from mc:AlternateContent (at slide or group level).
                 if local == "grpSp":
+                    if is_hidden:
+                        hidden_shapes += 1
                     if depth < 64:
                         group_num += 1
                         prefix = f"{grp_prefix}group {group_num}, "
@@ -3905,7 +3977,10 @@ def _parse_pptx(path: Path) -> tuple[list[PartTuple], list[str]]:
                 if local == "graphicFrame":
                     tbl_el = el.find(f".//{tbl_tag}")
                     if tbl_el is not None:
-                        yield from iter_table_xml(tbl_el, grp_prefix)
+                        tbl_blocks = list(iter_table_xml(tbl_el, grp_prefix))
+                        if is_hidden and tbl_blocks:
+                            hidden_shapes += 1
+                        yield from tbl_blocks
                     else:
                         skipped_graphics += 1
                     continue
@@ -3914,6 +3989,8 @@ def _parse_pptx(path: Path) -> tuple[list[PartTuple], list[str]]:
                     image_count += blips
                 alt_paras = _pptx_extract_xml_paragraphs(el, pptx_counters)
                 if alt_paras:
+                    if is_hidden:
+                        hidden_shapes += 1
                     alt_num += 1
                     for p_idx, p_txt in enumerate(alt_paras, start=1):
                         loc = (

@@ -2348,8 +2348,8 @@ def test_audit_g1_07_xlsx_wide_column_gaps_up_to_100_and_sheet_cap(tmp_path):
     assert budget_lines[2].split(" | ") == [""] * 30 + ["999"]
     assert not any('Sheet "Budget"' in w and "far apart" in w for w in warnings)
     assert any(
-        w == 'Sheet "Far" has cells that are far apart; some empty places between them are left out. '
-        "Use the cell locations."
+        w == 'Sheet "Far" has cells that are far apart; some empty places between them are left out, '
+        "so values there may stand under another header. Use the cell locations."
         for w in warnings
     ), warnings
 
@@ -3491,3 +3491,475 @@ def test_audit_h5_empty_struck_block_no_false_warning(tmp_path):
         parts, warnings = parse(make_html(tmp_path / f"h5_{idx}.html", html), "html")
         assert_valid_parts(parts)
         assert not any("struck-through" in w for w in warnings), (idx, html, warnings)
+
+
+def test_audit_o1_pptx_multilevel_categories_empty_cells_and_linear_time(tmp_path):
+    """Office review O1 (f_mlvl): multi-level categories preserve empty slots, run in O(N), cap hostile ptCount."""
+    import re
+    import time
+    import zipfile
+
+    from pptx import Presentation
+    from pptx.chart.data import CategoryChartData
+    from pptx.enum.chart import XL_CHART_TYPE
+    from pptx.util import Inches
+
+    def make_mlvl(name: str, rows: list[tuple[str, str, int | None]], *, pt_count: int | None = None):
+        cd = CategoryChartData()
+        cd.categories = [str(i) for i in range(len(rows))]
+        cd.add_series("Sales", [r[2] for r in rows])
+        prs = Presentation()
+        prs.slides.add_slide(prs.slide_layouts[6]).shapes.add_chart(
+            XL_CHART_TYPE.COLUMN_CLUSTERED, Inches(1), Inches(1), Inches(6), Inches(4), cd
+        )
+        raw = tmp_path / f"_raw_{name}"
+        prs.save(raw)
+        lvl_inner = (
+            "<c:lvl>"
+            + "".join(f'<c:pt idx="{i}"><c:v>{r[1]}</c:v></c:pt>' for i, r in enumerate(rows) if r[1])
+            + "</c:lvl>"
+        )
+        lvl_outer = (
+            "<c:lvl>"
+            + "".join(f'<c:pt idx="{i}"><c:v>{r[0]}</c:v></c:pt>' for i, r in enumerate(rows) if r[0])
+            + "</c:lvl>"
+        )
+        cnt = pt_count if pt_count is not None else len(rows)
+        cat_xml = (
+            f"<c:cat><c:multiLvlStrRef><c:f>Sheet1!$A$2:$B${len(rows) + 1}</c:f>"
+            f'<c:multiLvlStrCache><c:ptCount val="{cnt}"/>{lvl_inner}{lvl_outer}'
+            "</c:multiLvlStrCache></c:multiLvlStrRef></c:cat>"
+        )
+        out = tmp_path / name
+        with zipfile.ZipFile(raw, "r") as zin, zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zout:
+            for item in zin.infolist():
+                data = zin.read(item.filename)
+                if re.match(r"ppt/charts/chart.*\.xml$", item.filename):
+                    data = re.sub(r"<c:cat>.*?</c:cat>", cat_xml, data.decode("utf-8"), flags=re.S).encode("utf-8")
+                zout.writestr(item.filename, data)
+        return out
+
+    # A. Empty row between groups: 30 must be under Q2 Plan, 40 under Q2 Actual
+    rows_a = [("Q1", "Plan", 10), ("", "Actual", 20), ("", "", None), ("Q2", "Plan", 30), ("", "Actual", 40)]
+    p_a = make_mlvl("ml_a.pptx", rows_a)
+    parts_a, _ = parse(p_a, "pptx")
+    assert_valid_parts(parts_a)
+    by_val_a = {parts_a[0].text[s.start : s.end]: s.location for s in parts_a[0].spans if "(Sales)" in s.location}
+    assert by_val_a["30"] == "chart 1, series 1 (Sales), Q2 Plan"
+    assert by_val_a["40"] == "chart 1, series 1 (Sales), Q2 Actual"
+
+    # B. Total row without inner label
+    rows_b = [("North", "Gadget", 10), ("", "Widget", 20), ("Total", "", 30), ("South", "Gadget", 40)]
+    p_b = make_mlvl("ml_b.pptx", rows_b)
+    parts_b, _ = parse(p_b, "pptx")
+    by_val_b = {parts_b[0].text[s.start : s.end]: s.location for s in parts_b[0].spans if "(Sales)" in s.location}
+    assert by_val_b["30"] == "chart 1, series 1 (Sales), Total"
+    assert by_val_b["40"] == "chart 1, series 1 (Sales), South Gadget"
+
+    # C. Opening balance without outer label
+    p_c = make_mlvl("ml_c.pptx", [("", "Opening", 100), ("2025", "Q1", 20), ("", "Q2", 30)])
+    parts_c, _ = parse(p_c, "pptx")
+    by_val_c = {parts_c[0].text[s.start : s.end]: s.location for s in parts_c[0].spans if "(Sales)" in s.location}
+    assert by_val_c["100"] == "chart 1, series 1 (Sales), Opening"
+    assert by_val_c["30"] == "chart 1, series 1 (Sales), 2025 Q2"
+
+    # D. 1,600 labels must finish well under 1 second
+    p_d = make_mlvl("ml_d.pptx", [(f"g{i}" if i % 4 == 0 else "", f"d{i}", i) for i in range(1600)])
+    t0 = time.monotonic()
+    parts_d, _ = parse(p_d, "pptx")
+    assert time.monotonic() - t0 < 2.0
+    assert_valid_parts(parts_d)
+
+    # Hostile ptCount=999999999 must be capped cleanly without OOM or timeout
+    p_h = make_mlvl("ml_hostile.pptx", [("Q1", "Plan", 10), ("", "Actual", 20)], pt_count=999_999_999)
+    t0 = time.monotonic()
+    parts_h, _ = parse(p_h, "pptx")
+    assert time.monotonic() - t0 < 2.0
+    assert_valid_parts(parts_h)
+
+
+def test_audit_o2_xlsx_small_gaps_always_padded_and_5m_cap_warning(tmp_path):
+    """Office review O2 (f_padcap): gaps <= 20 never hit sheet cap; far-apart warning explains header shift."""
+    import openpyxl
+
+    p = tmp_path / "export.xlsx"
+    wb = openpyxl.Workbook(write_only=True)
+    ws = wb.create_sheet("Orders")
+    ws.append([f"H{c + 1}" for c in range(24)])
+    filled = [0, 4, 8, 12, 16, 20, 23]
+    for r in range(1, 6501):
+        row = [None] * 24
+        for c in filled:
+            row[c] = r * 100 + c
+        ws.append(row)
+    wb.save(p)
+
+    parts, warnings = parse(p, "xlsx")
+    assert_valid_parts(parts)
+    assert warnings == []
+    lines = "\n".join(pt.text for pt in parts).splitlines()
+    for check_r in (1, 5882, 5883, 6500):
+        idxs = [i for i, v in enumerate(lines[check_r].split(" | ")) if v]
+        assert idxs == filled, (check_r, idxs)
+
+    p_far = tmp_path / "far_warn.xlsx"
+    wb2 = openpyxl.Workbook()
+    ws2 = wb2.active
+    ws2.title = "S"
+    ws2["A1"] = "Start"
+    ws2.cell(1, 150, "Far")
+    wb2.save(p_far)
+    _, w_far = parse(p_far, "xlsx")
+    assert w_far == [
+        'Sheet "S" has cells that are far apart; some empty places between them are left out, '
+        "so values there may stand under another header. Use the cell locations."
+    ]
+
+
+def test_audit_o3_xlsx_x005f_decoded_once_shared_inline_and_formula(tmp_path):
+    """Office review O3 (f_x005f): _x005F_ literal escapes in shared, inline, and formula strings decode once."""
+    import zipfile
+
+    import openpyxl
+
+    names = ["Due_x0020_Date", "Unit_x0020_Price", "Net_x002e_Total", "A_x0031_0"]
+    raw = tmp_path / "raw_x5f.xlsx"
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws["A1"] = "Due_x005F_x0020_Date"
+    ws["B1"] = "Unit_x005F_x0020_Price"
+    wb.save(raw)
+
+    # Build a workbook containing shared strings, inlineStr, and t="str" formula result with _x005F_
+    ss_items = "".join(f"<si><t>{n.replace('_x', '_x005F_x')}</t></si>" for n in names)
+    ss_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+        f'count="{len(names)}" uniqueCount="{len(names)}">{ss_items}</sst>'
+    ).encode("utf-8")
+    sheet_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>'
+        + "".join(f'<row r="{i + 1}"><c r="A{i + 1}" t="s"><v>{i}</v></c></row>' for i in range(len(names)))
+        + '<row r="5"><c r="A5" t="inlineStr"><is><t>Due_x005F_x0020_Date</t></is></c>'
+        '<c r="B5" t="str"><f>A1</f><v>Unit_x005F_x0020_Price</v></c></row>'
+        "</sheetData></worksheet>"
+    ).encode("utf-8")
+    dst = tmp_path / "fields.xlsx"
+    ct_add = (
+        b'<Override PartName="/xl/sharedStrings.xml" '
+        b'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/>'
+    )
+    rel_add = (
+        b'<Relationship Id="rIdSS9" '
+        b'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" '
+        b'Target="sharedStrings.xml"/>'
+    )
+    with zipfile.ZipFile(raw, "r") as zin, zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED) as zout:
+        for item in zin.infolist():
+            data = zin.read(item.filename)
+            if item.filename == "xl/worksheets/sheet1.xml":
+                data = sheet_xml
+            elif item.filename == "[Content_Types].xml" and b"sharedStrings.xml" not in data:
+                data = data.replace(b"</Types>", ct_add + b"</Types>")
+            elif item.filename == "xl/_rels/workbook.xml.rels" and b"sharedStrings.xml" not in data:
+                data = data.replace(b"</Relationships>", rel_add + b"</Relationships>")
+            zout.writestr(item.filename, data)
+        zout.writestr("xl/sharedStrings.xml", ss_xml)
+
+    parts, warnings = parse(dst, "xlsx")
+    assert_valid_parts(parts)
+    assert warnings == []
+    lines = parts[0].text.splitlines()
+    assert lines[:4] == names
+    assert lines[4] == "Due_x0020_Date | Unit_x0020_Price"
+
+
+def test_audit_o4_pptx_pie_label_percent_format_ignored_when_showval_zero(tmp_path):
+    """Office review O4 (f_pie): dLbls numFmt applies to values only when showVal is not 0."""
+    from pptx import Presentation
+    from pptx.chart.data import CategoryChartData
+    from pptx.enum.chart import XL_CHART_TYPE
+    from pptx.util import Inches
+
+    cd = CategoryChartData(number_format='"$"0.0')
+    cd.categories = ["Coffee", "Tea", "Cocoa"]
+    cd.add_series("Sales", (4.3, 2.5, 1.2))
+    prs = Presentation()
+    slide = prs.slides.add_slide(prs.slide_layouts[6])
+    plot = slide.shapes.add_chart(XL_CHART_TYPE.PIE, Inches(1), Inches(1), Inches(6), Inches(4), cd).chart.plots[0]
+    plot.has_data_labels = True
+    labels = plot.data_labels
+    labels.number_format = "0.0%"
+    labels.number_format_is_linked = False
+    labels.show_percentage = True
+    labels.show_value = False
+    p = tmp_path / "pie.pptx"
+    prs.save(p)
+
+    parts, _ = parse(p, "pptx")
+    assert_valid_parts(parts)
+    val_details = [s.detail for s in parts[0].spans if "(Sales)" in s.location]
+    assert val_details == [{"number_format": '"$"0.0'}] * 3
+
+
+def test_audit_o5_docx_textbox_table_not_nested_and_nested_only_scan(tmp_path):
+    """Office review O5 (f_docx_nested): textboxes do not trigger nested-table unwrapping; plain tables stay fast."""
+    import zipfile
+
+    w_ns = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+    ns = (
+        f'xmlns:w="{w_ns}" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" '
+        'xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" '
+        'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
+        'xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape" '
+        'xmlns:v="urn:schemas-microsoft-com:vml"'
+    )
+    rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    pkg = "http://schemas.openxmlformats.org/package/2006"
+
+    def par(text: str) -> str:
+        return f"<w:p><w:r><w:t>{text}</w:t></w:r></w:p>"
+
+    def row(*cells: str) -> str:
+        return "<w:tr>" + "".join(f"<w:tc>{c}</w:tc>" for c in cells) + "</w:tr>"
+
+    def table(*rows: str) -> str:
+        return "<w:tbl>" + "".join(rows) + "</w:tbl>"
+
+    inner = f"<w:txbxContent>{table(row(par('Checked'), par('yes')))}<w:p/></w:txbxContent>"
+    box = (
+        '<w:r><mc:AlternateContent><mc:Choice Requires="wps"><w:drawing><wp:anchor><a:graphic>'
+        f'<a:graphicData uri="wps"><wps:wsp><wps:txbx>{inner}</wps:txbx></wps:wsp></a:graphicData>'
+        "</a:graphic></wp:anchor></w:drawing></mc:Choice>"
+        f"<mc:Fallback><w:pict><v:shape><v:textbox>{inner}</v:textbox></v:shape></w:pict></mc:Fallback>"
+        "</mc:AlternateContent></w:r>"
+    )
+    body = table(
+        row(par("Item"), par("Qty"), par("Price"), par("Amount")),
+        row(f"<w:p>{box}<w:r><w:t>Widget</w:t></w:r></w:p>", par("2"), par("5.00"), par("10.00")),
+        row(par("Gadget"), par("3"), par("4.00"), par("12.00")),
+    )
+    p = tmp_path / "txbx_tbl.docx"
+    ct = (
+        f'<Types xmlns="{pkg}/content-types">'
+        '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+        '<Default Extension="xml" ContentType="application/xml"/>'
+        '<Override PartName="/word/document.xml" '
+        'ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>'
+    )
+    rels = (
+        f'<Relationships xmlns="{pkg}/relationships">'
+        f'<Relationship Id="rId1" Type="{rel}/officeDocument" Target="word/document.xml"/></Relationships>'
+    )
+    with zipfile.ZipFile(p, "w", zipfile.ZIP_DEFLATED) as zout:
+        zout.writestr("[Content_Types].xml", ct)
+        zout.writestr("_rels/.rels", rels)
+        zout.writestr("word/document.xml", f"<w:document {ns}><w:body>{body}<w:sectPr/></w:body></w:document>")
+
+    parts, warnings = parse(p, "docx")
+    assert_valid_parts(parts)
+    assert parts[0].text.splitlines() == [
+        "Item | Qty | Price | Amount",
+        "Widget | 2 | 5.00 | 10.00",
+        "Gadget | 3 | 4.00 | 12.00",
+    ]
+    assert any("1 text box(es)" in w for w in warnings), warnings
+
+
+def test_audit_o6_pptx_chart_na_value_linked_title_and_area3d(tmp_path):
+    """Office review O6 (f_lost): #N/A value stays in place, linked chart title is read, area3DChart is read."""
+    import re
+    import zipfile
+
+    from pptx import Presentation
+    from pptx.chart.data import CategoryChartData
+    from pptx.enum.chart import XL_CHART_TYPE
+    from pptx.util import Inches
+
+    def build_chart(name: str, kind, change_fn, *, title: str | None = None):
+        cd = CategoryChartData()
+        cd.categories = ["Q1", "Q2", "Q3", "Q4"]
+        cd.add_series("Actual", (10, 20, 30, 40))
+        cd.add_series("Forecast", (11, 21, 31, 41))
+        cd.add_series("Budget", (12, 22, 32, 42))
+        prs = Presentation()
+        slide = prs.slides.add_slide(prs.slide_layouts[6])
+        ch = slide.shapes.add_chart(kind, Inches(1), Inches(1), Inches(6), Inches(4), cd).chart
+        if title:
+            ch.has_title = True
+            ch.chart_title.text_frame.text = title
+        raw = tmp_path / f"_r_{name}"
+        prs.save(raw)
+        dst = tmp_path / name
+        with zipfile.ZipFile(raw, "r") as zin, zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED) as zout:
+            for item in zin.infolist():
+                data = zin.read(item.filename)
+                if re.match(r"ppt/charts/chart.*\.xml$", item.filename):
+                    data = change_fn(data.decode("utf-8")).encode("utf-8")
+                zout.writestr(item.filename, data)
+        return dst
+
+    # A. #N/A in Forecast Q2 keeps Forecast and Budget intact
+    p_na = build_chart("na.pptx", XL_CHART_TYPE.LINE, lambda s: re.sub(r"<c:v>21(\.0)?</c:v>", "<c:v>#N/A</c:v>", s))
+    parts_na, warn_na = parse(p_na, "pptx")
+    assert_valid_parts(parts_na)
+    assert warn_na == []
+    assert "Forecast | 11 | #N/A | 31 | 41" in parts_na[0].text
+    assert "Budget | 12 | 22 | 32 | 42" in parts_na[0].text
+
+    # B. Linked chart title (<c:strRef>) is read
+    link = (
+        '<c:tx><c:strRef><c:f>Sheet1!$A$1</c:f><c:strCache><c:ptCount val="1"/>'
+        '<c:pt idx="0"><c:v>Sales 2025 in USD million</c:v></c:pt></c:strCache></c:strRef></c:tx>'
+    )
+    p_link = build_chart(
+        "linked_title.pptx",
+        XL_CHART_TYPE.LINE,
+        lambda s: re.sub(r"<c:tx>\s*<c:rich>.*?</c:rich>\s*</c:tx>", link, s, count=1, flags=re.S),
+        title="x",
+    )
+    parts_l, warn_l = parse(p_link, "pptx")
+    assert warn_l == []
+    assert parts_l[0].text.splitlines()[0] == "Sales 2025 in USD million"
+
+    # C. 3-D area chart extracts all series
+    p_a3d = build_chart("area3d.pptx", XL_CHART_TYPE.AREA, lambda s: s.replace("c:areaChart", "c:area3DChart"))
+    parts_a3d, warn_a3d = parse(p_a3d, "pptx")
+    assert warn_a3d == []
+    assert "Actual | 10 | 20 | 30 | 40" in parts_a3d[0].text
+    assert "Budget | 12 | 22 | 32 | 42" in parts_a3d[0].text
+
+
+def test_audit_o7_pptx_sparse_bubble_size_xval_and_hostile_ptcount_cap(tmp_path):
+    """Office review O7 (f_bubble): missing bubbleSize/xVal keeps empty slot; hostile idx/ptCount capped at 100k."""
+    import re
+    import time
+    import zipfile
+
+    from pptx import Presentation
+    from pptx.chart.data import BubbleChartData, XyChartData
+    from pptx.enum.chart import XL_CHART_TYPE
+    from pptx.util import Inches
+
+    def build_sparse(name: str, kind, data, elem: str, *, hostile_ptcount: bool = False):
+        prs = Presentation()
+        slide = prs.slides.add_slide(prs.slide_layouts[6])
+        slide.shapes.add_chart(kind, Inches(1), Inches(1), Inches(6), Inches(4), data)
+        raw = tmp_path / f"_r_{name}"
+        prs.save(raw)
+        dst = tmp_path / name
+        with zipfile.ZipFile(raw, "r") as zin, zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED) as zout:
+            for item in zin.infolist():
+                b = zin.read(item.filename)
+                if re.match(r"ppt/charts/chart.*\.xml$", item.filename):
+                    t = b.decode("utf-8")
+                    t, n = re.subn(rf'(<c:{elem}>.*?)<c:pt idx="1">.*?</c:pt>', r"\1", t, count=1, flags=re.S)
+                    assert n == 1
+                    if hostile_ptcount:
+                        pat = rf'(<c:{elem}>.*?)<c:ptCount val="\d+"/>'
+                        t = re.sub(pat, r'\1<c:ptCount val="999999999"/>', t, count=1, flags=re.S)
+                    b = t.encode("utf-8")
+                zout.writestr(item.filename, b)
+        return dst
+
+    bdata = BubbleChartData()
+    bser = bdata.add_series("Deals")
+    for x, y, sz in ((1, 10, 100), (2, 20, 200), (3, 30, 300), (4, 40, 400)):
+        bser.add_data_point(x, y, sz)
+    p_b = build_sparse("sparse_b.pptx", XL_CHART_TYPE.BUBBLE, bdata, "bubbleSize")
+    parts_b, _ = parse(p_b, "pptx")
+    assert_valid_parts(parts_b)
+    assert "Deals (size) | 100 |  | 300 | 400" in parts_b[0].text.splitlines()
+    by_val_b = {parts_b[0].text[s.start : s.end]: s.location for s in parts_b[0].spans if "size" in s.location}
+    assert by_val_b["300"] == "chart 1, series 1 (Deals), size 3"
+
+    xdata = XyChartData()
+    xser = xdata.add_series("Test")
+    for x, y in ((1, 10), (2, 20), (3, 30), (4, 40)):
+        xser.add_data_point(x, y)
+    p_x = build_sparse("sparse_x.pptx", XL_CHART_TYPE.XY_SCATTER, xdata, "xVal")
+    parts_x, _ = parse(p_x, "pptx")
+    assert_valid_parts(parts_x)
+    assert "Test (x) | 1 |  | 3 | 4" in parts_x[0].text.splitlines()
+
+    p_h = build_sparse("hostile_b.pptx", XL_CHART_TYPE.BUBBLE, bdata, "bubbleSize", hostile_ptcount=True)
+    t0 = time.monotonic()
+    parts_h, _ = parse(p_h, "pptx")
+    assert time.monotonic() - t0 < 2.0
+    assert_valid_parts(parts_h)
+
+
+def test_audit_o8_pptx_no_false_hidden_or_autofield_dlbl_warnings(tmp_path):
+    """Office review O8 (f_hidden): hidden pic/empty OLE frame and [VALUE]-only labels give no false warnings."""
+    import re
+    import zipfile
+
+    from pptx import Presentation
+    from pptx.chart.data import CategoryChartData
+    from pptx.enum.chart import XL_CHART_TYPE
+    from pptx.oxml import parse_xml
+    from pptx.util import Inches
+
+    # A. Hidden empty think-cell OLE graphicFrame -> no "hidden shape(s)" warning
+    prs_a = Presentation()
+    sa = prs_a.slides.add_slide(prs_a.slide_layouts[6])
+    sa.shapes.add_textbox(0, 0, Inches(4), Inches(1)).text_frame.text = "Revenue 2025"
+    sa.shapes._spTree.append(
+        parse_xml(
+            '<p:graphicFrame xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" '
+            'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
+            'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+            '<p:nvGraphicFramePr><p:cNvPr id="77" name="think-cell" hidden="1"/>'
+            "<p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr>"
+            '<p:xfrm><a:off x="0" y="0"/><a:ext cx="1" cy="1"/></p:xfrm><a:graphic>'
+            '<a:graphicData uri="http://schemas.openxmlformats.org/presentationml/2006/ole">'
+            '<p:oleObj name="tc" r:id="rId9"><p:embed/></p:oleObj></a:graphicData></a:graphic></p:graphicFrame>'
+        )
+    )
+    pa = tmp_path / "hidden_ole.pptx"
+    prs_a.save(pa)
+    _, wa = parse(pa, "pptx")
+    assert not any("hidden shape" in w for w in wa), wa
+
+    # B. Data label with ONLY automatic [VALUE] field -> no skipped-label warning; text next to field DOES warn
+    cd = CategoryChartData()
+    cd.categories = ["North", "South"]
+    cd.add_series("Sales", (10, 20))
+    prs_b = Presentation()
+    prs_b.slides.add_slide(prs_b.slide_layouts[6]).shapes.add_chart(
+        XL_CHART_TYPE.COLUMN_CLUSTERED, 0, 0, Inches(6), Inches(4), cd
+    )
+    raw_b = tmp_path / "_rb.pptx"
+    prs_b.save(raw_b)
+    show_flags = '<c:showVal val="1"/><c:showCatName val="0"/>'
+    lbl_auto = (
+        '<c:dLbls><c:dLbl><c:idx val="0"/><c:tx><c:rich><a:bodyPr/><a:p>'
+        '<a:fld id="{0F1E2D3C-0000-4000-8000-000000000001}" type="VALUE"><a:t>[VALUE]</a:t></a:fld>'
+        f"</a:p></c:rich></c:tx>{show_flags}</c:dLbl>{show_flags}</c:dLbls>"
+    )
+    lbl_mixed = lbl_auto.replace("</a:fld></a:p>", "</a:fld><a:r><a:t> est.</a:t></a:r></a:p>")
+    for fname, lbl, expect_warn in (("auto_lbl.pptx", lbl_auto, False), ("mixed_lbl.pptx", lbl_mixed, True)):
+        dst = tmp_path / fname
+        with zipfile.ZipFile(raw_b, "r") as zin, zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED) as zout:
+            for item in zin.infolist():
+                b = zin.read(item.filename)
+                if re.match(r"ppt/charts/chart.*\.xml$", item.filename):
+                    b = b.replace(b"<c:cat>", lbl.encode("utf-8") + b"<c:cat>", 1)
+                zout.writestr(item.filename, b)
+        _, wb_w = parse(dst, "pptx")
+        has_w = any("data label(s) with their own text" in w for w in wb_w)
+        assert has_w is expect_warn, (fname, wb_w)
+
+    # C. Hidden picture -> image warning only, no "hidden shape(s)" warning
+    png = tmp_path / "dot.png"
+    png.write_bytes(make_tiny_png_bytes())
+    prs_c = Presentation()
+    sc = prs_c.slides.add_slide(prs_c.slide_layouts[6])
+    sc.shapes.add_textbox(0, 0, Inches(4), Inches(1)).text_frame.text = "Revenue 2025"
+    sc.shapes.add_picture(str(png), Inches(1), Inches(3))._element.nvPicPr.cNvPr.set("hidden", "1")
+    pc = tmp_path / "hidden_pic.pptx"
+    prs_c.save(pc)
+    _, wc = parse(pc, "pptx")
+    assert not any("hidden shape" in w for w in wc), wc
+    assert any("1 image(s)" in w for w in wc), wc
