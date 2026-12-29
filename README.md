@@ -225,6 +225,7 @@ Files over a limit are refused with an error, not truncated. The exceptions say 
 - Several crawl calls sent at once that together keep more than 500 MB can remove each other's downloads. You then get `Unknown or expired source ID`, never another file.
 - A file whose name or MIME type contradicts its content is refused.
 - A verified quote proves that the words are on the page. It does not prove that DeepSeek understood them, found everything, or kept a governing "not" or "except" just outside the quote. Text that is invisible on the page also counts.
+- Only calculations that DeepSeek lists are checked. In a live test, `trade_docs` did not list the line amounts of an invoice, so a wrong one was not reported.
 - Field names and descriptions come from DeepSeek unchecked.
 - Each call reads one document. To compare related documents, such as an invoice and its packing list, extract each one, or merge them into one PDF first.
 - A quote cannot cross a page break, or the end of a numbered part. `verify_quotes` accepts at most 200 quotes per call and 2,000 characters per quote, and returns at most 20 matches per quote (with `match_count` giving the total).
@@ -254,6 +255,6 @@ uv run --all-extras pytest
 
 The automated tests use mocked responses and websites on `127.0.0.1`; they never use the public internet and never call the DeepSeek API. Separately, all four modes were tried by hand against the live API (`deepseek-flash`, December 2026) with a few short synthetic PDFs. One public document each was also tried in `finance` (Apple financial statements), `contract` (UN general conditions, 4 pages) and `general` (a Federal Reserve statement) mode, and every extracted value was correct; `trade_docs` was tried only with synthetic PDFs. The finance instructions about stated units and about periods in names both worked in a live request on the Apple statements.
 
-With the live DeepSeek API, only PDFs were tried. For the other formats and web pages, including the sentence that tells DeepSeek what a "page" is there, extraction was tested only with mocked answers.
+On 30 December 2026, five other small synthetic sources were tried with the live API: a workbook (`finance`), a Word file (`contract`), a presentation (`general`), a CSV file (`trade_docs`) and an HTML page fetched by URL from `127.0.0.1` (`general`). All 69 fields were right, and their quotes were verified and located. Of 8 calculations, 7 matched; the eighth was a wrong total planted in the workbook, and it was reported as `mismatch`. An order to AI systems inside the web page was not followed. A wrong line amount planted in the CSV file was not reported, because DeepSeek did not list the line amounts as calculations. Markdown and TXT files and public web pages were not sent to the live API.
 
 Crawling was also tried by hand on public sites on 30 December 2026: reading and quoting a PDF from irs.gov, iana.org at depth 1, finding 119 linked PDFs on one federalreserve.gov page, and rendering one JavaScript page. Private and cloud metadata addresses were refused.
