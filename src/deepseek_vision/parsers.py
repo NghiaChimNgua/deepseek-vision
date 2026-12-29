@@ -30,13 +30,15 @@ MAX_ZIP_RATIO = 100
 _MIN_ZIP_RATIO_CHECK_BYTES = 1 * 1024 * 1024  # avoid false positives on tiny repetitive XML members
 MAX_TEXT_CHARS = 20_000_000
 MAX_PART_TARGET_CHARS = 20_000
+MAX_PART_TARGET_BLOCKS = 150  # keeps long tables within a single 32k-token extraction answer
 MAX_BLOCK_CHARS = 200_000
 MAX_PART_CHARS = 200_000
 MAX_SHEET_CELLS = 200_000
 MAX_SLIDES = 500
 MAX_TABLE_COLSPAN = 1_000
 _MAX_COLSPAN_PAD = 50
-_MAX_XLSX_COL_GAP = 20
+_MAX_XLSX_COL_GAP = 100
+_MAX_XLSX_SHEET_PAD = 100_000
 
 _OLE2_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
 _ZIP_MAGIC = b"PK\x03\x04"
@@ -383,7 +385,11 @@ def _assemble_parts(
         else:
             if has_started and chunks:
                 projected = cursor + 1 + block_len
-                if cursor >= MAX_PART_TARGET_CHARS or projected > MAX_PART_CHARS:
+                if (
+                    len(chunks) >= MAX_PART_TARGET_BLOCKS
+                    or cursor >= MAX_PART_TARGET_CHARS
+                    or projected > MAX_PART_CHARS
+                ):
                     flush()
                     split_index += 1
                     has_started = True
@@ -521,6 +527,27 @@ def _extract_csv_headers(row: list[str]) -> dict[int, str]:
     return headers
 
 
+_CSV_SEP_HINT_RE = re.compile(r'^"?sep=([^\r\n"])"?$', re.IGNORECASE)
+
+
+def _strip_csv_sep_hint(text: str) -> tuple[str | None, str]:
+    """Extract Excel's leading 'sep=<char>' hint line if present, returning (delimiter, remaining_text)."""
+    first_nl = text.find("\n")
+    first_cr = text.find("\r")
+    if first_nl == -1 and first_cr == -1:
+        first_line, rest = text, ""
+    elif first_cr != -1 and (first_nl == -1 or first_cr < first_nl):
+        first_line = text[:first_cr]
+        rest = text[first_cr + 2 :] if text[first_cr : first_cr + 2] == "\r\n" else text[first_cr + 1 :]
+    else:
+        first_line = text[:first_nl]
+        rest = text[first_nl + 1 :]
+    m_sep = _CSV_SEP_HINT_RE.match(first_line)
+    if m_sep:
+        return m_sep.group(1), rest
+    return None, text
+
+
 def _parse_csv(path: Path) -> tuple[list[PartTuple], list[str]]:
     """Parse a CSV/TSV file with sniffed delimiter, encoding fallback, and row/column spans."""
     warnings: list[str] = []
@@ -529,7 +556,13 @@ def _parse_csv(path: Path) -> tuple[list[PartTuple], list[str]]:
     if not text or not text.strip():
         return [PartTuple("rows 0", "", [])], warnings
 
-    delimiter = _sniff_csv_delimiter(text)
+    hint_delim, text = _strip_csv_sep_hint(text)
+    if hint_delim is not None:
+        if not text or not text.strip():
+            return [PartTuple("rows 0", "", [])], warnings
+        delimiter = hint_delim
+    else:
+        delimiter = _sniff_csv_delimiter(text)
     prev_limit = csv.field_size_limit()
     csv.field_size_limit(MAX_BLOCK_CHARS + 1024)
     row_numbers: list[int] = []
@@ -1026,6 +1059,17 @@ def _html_parse_span_attr(val: str | None) -> int:
         return 1
 
 
+def _html_parse_rowspan_attr(val: str | None) -> int:
+    """Parse HTML rowspan: 0 means 'until end of current row group', negative/invalid defaults to 1."""
+    if not val:
+        return 1
+    try:
+        parsed = int(val.strip())
+        return parsed if parsed >= 0 else 1
+    except ValueError:
+        return 1
+
+
 def _html_contains_table_part(el: object, targets: frozenset[str]) -> bool:
     """Return True if el has a visible descendant in targets without crossing into a nested <table>."""
     stack = list(el)
@@ -1054,7 +1098,7 @@ def _html_extract_table(
     row_idx = 0
     active_rowspans: dict[int, int] = {}
 
-    def emit_row(cells: list[object], stray_texts: list[str]) -> Iterable[Block]:
+    def emit_row(cells: list[object], stray_texts: list[str], *, from_tr: bool = False) -> Iterable[Block]:
         nonlocal row_idx
         for stray in stray_texts:
             cleaned = _WS_RE.sub(" ", stray).strip()
@@ -1063,6 +1107,13 @@ def _html_extract_table(
                 loc = _html_with_headings(headings, f"table {t_idx}, text block {state['block']}")
                 yield Block(cleaned, [(0, len(cleaned), loc, {})], None)
         if not cells:
+            if from_tr:
+                row_idx += 1
+                for col in list(active_rowspans):
+                    if active_rowspans[col] > 0:
+                        active_rowspans[col] -= 1
+                        if active_rowspans[col] <= 0:
+                            del active_rowspans[col]
             return
         row_idx += 1
         items: list[tuple[str, str, dict[str, str]]] = []
@@ -1071,18 +1122,21 @@ def _html_extract_table(
 
         def consume_rowspans() -> None:
             nonlocal col_cursor
-            while active_rowspans.get(col_cursor, 0) > 0:
+            while col_cursor in active_rowspans:
                 items.append(("", "", {}))
-                active_rowspans[col_cursor] -= 1
-                if active_rowspans[col_cursor] <= 0:
-                    del active_rowspans[col_cursor]
+                rem = active_rowspans[col_cursor]
+                if rem > 0:
+                    if rem <= 1:
+                        del active_rowspans[col_cursor]
+                    else:
+                        active_rowspans[col_cursor] = rem - 1
                 col_cursor += 1
 
         for cell in cells:
             consume_rowspans()
             cell_idx += 1
             colspan = _html_parse_span_attr(cell.attrib.get("colspan"))
-            rowspan = _html_parse_span_attr(cell.attrib.get("rowspan"))
+            rowspan = _html_parse_rowspan_attr(cell.attrib.get("rowspan"))
             if colspan > MAX_TABLE_COLSPAN or rowspan > MAX_TABLE_COLSPAN:
                 state["huge_spans"] += 1
                 if colspan > MAX_TABLE_COLSPAN:
@@ -1090,22 +1144,25 @@ def _html_extract_table(
                 if rowspan > MAX_TABLE_COLSPAN:
                     rowspan = 1
             width = min(colspan, _MAX_COLSPAN_PAD)
-            height = min(rowspan, _MAX_COLSPAN_PAD)
+            height = min(rowspan, _MAX_COLSPAN_PAD) if rowspan > 0 else 0
             text = _html_collect_inline(cell, state, style_blocks=style_blocks)
             loc = _html_with_headings(headings, f"table {t_idx}, row {row_idx}, cell {cell_idx}")
             items.append((text, loc, {}))
-            if height > 1:
+            if rowspan == 0:
                 for offset in range(width):
-                    active_rowspans[col_cursor + offset] = max(
-                        active_rowspans.get(col_cursor + offset, 0), height - 1
-                    )
+                    active_rowspans[col_cursor + offset] = -1
+            elif height > 1:
+                for offset in range(width):
+                    cur = active_rowspans.get(col_cursor + offset, 0)
+                    if cur != -1:
+                        active_rowspans[col_cursor + offset] = max(cur, height - 1)
             for _ in range(width - 1):
                 items.append(("", "", {}))
             col_cursor += width
 
         # Decrement any remaining active rowspans in columns beyond the last explicit cell.
         for col in list(active_rowspans):
-            if col >= col_cursor:
+            if col >= col_cursor and active_rowspans[col] > 0:
                 active_rowspans[col] -= 1
                 if active_rowspans[col] <= 0:
                     del active_rowspans[col]
@@ -1176,6 +1233,10 @@ def _html_extract_table(
     row_or_cell = frozenset({"tr", "td", "th"})
     while stack:
         kind, payload = stack.pop()
+        if kind == "end_group":
+            yield from flush_loose()
+            active_rowspans.clear()
+            continue
         if kind == "text":
             txt = _WS_RE.sub(" ", str(payload)).strip()
             if txt:
@@ -1202,10 +1263,20 @@ def _html_extract_table(
         elif tag == "tr":
             yield from flush_loose()
             cells, stray = collect_tr_cells(node)
-            yield from emit_row(cells, stray)
+            yield from emit_row(cells, stray, from_tr=True)
         elif tag in ("td", "th"):
             loose_cells.append(node)
-        elif tag in ("thead", "tbody", "tfoot") or (tag != "table" and _html_contains_table_part(node, row_or_cell)):
+        elif tag in ("thead", "tbody", "tfoot"):
+            yield from flush_loose()
+            active_rowspans.clear()
+            stack.append(("end_group", None))
+            for sub in reversed(list(node)):
+                if sub.tail and sub.tail.strip():
+                    stack.append(("text", sub.tail))
+                stack.append(("el", sub))
+            if node.text and node.text.strip():
+                stack.append(("text", node.text))
+        elif tag != "table" and _html_contains_table_part(node, row_or_cell):
             yield from flush_loose()
             for sub in reversed(list(node)):
                 if sub.tail and sub.tail.strip():
@@ -2040,28 +2111,60 @@ def _parse_docx(path: Path) -> tuple[list[PartTuple], list[str]]:
         yield from footer_blocks
 
         # Reachable footnotes, endnotes, and comments
+        def note_order_map(ref_local: str) -> dict[str, int]:
+            ref_tag = _wtag(ref_local)
+            id_attr = _wtag("id")
+            custom_attr = _wtag("customMarkFollows")
+            skip_tags = (_wtag("del"), _wtag("moveFrom"))
+            order: dict[str, int] = {}
+            num = 0
+            walk_stack = list(reversed(list(doc.element.body)))
+            while walk_stack:
+                el = walk_stack.pop()
+                if el.tag in skip_tags:
+                    continue
+                if el.tag == ref_tag:
+                    if (el.get(custom_attr) or "").lower() in ("1", "true", "on"):
+                        continue
+                    ref_id = el.get(id_attr, "")
+                    if ref_id and ref_id not in order:
+                        num += 1
+                        order[ref_id] = num
+                    continue
+                for ch in reversed(list(el)):
+                    walk_stack.append(ch)
+            return order
+
+        fn_numbers = note_order_map("footnoteReference")
+        en_numbers = note_order_map("endnoteReference")
+
         for rel in doc.part.rels.values():
             if rel.is_external:
                 continue
             reltype = rel.reltype
             if reltype.endswith("/footnotes") or reltype.endswith("/endnotes"):
                 note_kind = "footnote" if reltype.endswith("/footnotes") else "endnote"
+                note_numbers = fn_numbers if note_kind == "footnote" else en_numbers
                 try:
                     note_root = etree.fromstring(rel.target_part.blob, parser=_SAFE_XML_PARSER)
                 except Exception:
                     continue
                 for note in note_root.findall(_wtag(note_kind)):
                     note_type = note.get(_wtag("type"), "")
-                    note_id = note.get(_wtag("id"), "")
-                    if note_type in ("separator", "continuationSeparator") or note_id in ("-1", "0", ""):
+                    if note_type in ("separator", "continuationSeparator", "continuationNotice"):
                         continue
+                    note_id = note.get(_wtag("id"), "")
+                    display_num = note_numbers.get(note_id)
+                    note_label = (
+                        f"{note_kind} {display_num}" if display_num is not None else f"{note_kind} without number"
+                    )
                     yield from _docx_iter_container(
                         note,
                         style_names,
                         numbered_styles,
                         counters,
-                        prefix=f"{note_kind} {note_id}, ",
-                        single_label=f"{note_kind} {note_id}",
+                        prefix=f"{note_label}, ",
+                        single_label=note_label,
                     )
             elif reltype.endswith("/comments"):
                 try:
@@ -2139,6 +2242,17 @@ def _format_xlsx_timedelta(value: dt.timedelta) -> str:
     if seconds:
         return f"{sign}{hours}:{minutes:02d}:{seconds:02d}"
     return f"{sign}{hours}:{minutes:02d}"
+
+
+_XLSX_CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
+
+
+def _clean_xlsx_text(text: str) -> str:
+    """Decode Excel _xHHHH_ escapes in text values, normalize CR/CRLF to LF, and drop other control chars."""
+    from openpyxl.utils.escape import unescape as xlsx_unescape
+
+    cleaned = xlsx_unescape(text).replace("\r\n", "\n").replace("\r", "\n")
+    return _XLSX_CONTROL_RE.sub("", cleaned)
 
 
 def _format_xlsx_value(value: object, raw_value: str | None = None) -> str:
@@ -2323,6 +2437,7 @@ def _parse_xlsx(path: Path) -> tuple[list[PartTuple], list[str]]:
             raw_v = element.findtext(VALUE_TAG, None)
             cell = super().parse_cell(element)
             cell["raw_value"] = raw_v
+            cell["cell_type"] = element.get("t")
             if element.get("t") == "inlineStr":
                 inline_el = element.find(INLINE_STRING)
                 if inline_el is not None:
@@ -2348,6 +2463,18 @@ def _parse_xlsx(path: Path) -> tuple[list[PartTuple], list[str]]:
         except Exception:
             raise DocumentError("The xlsx file is corrupt or could not be opened.") from None
 
+        if not wb.sheetnames:
+            raise DocumentError(
+                "No worksheet of this workbook could be read. "
+                "If it was saved as Strict Open XML, save it as a normal .xlsx workbook."
+            )
+
+        date_formats = set(getattr(wb, "_date_formats", ()))
+        for s_idx, style in enumerate(getattr(wb, "_cell_styles", ())):
+            nfid = getattr(style, "numFmtId", 0)
+            if 27 <= nfid <= 36 or 50 <= nfid <= 58:
+                date_formats.add(s_idx)
+
         for sheet_name in wb.sheetnames:
             ws = wb[sheet_name]
             if not hasattr(ws, "_get_source"):
@@ -2361,18 +2488,20 @@ def _parse_xlsx(path: Path) -> tuple[list[PartTuple], list[str]]:
             sheet_row_nums: list[int] = []
             non_empty_cells = 0
             uncached_formulas = 0
+            sheet_pad_count = 0
+            shortened_gap = False
             hidden_rows: list[int] = []
             hidden_col_ranges: list[str] = []
 
             def iter_sheet_blocks() -> Iterable[Block]:
-                nonlocal non_empty_cells, uncached_formulas
+                nonlocal non_empty_cells, uncached_formulas, sheet_pad_count, shortened_gap
                 with ws._get_source() as src:
                     parser = _DualSheetParser(
                         src,
                         rich_shared_strings,
                         data_only=True,
                         epoch=wb.epoch,
-                        date_formats=wb._date_formats,
+                        date_formats=date_formats,
                         timedelta_formats=wb._timedelta_formats,
                     )
                     for row_idx, raw_cells in parser.parse():
@@ -2381,6 +2510,9 @@ def _parse_xlsx(path: Path) -> tuple[list[PartTuple], list[str]]:
                         for cell in raw_cells:
                             val = cell.get("value")
                             raw_formula = cell.get("formula")
+                            cell_type = cell.get("cell_type")
+                            if val is None and cell_type == "str":
+                                continue
                             if val is None and raw_formula is None:
                                 continue
 
@@ -2413,6 +2545,8 @@ def _parse_xlsx(path: Path) -> tuple[list[PartTuple], list[str]]:
                                 cell_text = formula_str
                                 uncached_formulas += 1
                             else:
+                                if isinstance(val, str) and cell_type in ("s", "inlineStr", "str"):
+                                    val = _clean_xlsx_text(val)
                                 raw_v = cell.get("raw_value")
                                 cell_text = _format_xlsx_value(val, raw_v if isinstance(raw_v, str) else None)
                                 if not cell_text:
@@ -2421,10 +2555,12 @@ def _parse_xlsx(path: Path) -> tuple[list[PartTuple], list[str]]:
                             col_idx = int(cell["column"])
                             gap = col_idx - prev_col - 1
                             if gap > 0:
-                                if prev_col == 0:
-                                    pad = gap if gap <= _MAX_XLSX_COL_GAP else 0
+                                if gap <= _MAX_XLSX_COL_GAP and sheet_pad_count + gap <= _MAX_XLSX_SHEET_PAD:
+                                    pad = gap
+                                    sheet_pad_count += pad
                                 else:
-                                    pad = gap if gap <= _MAX_XLSX_COL_GAP else 1
+                                    pad = 0 if prev_col == 0 else 1
+                                    shortened_gap = True
                                 for _ in range(pad):
                                     items.append(("", "", {}))
                             prev_col = col_idx
@@ -2480,6 +2616,11 @@ def _parse_xlsx(path: Path) -> tuple[list[PartTuple], list[str]]:
                 warnings.append(
                     f'Sheet "{sheet_name}" has {uncached_formulas} formula cell(s) without cached values; '
                     "formula text shown instead."
+                )
+            if shortened_gap:
+                warnings.append(
+                    f'Sheet "{sheet_name}" has cells that are far apart; '
+                    "some empty places between them are left out. Use the cell locations."
                 )
             if hidden_rows:
                 hidden_rows.sort()
@@ -2626,8 +2767,161 @@ def _pptx_series_x_values(series: object) -> list[str]:
     return [val for _, val in pts]
 
 
+def _xml_local(el: etree._Element) -> str:
+    return el.tag.rsplit("}", 1)[-1] if isinstance(el.tag, str) else ""
+
+
+def _xml_child(el: etree._Element, local_name: str) -> etree._Element | None:
+    return next((ch for ch in el if _xml_local(ch) == local_name), None)
+
+
+def _pptx_chart_epoch(chart: object) -> dt.datetime:
+    """Return MAC_EPOCH if chartSpace sets c:date1904 to true, else WINDOWS_EPOCH."""
+    from openpyxl.utils.datetime import MAC_EPOCH, WINDOWS_EPOCH
+
+    chart_space = getattr(chart, "_chartSpace", None)
+    if chart_space is None:
+        return WINDOWS_EPOCH
+    el = _xml_child(chart_space, "date1904")
+    if el is not None and (el.get("val", "1") or "").lower() in ("1", "true"):
+        return MAC_EPOCH
+    return WINDOWS_EPOCH
+
+
+def _pptx_chart_categories(plot: object, epoch: dt.datetime) -> list[str]:
+    """Read chart plot categories, supporting multi-level hierarchies, date serials, and clean numbers."""
+    from openpyxl.styles.numbers import is_date_format
+    from openpyxl.utils.datetime import from_excel
+
+    try:
+        plot_cats = plot.categories
+        if getattr(plot_cats, "depth", 1) > 1:
+            return [
+                _pptx_clean_text(" ".join(p for p in (_pptx_clean_text(str(x)) for x in tup) if p))
+                for tup in plot_cats.flattened_labels
+            ]
+    except Exception:
+        pass
+
+    plot_el = getattr(plot, "_element", None)
+    if plot_el is not None:
+        first_ser = _xml_child(plot_el, "ser")
+        cat_el = _xml_child(first_ser, "cat") if first_ser is not None else None
+        if cat_el is not None:
+            num_ref = _xml_child(cat_el, "numRef")
+            num_box = _xml_child(num_ref, "numCache") if num_ref is not None else _xml_child(cat_el, "numLit")
+            if num_box is not None:
+                fmt_el = _xml_child(num_box, "formatCode")
+                cache_fmt = fmt_el.text.strip() if (fmt_el is not None and fmt_el.text) else ""
+                pts: dict[int, str] = {}
+                max_idx = -1
+                for ch in num_box:
+                    if _xml_local(ch) != "pt":
+                        continue
+                    v_el = _xml_child(ch, "v")
+                    if v_el is None or v_el.text is None:
+                        continue
+                    try:
+                        idx = int(ch.get("idx", str(len(pts))))
+                    except ValueError:
+                        idx = len(pts)
+                    raw = v_el.text.strip()
+                    pt_fmt = (ch.get("formatCode") or "").strip() or cache_fmt
+                    formatted = raw
+                    try:
+                        if pt_fmt and is_date_format(pt_fmt):
+                            dt_val = from_excel(float(raw), epoch)
+                            formatted = _format_xlsx_value(dt_val)
+                        else:
+                            num = int(raw) if ("." not in raw and "e" not in raw.lower()) else float(raw)
+                            formatted = _format_xlsx_value(num, raw)
+                    except (ValueError, OverflowError):
+                        formatted = raw
+                    pts[idx] = formatted
+                    if idx > max_idx:
+                        max_idx = idx
+                pt_count_el = _xml_child(num_box, "ptCount")
+                try:
+                    count = max(int(pt_count_el.get("val", "0")) if pt_count_el is not None else 0, max_idx + 1)
+                except ValueError:
+                    count = max_idx + 1
+                if count > 0:
+                    return [pts.get(i, "") for i in range(count)]
+
+    try:
+        return [_pptx_clean_text(str(c)) for c in plot.categories]
+    except Exception:
+        return []
+
+
+def _pptx_dlbl_unlinked_format(container: etree._Element | None) -> str:
+    """Return c:numFmt/@formatCode when sourceLinked is explicitly false ('0'/'false'), else ''."""
+    if container is None:
+        return ""
+    num_fmt = _xml_child(container, "numFmt")
+    if num_fmt is None:
+        return ""
+    if (num_fmt.get("sourceLinked", "1") or "").lower() in ("0", "false"):
+        return (num_fmt.get("formatCode") or "").strip()
+    return ""
+
+
+def _pptx_series_value_formats(
+    plot_el: etree._Element | None,
+    ser_el: etree._Element | None,
+) -> tuple[str, dict[int, str]]:
+    """Return (default_format, per_point_format_overrides) for a chart series."""
+    plot_dlbl_fmt = _pptx_dlbl_unlinked_format(_xml_child(plot_el, "dLbls") if plot_el is not None else None)
+    ser_dlbls = _xml_child(ser_el, "dLbls") if ser_el is not None else None
+    ser_dlbl_fmt = _pptx_dlbl_unlinked_format(ser_dlbls)
+
+    pt_dlbl_fmts: dict[int, str] = {}
+    if ser_dlbls is not None:
+        for ch in ser_dlbls:
+            if _xml_local(ch) != "dLbl":
+                continue
+            idx_el = _xml_child(ch, "idx")
+            fmt = _pptx_dlbl_unlinked_format(ch)
+            if idx_el is not None and fmt:
+                try:
+                    pt_dlbl_fmts[int(idx_el.get("val", ""))] = fmt
+                except ValueError:
+                    pass
+
+    cache_fmt = ""
+    pt_cache_fmts: dict[int, str] = {}
+    if ser_el is not None:
+        val_el = _xml_child(ser_el, "val")
+        if val_el is None:
+            val_el = _xml_child(ser_el, "yVal")
+        if val_el is not None:
+            num_ref = _xml_child(val_el, "numRef")
+            num_box = _xml_child(num_ref, "numCache") if num_ref is not None else _xml_child(val_el, "numLit")
+            if num_box is not None:
+                fmt_el = _xml_child(num_box, "formatCode")
+                if fmt_el is not None and fmt_el.text:
+                    cache_fmt = fmt_el.text.strip()
+                for ch in num_box:
+                    if _xml_local(ch) != "pt":
+                        continue
+                    pt_fmt = (ch.get("formatCode") or "").strip()
+                    if pt_fmt:
+                        try:
+                            pt_cache_fmts[int(ch.get("idx", ""))] = pt_fmt
+                        except ValueError:
+                            pass
+
+    dlbl_default = ser_dlbl_fmt or plot_dlbl_fmt
+    default_fmt = dlbl_default or cache_fmt
+    per_point: dict[int, str] = {}
+    if not dlbl_default:
+        per_point.update(pt_cache_fmts)
+    per_point.update(pt_dlbl_fmts)
+    return default_fmt, per_point
+
+
 def _pptx_extract_chart_blocks(shape: object, loc_prefix: str) -> list[Block]:
-    """Extract title, categories, XY x-values, and series values from a python-pptx chart shape."""
+    """Extract title, categories, XY x-values, and series values (with number_format) from a python-pptx chart."""
     blocks: list[Block] = []
     try:
         chart = shape.chart
@@ -2642,13 +2936,11 @@ def _pptx_extract_chart_blocks(shape: object, loc_prefix: str) -> list[Block]:
     except Exception:
         pass
 
+    epoch = _pptx_chart_epoch(chart)
     try:
         for plot in chart.plots:
-            cats: list[str] = []
-            try:
-                cats = [_pptx_clean_text(str(c)) for c in plot.categories]
-            except Exception:
-                cats = []
+            plot_el = getattr(plot, "_element", None)
+            cats = _pptx_chart_categories(plot, epoch)
             if any(cats):
                 cat_items: list[tuple[str, str, dict[str, str]]] = [("", "", {})]
                 for c_i, c_val in enumerate(cats, start=1):
@@ -2658,6 +2950,8 @@ def _pptx_extract_chart_blocks(shape: object, loc_prefix: str) -> list[Block]:
                     blocks.append(blk)
             for s_idx, series in enumerate(plot.series, start=1):
                 s_name = _pptx_clean_text(str(series.name or "")) or f"Series {s_idx}"
+                ser_el = getattr(series, "_element", None)
+                default_fmt, per_point_fmts = _pptx_series_value_formats(plot_el, ser_el)
                 x_vals = [] if any(cats) else _pptx_series_x_values(series)
                 if x_vals:
                     x_items: list[tuple[str, str, dict[str, str]]] = [
@@ -2679,7 +2973,9 @@ def _pptx_extract_chart_blocks(shape: object, loc_prefix: str) -> list[Block]:
                         v_loc = f"{loc_prefix}, series {s_idx} ({s_name}), x={x_vals[v_idx - 1]}"
                     else:
                         v_loc = f"{loc_prefix}, series {s_idx} ({s_name}), value {v_idx}"
-                    items.append((v_txt, v_loc, {}))
+                    v_fmt = per_point_fmts.get(v_idx - 1, default_fmt)
+                    v_detail = {"number_format": v_fmt} if (v_fmt and v_fmt.lower() != "general") else {}
+                    items.append((v_txt, v_loc, v_detail))
                 blk = _join_cells(items)
                 if blk.text:
                     blocks.append(blk)
@@ -2736,7 +3032,12 @@ def _parse_pptx(path: Path) -> tuple[list[PartTuple], list[str]]:
                 c_idx = 0
                 for tc in tr.findall(tc_tag):
                     c_idx += 1
-                    if tc.get("hMerge") in ("1", "true") or tc.get("vMerge") in ("1", "true"):
+                    is_hmerge = tc.get("hMerge") in ("1", "true")
+                    is_vmerge = tc.get("vMerge") in ("1", "true")
+                    if is_vmerge:
+                        items.append(("", "", {}))
+                        continue
+                    if is_hmerge:
                         continue
                     gspan = _html_parse_span_attr(tc.get("gridSpan"))
                     if gspan > MAX_TABLE_COLSPAN:

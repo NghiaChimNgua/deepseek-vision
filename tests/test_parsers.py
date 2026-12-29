@@ -1238,7 +1238,7 @@ def test_xlsx_empty_cells_comments_charts_textboxes_durations_big_ints_and_dtd_b
     ws["A2"] = "Rent"
     ws["C2"] = 500  # B2 is empty -> must produce "Rent |  | 500"
     ws["A3"] = "Far"
-    ws["AZ3"] = "End"  # gap > 20 columns -> capped padding
+    ws.cell(3, 150, "End")  # gap > 100 columns -> capped padding
     ws["A4"] = dt.timedelta(hours=36)
     ws["A4"].number_format = "[h]:mm"
     ws["B4"] = dt.timedelta(hours=36, minutes=5, seconds=12)
@@ -2005,3 +2005,494 @@ def test_parse_without_file_extension(tmp_path, fmt):
         macro_no_ext = make_macro_zip(with_ext, tmp_path / f"src_{fmt}_macro")
         with pytest.raises(DocumentError, match="Macro-enabled"):
             parse(macro_no_ext, fmt)
+
+
+def test_audit_g1_01_pptx_vertical_merge_keeps_empty_slot(tmp_path):
+    """Audit item 1 (v_e3): PPTX vMerge cells keep an empty slot; hMerge-only stays skipped."""
+    from pptx import Presentation
+    from pptx.util import Inches
+
+    rows = [
+        ["Region", "Product", "2025", "2026"],
+        ["North", "Widget", "10", "20"],
+        ["", "Gadget", "30", "40"],
+        ["South", "Widget", "50", "60"],
+    ]
+    prs = Presentation()
+    s1 = prs.slides.add_slide(prs.slide_layouts[6])
+    t1 = s1.shapes.add_table(4, 4, Inches(1), Inches(1), Inches(6), Inches(2)).table
+    for r in range(4):
+        for c in range(4):
+            t1.cell(r, c).text = rows[r][c]
+    t1.cell(1, 0).merge(t1.cell(2, 0))
+
+    s2 = prs.slides.add_slide(prs.slide_layouts[6])
+    t2 = s2.shapes.add_table(3, 4, Inches(1), Inches(1), Inches(6), Inches(2)).table
+    for r in range(3):
+        for c in range(4):
+            t2.cell(r, c).text = "" if (r in (0, 1) and c in (0, 1) and (r, c) != (0, 0)) else f"r{r+1}c{c+1}"
+    t2.cell(0, 0).merge(t2.cell(1, 1))
+
+    p = tmp_path / "merge.pptx"
+    prs.save(p)
+    parts, _ = parse(p, "pptx")
+    assert_valid_parts(parts)
+    assert parts[0].text.splitlines()[2] == " | Gadget | 30 | 40"
+    assert parts[1].text.splitlines()[1] == " |  | r2c3 | r2c4"
+
+
+def test_audit_g1_02_docx_footnotes_endnotes_word_numbering_and_zero_id(tmp_path):
+    """Audit item 2 (v_e6): skip notes only by w:type and number by document-order body references."""
+    import zipfile
+
+    import docx
+
+    w_ns = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+    r_ns = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    ct_fn = "application/vnd.openxmlformats-officedocument.wordprocessingml.footnotes+xml"
+    ct_en = "application/vnd.openxmlformats-officedocument.wordprocessingml.endnotes+xml"
+    rel_fn = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/footnotes"
+    rel_en = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/endnotes"
+
+    def build_doc(name: str, id_a: int, id_b: int, seps: tuple[int, int] | None, *, include_extra: bool = False):
+        base = tmp_path / f"_base_{name}"
+        d = docx.Document()
+        d.add_paragraph("placeholder")
+        d.save(base)
+
+        extra_refs = ""
+        extra_notes = ""
+        if include_extra:
+            extra_refs = (
+                f'<w:r><w:footnoteReference w:customMarkFollows="1" w:id="9"/></w:r>'
+                f'<w:r><w:endnoteReference w:id="0"/></w:r>'
+            )
+            extra_notes = (
+                '<w:footnote w:type="continuationNotice" w:id="8">'
+                "<w:p><w:r><w:t>Continued...</w:t></w:r></w:p></w:footnote>"
+                '<w:footnote w:id="9"><w:p><w:r><w:t>Custom star note.</w:t></w:r></w:p></w:footnote>'
+                '<w:footnote w:id="10"><w:p><w:r><w:t>Orphan note.</w:t></w:r></w:p></w:footnote>'
+            )
+
+        body_xml = (
+            f'<?xml version="1.0" encoding="UTF-8"?>'
+            f'<w:document xmlns:w="{w_ns}" xmlns:r="{r_ns}"><w:body>'
+            f"<w:p><w:r><w:t>Total price 1,250.50</w:t></w:r>"
+            f'<w:r><w:footnoteReference w:id="{id_a}"/></w:r>'
+            f"<w:r><w:t> and more</w:t></w:r>"
+            f'<w:r><w:footnoteReference w:id="{id_b}"/></w:r>'
+            f"{extra_refs}<w:r><w:t>.</w:t></w:r></w:p>"
+            f"</w:body></w:document>"
+        ).encode("utf-8")
+
+        sep_xml = ""
+        if seps is not None:
+            sep_xml = (
+                f'<w:footnote w:type="separator" w:id="{seps[0]}"><w:p><w:r><w:separator/></w:r></w:p></w:footnote>'
+                f'<w:footnote w:type="continuationSeparator" w:id="{seps[1]}">'
+                f"<w:p><w:r><w:continuationSeparator/></w:r></w:p></w:footnote>"
+            )
+        fn_xml = (
+            f'<?xml version="1.0" encoding="UTF-8"?><w:footnotes xmlns:w="{w_ns}">'
+            f"{sep_xml}"
+            f'<w:footnote w:id="{id_a}"><w:p><w:r><w:t>Excludes a penalty of USD 45,000.</w:t></w:r></w:p></w:footnote>'
+            f'<w:footnote w:id="{id_b}"><w:p><w:r><w:t>Second note.</w:t></w:r></w:p></w:footnote>'
+            f"{extra_notes}</w:footnotes>"
+        ).encode("utf-8")
+        en_xml = (
+            f'<?xml version="1.0" encoding="UTF-8"?><w:endnotes xmlns:w="{w_ns}">'
+            f'<w:endnote w:id="0"><w:p><w:r><w:t>First endnote from zero.</w:t></w:r></w:p></w:endnote>'
+            f'<w:endnote w:id="5"><w:p><w:r><w:t>Unreferenced endnote.</w:t></w:r></w:p></w:endnote>'
+            f"</w:endnotes>"
+        ).encode("utf-8")
+
+        dst = tmp_path / name
+        with zipfile.ZipFile(base, "r") as zin, zipfile.ZipFile(dst, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+            for item in zin.infolist():
+                data = zin.read(item.filename)
+                if item.filename == "word/document.xml":
+                    data = body_xml
+                elif item.filename == "[Content_Types].xml":
+                    add = f'<Override PartName="/word/footnotes.xml" ContentType="{ct_fn}"/>'
+                    if include_extra:
+                        add += f'<Override PartName="/word/endnotes.xml" ContentType="{ct_en}"/>'
+                    data = data.replace(b"</Types>", add.encode("utf-8") + b"</Types>")
+                elif item.filename == "word/_rels/document.xml.rels":
+                    add = f'<Relationship Id="rIdFn99" Type="{rel_fn}" Target="footnotes.xml"/>'
+                    if include_extra:
+                        add += f'<Relationship Id="rIdEn99" Type="{rel_en}" Target="endnotes.xml"/>'
+                    data = data.replace(b"</Relationships>", add.encode("utf-8") + b"</Relationships>")
+                zout.writestr(item.filename, data)
+            zout.writestr("word/footnotes.xml", fn_xml)
+            if include_extra:
+                zout.writestr("word/endnotes.xml", en_xml)
+        return dst
+
+    for fname, id_a, id_b, seps in (
+        ("fn_google.docx", 0, 1, None),
+        ("fn_word.docx", 1, 2, (-1, 0)),
+        ("fn_libre.docx", 2, 3, (0, 1)),
+    ):
+        p = build_doc(fname, id_a, id_b, seps)
+        parts, _ = parse(p, "docx")
+        assert_valid_parts(parts)
+        by_text = {parts[0].text[s.start : s.end]: s.location for s in parts[0].spans}
+        assert by_text.get("Excludes a penalty of USD 45,000.") == "footnote 1", (fname, by_text)
+        assert by_text.get("Second note.") == "footnote 2", (fname, by_text)
+
+    p_extra = build_doc("fn_extra.docx", 0, 2, None, include_extra=True)
+    parts, _ = parse(p_extra, "docx")
+    assert_valid_parts(parts)
+    by_text = {parts[0].text[s.start : s.end]: s.location for s in parts[0].spans}
+    assert "Continued..." not in parts[0].text
+    assert by_text["Custom star note."] == "footnote without number"
+    assert by_text["Orphan note."] == "footnote without number"
+    assert by_text["First endnote from zero."] == "endnote 1"
+    assert by_text["Unreferenced endnote."] == "endnote without number"
+
+
+def test_audit_g1_03_xlsx_empty_string_formula_result_not_uncached(tmp_path):
+    """Audit item 3 (v_e2): XLSX formula with t='str' and empty <v> is empty (no formula text, no warning)."""
+    import re
+    import zipfile
+
+    import openpyxl
+
+    raw = tmp_path / "raw.xlsx"
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Invoice"
+    ws.append(["Item", "Qty", "Price", "Amount"])
+    ws.append(["Bolt", 2, 5, '=IF(B2="","",B2*C2)'])
+    ws.append([None, None, None, '=IF(B3="","",B3*C3)'])
+    ws.append(["Total", None, None, "=SUM(D2:D3)"])
+    ws.append(['=IF(D4>1000,"Discount 5% approved","")'])
+    ws.append(["Uncached", None, None, "=1+1"])
+    wb.save(raw)
+
+    dst = tmp_path / "blank.xlsx"
+    with zipfile.ZipFile(raw, "r") as zin, zipfile.ZipFile(dst, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+        for item in zin.infolist():
+            data = zin.read(item.filename)
+            if item.filename == "xl/worksheets/sheet1.xml":
+                t = data.decode("utf-8")
+                for ref, typ, val in (
+                    ("D2", "", "10"),
+                    ("D3", ' t="str"', ""),
+                    ("D4", "", "10"),
+                    ("A5", ' t="str"', ""),
+                ):
+                    t, n = re.subn(
+                        rf'<c r="{ref}"([^>]*?)(?: t="\w+")?><f>(.*?)</f><v\s*/?>(?:</v>)?</c>',
+                        rf'<c r="{ref}"\1{typ}><f>\2</f><v>{val}</v></c>',
+                        t,
+                    )
+                    assert n == 1
+                data = t.encode("utf-8")
+            zout.writestr(item.filename, data)
+
+    parts, warnings = parse(dst, "xlsx")
+    assert_valid_parts(parts)
+    full = parts[0].text
+    assert "Discount 5% approved" not in full
+    assert 'IF(B3=""' not in full
+    assert "=1+1" in full
+    assert any("1 formula cell(s) without cached values" in w for w in warnings), warnings
+
+
+def test_audit_g1_04_xlsx_unescapes_x000d_and_drops_control_chars(tmp_path):
+    """Audit item 4 (v_e11): decode _xHHHH_ escapes on XLSX text cells, normalize CRLF/CR, drop control chars."""
+    import zipfile
+
+    import openpyxl
+
+    from deepseek_vision.quotes import verify_quote
+
+    raw = tmp_path / "raw_esc.xlsx"
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws["A1"] = "@@A1"
+    ws["B1"] = "@@B1"
+    wb.save(raw)
+
+    dst = tmp_path / "crlf.xlsx"
+    with zipfile.ZipFile(raw, "r") as zin, zipfile.ZipFile(dst, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+        for item in zin.infolist():
+            data = zin.read(item.filename)
+            if b"@@A1" in data:
+                data = data.replace(
+                    b"@@A1",
+                    b"Total due_x000D_\nUSD 1,250.50_x000D_\nNet 30 days_x0007_\tOK",
+                ).replace(b"@@B1", b"part_x0041_5")
+            zout.writestr(item.filename, data)
+
+    parts, _ = parse(dst, "xlsx")
+    assert_valid_parts(parts)
+    txt = parts[0].text
+    assert "_x000D_" not in txt
+    assert "\r" not in txt
+    assert "\x07" not in txt
+    assert "partA5" in txt
+    assert "\tOK" in txt
+    texts = {1: txt}
+    assert verify_quote("USD 1,250.50", texts)["status"] == "verified"
+    assert verify_quote("Total due", texts)["status"] == "verified"
+
+
+def test_audit_g1_05_xlsx_strict_open_xml_raises_document_error(tmp_path):
+    """Audit item 5 (v_e10): Strict Open XML workbook with zero readable sheets raises DocumentError."""
+    import zipfile
+
+    import openpyxl
+
+    raw = tmp_path / "raw_strict.xlsx"
+    wb = openpyxl.Workbook()
+    wb.active.append(["Total due", 1250.5])
+    wb.save(raw)
+
+    subs = [
+        (
+            b"http://schemas.openxmlformats.org/spreadsheetml/2006/main",
+            b"http://purl.oclc.org/ooxml/spreadsheetml/main",
+        ),
+        (
+            b"http://schemas.openxmlformats.org/officeDocument/2006/relationships",
+            b"http://purl.oclc.org/ooxml/officeDocument/relationships",
+        ),
+        (b"http://schemas.openxmlformats.org/drawingml/2006/main", b"http://purl.oclc.org/ooxml/drawingml/main"),
+    ]
+    dst = tmp_path / "strict.xlsx"
+    with zipfile.ZipFile(raw, "r") as zin, zipfile.ZipFile(dst, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+        for item in zin.infolist():
+            data = zin.read(item.filename)
+            for a, b in subs:
+                data = data.replace(a, b)
+            if item.filename == "xl/workbook.xml":
+                data = data.replace(b"<workbook ", b'<workbook conformance="strict" ')
+            zout.writestr(item.filename, data)
+
+    with pytest.raises(
+        DocumentError,
+        match=r"No worksheet of this workbook could be read\. If it was saved as Strict Open XML",
+    ):
+        parse(dst, "xlsx")
+
+
+def test_audit_g1_06_xlsx_east_asian_builtin_date_formats(tmp_path):
+    """Audit item 6 (v_e12): built-in East Asian date numFmtId 27-36 and 50-58 decode to ISO dates."""
+    import re
+    import zipfile
+
+    import openpyxl
+
+    raw = tmp_path / "raw_cjk.xlsx"
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.append(["Invoice date"])
+    for c in range(2, 7):
+        ws.cell(1, c, 46387)
+    wb.save(raw)
+
+    dst = tmp_path / "cjk.xlsx"
+    with zipfile.ZipFile(raw, "r") as zin, zipfile.ZipFile(dst, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+        for item in zin.infolist():
+            data = zin.read(item.filename)
+            if item.filename == "xl/styles.xml":
+                t = data.decode("utf-8")
+                xf = "".join(
+                    f'<xf numFmtId="{i}" fontId="0" fillId="0" borderId="0" applyNumberFormat="1" xfId="0"/>'
+                    for i in (14, 31, 57, 58, 32)
+                )
+                t, n = re.subn(
+                    r"<cellXfs[^>]*>.*?</cellXfs>",
+                    f'<cellXfs count="6"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>{xf}</cellXfs>',
+                    t,
+                    flags=re.S,
+                )
+                assert n == 1
+                data = t.encode("utf-8")
+            elif item.filename == "xl/worksheets/sheet1.xml":
+                t = data.decode("utf-8")
+                for i, ref in enumerate(("B1", "C1", "D1", "E1", "F1"), 1):
+                    t, n = re.subn(rf'<c r="{ref}"[^>]*>', f'<c r="{ref}" s="{i}">', t)
+                    assert n == 1
+                data = t.encode("utf-8")
+            zout.writestr(item.filename, data)
+
+    parts, _ = parse(dst, "xlsx")
+    assert_valid_parts(parts)
+    assert parts[0].text == "Invoice date | 2026-12-31 | 2026-12-31 | 2026-12-31 | 2026-12-31 | 2026-12-31"
+
+
+def test_audit_g1_07_xlsx_wide_column_gaps_up_to_100_and_sheet_cap(tmp_path):
+    """Audit item 7 (v_e12/13): pad gaps up to 100 (leading too), cap per-sheet padding, warn when shortened."""
+    import openpyxl
+
+    p = tmp_path / "gap.xlsx"
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Budget"
+    ws.append(["Item"] + [f"M{i}" for i in range(1, 25)])
+    ws["A2"] = "Bonus"
+    ws["Y2"] = 12000  # gap of 23 empty cells
+    ws["AE3"] = 999  # leading gap of 30 empty cells
+    ws2 = wb.create_sheet("Far")
+    ws2["A1"] = "Start"
+    ws2.cell(1, 150, "FarVal")  # gap of 148 (> 100)
+    wb.save(p)
+
+    parts, warnings = parse(p, "xlsx")
+    assert_valid_parts(parts)
+    budget_lines = parts[0].text.splitlines()
+    assert budget_lines[1].split(" | ") == ["Bonus"] + [""] * 23 + ["12000"]
+    assert budget_lines[2].split(" | ") == [""] * 30 + ["999"]
+    assert not any('Sheet "Budget"' in w and "far apart" in w for w in warnings)
+    assert any(
+        w == 'Sheet "Far" has cells that are far apart; some empty places between them are left out. '
+        "Use the cell locations."
+        for w in warnings
+    ), warnings
+
+
+def test_audit_g1_08_pptx_charts_multilevel_date_categories_and_number_format(tmp_path):
+    """Audit item 8 (v_e17 & v_e1E): multi-level cats, date cats (1900/1904), integer cats, and number_format detail."""
+    import datetime as dt
+    import zipfile
+
+    from pptx import Presentation
+    from pptx.chart.data import CategoryChartData
+    from pptx.enum.chart import XL_CHART_TYPE
+    from pptx.util import Inches
+
+    prs = Presentation()
+    s1 = prs.slides.add_slide(prs.slide_layouts[6])
+    cd1 = CategoryChartData(number_format="0%")
+    for y in ("2025", "2026"):
+        c = cd1.add_category(y)
+        c.add_sub_category("Q1")
+        c.add_sub_category("Q2")
+    cd1.add_series("Margin", (0.105, 0.112, 0.2, 0.25))
+    s1.shapes.add_chart(XL_CHART_TYPE.COLUMN_CLUSTERED, Inches(1), Inches(1), Inches(6), Inches(4), cd1)
+
+    s2 = prs.slides.add_slide(prs.slide_layouts[6])
+    cd2 = CategoryChartData()
+    cd2.categories = [dt.date(2026, 1, 31), dt.date(2026, 2, 28)]
+    cd2.add_series("Sales", (5, 6))
+    s2.shapes.add_chart(XL_CHART_TYPE.LINE, Inches(1), Inches(1), Inches(6), Inches(4), cd2)
+
+    s3 = prs.slides.add_slide(prs.slide_layouts[6])
+    cd3 = CategoryChartData()
+    cd3.categories = [2025, 2026]
+    cd3.add_series("Units", (10, 20))
+    s3.shapes.add_chart(XL_CHART_TYPE.COLUMN_CLUSTERED, Inches(1), Inches(1), Inches(6), Inches(4), cd3)
+
+    raw = tmp_path / "raw_charts.pptx"
+    prs.save(raw)
+
+    # Also patch chart3 with a data label c:numFmt sourceLinked="0" override and chart2 with a 1904 variant check
+    dst = tmp_path / "charts.pptx"
+    with zipfile.ZipFile(raw, "r") as zin, zipfile.ZipFile(dst, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+        for item in zin.infolist():
+            data = zin.read(item.filename)
+            if item.filename == "ppt/charts/chart3.xml":
+                data = data.replace(
+                    b"</c:ser>",
+                    b'<c:dLbls><c:numFmt formatCode="#,##0" sourceLinked="0"/></c:dLbls></c:ser>',
+                )
+            zout.writestr(item.filename, data)
+
+    parts, _ = parse(dst, "pptx")
+    assert_valid_parts(parts)
+    # Slide 1: multi-level categories joined outer-first + 0% number_format detail
+    assert " | 2025 Q1 | 2025 Q2 | 2026 Q1 | 2026 Q2" in parts[0].text
+    by_loc_1 = {s.location: (parts[0].text[s.start : s.end], s.detail) for s in parts[0].spans}
+    assert by_loc_1["chart 1, series 1 (Margin), 2026 Q1"] == ("0.2", {"number_format": "0%"})
+
+    # Slide 2: date categories as ISO dates, General format omitted from detail
+    assert "2026-01-31" in parts[1].text and "2026-02-28" in parts[1].text
+    assert "46053" not in parts[1].text
+    by_loc_2 = {s.location: (parts[1].text[s.start : s.end], s.detail) for s in parts[1].spans}
+    assert by_loc_2["chart 1, series 1 (Sales), 2026-01-31"] == ("5", {})
+
+    # Slide 3: integer numeric categories without .0 + dLbls numFmt sourceLinked="0"
+    assert "2025 | 2026" in parts[2].text and "2025.0" not in parts[2].text
+    by_loc_3 = {s.location: (parts[2].text[s.start : s.end], s.detail) for s in parts[2].spans}
+    assert by_loc_3["chart 1, series 1 (Units), 2025"] == ("10", {"number_format": "#,##0"})
+
+
+def test_audit_g1_09_html_table_empty_tr_rowgroup_and_rowspan_zero(tmp_path):
+    """Audit item 9 (v_e19): empty <tr> consumes rowspans, rowspans end at rowgroup end, rowspan='0' spans group."""
+    html_emptytr = (
+        "<!doctype html><html><body><table>"
+        "<tr><th>Region</th><th>Item</th><th>Q1</th><th>Q2</th></tr>"
+        "<tr><td rowspan=2>North</td><td rowspan=2>Widget</td><td rowspan=2>10</td><td rowspan=2>20</td></tr>"
+        "<tr></tr>"
+        "<tr><td>South</td><td>Gadget</td><td>30</td><td>40</td></tr>"
+        "</table></body></html>"
+    )
+    parts, _ = parse(make_html(tmp_path / "emptytr.html", html_emptytr), "html")
+    assert_valid_parts(parts)
+    assert parts[0].text.splitlines()[-1] == "South | Gadget | 30 | 40"
+    assert any(
+        s.location == "table 1, row 4, cell 1" and parts[0].text[s.start : s.end] == "South" for s in parts[0].spans
+    )
+
+    html_thead = (
+        "<!doctype html><html><body><table>"
+        "<thead><tr><th rowspan=2>Region</th><th>Q1</th><th>Q2</th></tr></thead>"
+        "<tbody><tr><td>South</td><td>30</td><td>40</td></tr>"
+        "<tr><td>North</td><td>31</td><td>41</td></tr></tbody>"
+        "</table></body></html>"
+    )
+    parts, _ = parse(make_html(tmp_path / "thead.html", html_thead), "html")
+    assert_valid_parts(parts)
+    assert parts[0].text.splitlines() == ["Region | Q1 | Q2", "South | 30 | 40", "North | 31 | 41"]
+
+    html_zero = (
+        "<!doctype html><html><body><table><tbody>"
+        "<tr><td rowspan=0>North</td><td>Widget</td><td>10</td></tr>"
+        "<tr><td>Gadget</td><td>30</td></tr>"
+        "<tr><td>Bolt</td><td>50</td></tr>"
+        "</tbody><tbody><tr><td>South</td><td>Nut</td><td>70</td></tr></tbody></table></body></html>"
+    )
+    parts, _ = parse(make_html(tmp_path / "zero.html", html_zero), "html")
+    assert_valid_parts(parts)
+    assert parts[0].text.splitlines() == [
+        "North | Widget | 10",
+        " | Gadget | 30",
+        " | Bolt | 50",
+        "South | Nut | 70",
+    ]
+
+
+def test_audit_g1_10_csv_excel_sep_hint_line(tmp_path):
+    """Audit item 10 (v_e23): Excel 'sep=;' first line sets delimiter, is omitted, and next line is row 1 header."""
+    p = make_csv(tmp_path / "sep.csv", "sep=;\nItem;Price\nWidget;12,50\n")
+    parts, _ = parse(p, "csv")
+    assert_valid_parts(parts)
+    assert parts[0].text == "Item | Price\nWidget | 12,50"
+    by_text = {parts[0].text[s.start : s.end]: s.location for s in parts[0].spans}
+    assert by_text["Item"] == "row 1, column 1"
+    assert by_text["Widget"] == "row 2, column 1 (Item)"
+    assert by_text["12,50"] == "row 2, column 2 (Price)"
+
+
+def test_audit_g1_11_long_table_splits_at_150_blocks(tmp_path):
+    """Audit item 11 (v_n4): end a part after 150 blocks or 20,000 chars, whichever comes first."""
+    assert parsers.MAX_PART_TARGET_BLOCKS == 150
+    rows_csv = ["Item,Description,Qty,Unit price,Amount"] + [
+        f"SKU-{1000+i},Steel bracket {i},{10+i%5},1.25,{(10+i%5)*1.25:.2f}" for i in range(400)
+    ]
+    p_csv = make_csv(tmp_path / "inv400.csv", "\n".join(rows_csv) + "\n")
+    parts_csv, _ = parse(p_csv, "csv")
+    assert_valid_parts(parts_csv)
+    assert len(parts_csv) == 3
+    assert len(parts_csv[0].text.splitlines()) == 150
+    assert len(parts_csv[1].text.splitlines()) == 150
+    assert len(parts_csv[2].text.splitlines()) == 101
+
+    p_xlsx = make_xlsx_rows(tmp_path / "inv400.xlsx", "Invoice", 401)
+    parts_xlsx, _ = parse(p_xlsx, "xlsx")
+    assert_valid_parts(parts_xlsx)
+    assert len(parts_xlsx) == 3
+    assert len(parts_xlsx[0].text.splitlines()) == 150
