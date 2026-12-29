@@ -461,7 +461,7 @@ def _sniff_csv_delimiter(text: str) -> str:
         return ","
 
     best_delim: str | None = None
-    best_score: tuple[int, int] = (-1, -99)
+    best_score: tuple[int, int, int, int] = (-1, -1, -1, -99)
     for priority, delim in enumerate(_CSV_DELIMITERS):
         counts: list[int] = []
         try:
@@ -471,10 +471,13 @@ def _sniff_csv_delimiter(text: str) -> str:
                     counts.append(len(row))
         except csv.Error:
             continue
-        if not counts or min(counts) < 2:
+        # Judge delimiters on multi-column rows so title/section lines above a table do not disqualify them.
+        multi = [c for c in counts if c >= 2]
+        if not multi:
             continue
-        consistent = 1 if len(set(counts)) == 1 else 0
-        score = (consistent, -priority)
+        consistent = 1 if len(set(multi)) == 1 else 0
+        has_coverage = 1 if (len(multi) >= 2 or len(multi) == len(counts)) else 0
+        score = (has_coverage and consistent, consistent, has_coverage, -priority)
         if score > best_score:
             best_score = score
             best_delim = delim

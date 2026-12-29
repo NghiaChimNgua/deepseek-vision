@@ -1554,3 +1554,20 @@ def test_html_linear_time_on_1mb_sup_and_nested_inline(tmp_path, html):
     elapsed = time.process_time() - start
     assert_valid_parts(parts)
     assert elapsed < 2.0
+
+
+def test_csv_title_row_above_table_does_not_disqualify_semicolon_or_tab(tmp_path):
+    # R2: Title line above a semicolon table with decimal commas
+    p1 = make_csv(tmp_path / "titled.csv", "Report\n\nitem;q1;q2\na;1,5;2,5\nb;3,5;4,5\n")
+    parts, _ = parse(p1, "csv")
+    assert_valid_parts(parts)
+    lines = parts[0].text.splitlines()
+    assert lines[0] == "Report"
+    assert lines[1] == "item | q1 | q2"
+    assert lines[2] == "a | 1,5 | 2,5"
+    assert lines[3] == "b | 3,5 | 4,5"
+
+    # Comma CSV with a single stray unquoted semicolon must still choose comma
+    p2 = make_csv(tmp_path / "stray_semi.csv", "a,b\n1,2;3\n4,5\n6,7\n")
+    parts2, _ = parse(p2, "csv")
+    assert parts2[0].text.splitlines()[1] == "1 | 2;3"
