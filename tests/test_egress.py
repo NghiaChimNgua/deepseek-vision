@@ -88,6 +88,7 @@ async def test_public_addresses(address):
         "64:ff9b::7f00:1", "64:ff9b::a9fe:a9fe", "64:ff9b:1::7f00:1",  # NAT64
         "2002:7f00:1::", "2002:c0a8:101::1",  # 6to4
         "2001:0:4136:e378:8000:63bf:3fff:fdd2",  # Teredo
+        "2001:20::1", "2001:30::1", "3fff::1",  # identifiers and documentation, which some Python versions call global
         "::ffff:0:127.0.0.1", "100::1", "not an address",
     ],
 )  # fmt: skip
