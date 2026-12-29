@@ -289,7 +289,8 @@ async def read_source(path: str, pages: str | None = None) -> dict[str, Any]:
 
 def main() -> None:
     # A normal exit would wait for the thread that reads standard input.
-    signal.signal(signal.SIGTERM, lambda *_: (sources.remove_store(), os._exit(143)))
+    for number in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(number, lambda received, _: (sources.remove_store(), os._exit(128 + received)))
     mcp.run()
 
 

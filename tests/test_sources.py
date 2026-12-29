@@ -644,8 +644,11 @@ def test_downloads_are_removed_when_the_server_ends(tmp_path, end):
             time.sleep(0.05)
         time.sleep(1)
         assert list(tmp_path.glob("deepseek-vision-*"))
-        child.stdin.close() if end == "stdin" else child.send_signal(signal.SIGTERM)
-        child.wait(10)
+        if end == "stdin":
+            child.stdin.close()
+        else:
+            child.send_signal(getattr(signal, end.upper()))
+        assert child.wait(10) == {"stdin": 0, "sigterm": 143, "sigint": 130}[end]
     finally:
         child.kill()
     assert not list(tmp_path.glob("deepseek-vision-*"))
