@@ -79,11 +79,19 @@ def test_marks_give_a_warning(tmp_path, mark):
         ("/Subtype/Widget/FT/Btn/T(box)/V/Off/AS/Off", "4"),
         ("/Subtype/Widget/FT/Sig/T(unsigned)", ""),
         ("/Subtype/Widget/FT/Tx/T(hidden)/V(SECRET)/F 2", "SECRET"),
+        ("/Subtype/Widget/FT/Tx/T(print)/V(SECRET)/F 36", "SECRET"),  # only on paper
     ],
 )
 def test_other_annotations_change_nothing(tmp_path, annotation):
     path = make_annotated_pdf(tmp_path / "a.pdf", [annotation])
     assert extract_pages(path) == (1, {1: "Page 1 declared value:"}, [])
+
+
+def test_a_field_that_is_not_on_the_screen_stays_out_next_to_others(tmp_path):
+    unseen = ("/Subtype/Widget/FT/Tx/T(print)/V(SECRET)/F 36", "SECRET")
+    path = make_annotated_pdf(tmp_path / "a.pdf", [unseen, FIELD])
+    text = extract_pages(path)[1][1]
+    assert FIELD[1] in text and "SECRET" not in text
 
 
 def test_the_text_stays_if_the_annotations_cannot_be_added(tmp_path, monkeypatch):

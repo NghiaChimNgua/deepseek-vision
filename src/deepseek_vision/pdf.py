@@ -496,12 +496,15 @@ def _annotations(document: pdfium.PdfDocument, page: pdfium.PdfPage) -> tuple[bo
         if not annotation:
             continue
         kind = pdfium_c.FPDFAnnot_GetSubtype(annotation)
-        if kind not in (pdfium_c.FPDF_ANNOT_LINK, pdfium_c.FPDF_ANNOT_POPUP):
+        flags = pdfium_c.FPDFAnnot_GetFlags(annotation)
+        if flags & _HIDDEN:
+            # FPDFPage_Flatten knows only this flag, and would show what a screen does not.
+            pdfium_c.FPDFAnnot_SetFlags(annotation, flags | pdfium_c.FPDF_ANNOT_FLAG_HIDDEN)
+        elif kind not in (pdfium_c.FPDF_ANNOT_LINK, pdfium_c.FPDF_ANNOT_POPUP):
             annotated = True
-            if not marked and not pdfium_c.FPDFAnnot_GetFlags(annotation) & _HIDDEN:
-                marked = kind in _MARKS or (
-                    kind == pdfium_c.FPDF_ANNOT_WIDGET and _is_ticked_or_signed(document, annotation)
-                )
+            marked = marked or kind in _MARKS or (
+                kind == pdfium_c.FPDF_ANNOT_WIDGET and _is_ticked_or_signed(document, annotation)
+            )
         pdfium_c.FPDFPage_CloseAnnot(annotation)
     return annotated, marked
 
