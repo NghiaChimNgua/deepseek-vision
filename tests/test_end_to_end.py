@@ -136,6 +136,38 @@ async def test_trade_packet(extract, root):
     assert weight_found["evidence"][0]["found_on_pages"] == [3]
 
 
+@pytest.mark.parametrize("format", ["csv", "pdf"])
+async def test_line_amounts_of_an_invoice(extract, root, format):
+    lines = [
+        ("Bamboo chopsticks", "200", "3.10", "620.00"),
+        ("Rattan basket", "40", "12.75", "501.00"),  # wrong: 510.00
+        ("Linen by weight", "2.5", "1.25", "3.13"),  # 3.125, rounded to cents
+        ("Teak spoon", "3", "33.33", "100.00"),  # the unit price is printed rounded
+    ]
+    path = root / f"invoice.{format}"
+    if format == "csv":
+        path.write_text("Goods,Quantity,Unit price,Amount\n" + "".join(",".join(line) + "\n" for line in lines))
+    else:
+        page = canvas.Canvas(str(path))
+        for index, line in enumerate(lines):
+            page.drawString(72, 700 - 14 * index, "  ".join(line))
+        page.save()
+    calculations = []
+    for name, quantity, price, amount in lines:
+        quote = (" | " if format == "csv" else "  ").join((name, quantity, price, amount))
+        operands = [cite(quantity, quote, 1), cite(price, quote, 1)]
+        calculations.append(
+            {"name": name, "operation": "product", "operands": operands, "result": cite(amount, quote, 1)}
+        )
+    result, _ = await extract({"calculations": calculations}, path=path.name, mode="trade_docs")
+    assert [(item["status"], item["computed"]) for item in result["calculations"]] == [
+        ("match", "620.00"), ("mismatch", "510.00"), ("match", "3.125"), ("mismatch", "99.99"),
+    ]  # fmt: skip
+    wrong, rounded = (item["description"] for item in result["discrepancies"])
+    assert "501.00" in wrong and "rounding" not in wrong
+    assert rounded.endswith("may be rounding of the printed values")
+
+
 async def test_page_selection_limits_what_is_sent(extract, root):
     fixtures.make_trade_pdf(root / "packet.pdf")
     result, prompts = await extract({"fields": []}, path="packet.pdf", pages="3")

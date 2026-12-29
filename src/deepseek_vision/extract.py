@@ -39,7 +39,11 @@ MODE_FOCUS: dict[str, str] = {
     'conditional, "quote" is the whole sentence with every condition and exception in it, however long, and "value" '
     "is the operative wording copied from that sentence, not only the amount or date.",
     "trade_docs": "Focus on shipper, consignee, document numbers and dates, Incoterms, ports, HS codes, quantities, "
-    "weights, packages, unit prices and totals. Report values that differ between documents or pages.",
+    "weights, packages, unit prices and totals. Report values that differ between documents or pages. "
+    'Report every line that prints a quantity, a unit price and an amount as a "product" calculation of that quantity '
+    'and unit price, even if the amount looks wrong, and every total as a "sum" calculation of all the amounts it adds '
+    "up. Leave out the product of a line that has a discount, is free of charge, or states its price for another unit "
+    "than its quantity (such as per 100).",
     "general": "Focus on the key facts, names, dates, amounts and conclusions.",
 }
 
