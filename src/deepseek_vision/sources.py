@@ -5,6 +5,7 @@ import atexit
 import hashlib
 import os
 import re
+import secrets
 import shutil
 import tempfile
 import threading
@@ -17,7 +18,7 @@ from pathlib import Path
 from typing import Any, NamedTuple
 from urllib.parse import unquote, urlsplit
 
-from .documents import Document, pdf_document, read_document
+from .documents import Document, pdf_document, read_document, short_name
 from .pdf import ROOT_ENV_VAR, DocumentError, extract_pages, resolve_document, resolve_path
 
 SCHEMA_VERSION = 1
@@ -90,8 +91,9 @@ class _Unsupported(DocumentError):
     pass
 
 
-_lock = threading.Lock()
-_known: dict[str, tuple[Path | None, Source]] = {}  # by ID, oldest first; the path is None for local files
+_lock = threading.RLock()
+# By ID, oldest first: the path (None for local files), the source, and what identifies its content.
+_known: dict[str, tuple[Path | None, Source, str | None]] = {}
 _store: Path | None = None
 
 
@@ -105,11 +107,17 @@ async def open_document(
     file, source = await resolve(path, resolve_pdf)
 
     def read() -> Document:
-        if source.format == "pdf":
-            document = pdf_document(*extract_pdf(file, pages))
-        else:
-            document = read_document(file, source.format, pages)
-        if source.sha256 != _digest(file):
+        try:
+            if source.format == "pdf":
+                document = pdf_document(*extract_pdf(file, pages))
+            else:
+                document = read_document(file, source.format, pages)
+        except DocumentError:
+            if source.sha256 and not file.exists():
+                raise DocumentError("The file of this source is gone. Crawl or discover it again.") from None
+            raise
+        # The path was resolved before; now it may lead through a link.
+        if source.sha256 != _digest(file) or os.path.realpath(file) != str(file):
             raise DocumentError("The document changed while it was being read. Try again.")
         return document
 
@@ -137,7 +145,7 @@ def _resolve_local(path: str, resolve_pdf: Callable[[str], Path]) -> tuple[Path,
     if not isinstance(path, str) or not _ID.fullmatch(path):
         return _describe(path, resolve_pdf)
     with _lock:
-        file, source = _known.get(path, (None, None))
+        file, source, content = _known.get(path, (None, None, None))
     if source is None:
         raise DocumentError("Unknown or expired source ID. Call discover_sources again, or pass the path or URL.")
     if source.status == "failed":
@@ -147,7 +155,7 @@ def _resolve_local(path: str, resolve_pdf: Callable[[str], Path]) -> tuple[Path,
     try:
         if file is None:
             file = resolve_path(source.origin)  # again, because a link may point elsewhere now
-        unchanged = file.is_file() and file.stat().st_size == source.size and _digest(file) == source.sha256
+        unchanged = file.is_file() and content is not None and _content_key(file) == content
     except (OSError, DocumentError):
         unchanged = False
     if not unchanged:
@@ -222,14 +230,14 @@ def _describe(path: str, resolve_pdf: Callable[[str], Path] = resolve_document, 
         size = file.stat().st_size
     except OSError:
         size = None  # reading it gives the error
-    digest, origin = _digest(file), _relative(file)
+    digest, content, origin = _digest(file), _content_key(file), _relative(file)
     source = Source(
-        id=_make_id(origin, digest or str(size)),
+        id=_make_id(origin, content),
         type="local_file",
         format=format,
         origin=origin,
         final_url=None,
-        filename=file.name,
+        filename=short_name(file.name),
         mime_type=None,
         size=size,
         sha256=digest,
@@ -238,7 +246,8 @@ def _describe(path: str, resolve_pdf: Callable[[str], Path] = resolve_document, 
         depth=depth,
         status="ready",
     )
-    _remember(None, source)
+    source = _remember(None, source, content)
+    _evict({source.id})
     return file, source
 
 
@@ -272,14 +281,14 @@ def _discover_local(
 
     found: list[Source] = []
     unsupported: Counter[str] = Counter()
-    seen = unlisted = closed = 0
+    seen = unlisted = closed = unreadable = 0
     folders = [(top, 0)]
     while folders and seen < MAX_FOLDER_ENTRIES:
         folder, depth = folders.pop(0)
         try:
             entries = sorted(islice(folder.iterdir(), MAX_FOLDER_ENTRIES + 1))
         except OSError:
-            closed += 1
+            unreadable += 1
             continue
         for entry in entries:
             seen += 1
@@ -287,7 +296,12 @@ def _discover_local(
                 break
             if entry.name.startswith((".", "~$")):
                 continue
-            if entry.is_dir():
+            try:
+                is_folder, _ = entry.is_dir(), entry.lstat()
+            except OSError:
+                unreadable += 1
+                continue
+            if is_folder:
                 if not entry.is_symlink():  # a link may leave the root, or form a loop
                     if depth < max_depth:
                         folders.append((entry, depth + 1))
@@ -313,7 +327,7 @@ def _discover_local(
             except _Unsupported:
                 unsupported[entry.suffix.lower() or "no suffix"] += 1
             except DocumentError as error:
-                found.append(_failed(name, entry.name, "local_file", depth, str(error)))
+                found.append(_remember(None, _failed(name, entry.name, "local_file", depth, str(error)), None))
 
     warnings = []
     if unsupported:
@@ -321,6 +335,8 @@ def _discover_local(
         warnings.append(f"Skipped {unsupported.total()} files of unsupported formats ({kinds}).")
     if unlisted:
         warnings.append(f"{unlisted} more files were not checked. Raise max_pages or name a smaller folder.")
+    if unreadable:
+        warnings.append(f"{unreadable} files or folders could not be opened.")
     if closed:
         warnings.append(f"{closed} subfolders were not searched. Raise max_depth to include them.")
     if seen > MAX_FOLDER_ENTRIES or folders:
@@ -346,8 +362,9 @@ async def _crawl(url: str, **options: Any) -> tuple[list[Source], list[str]]:
 def _store_folder() -> Path:
     global _store
     with _lock:
-        if _store is None:
-            _store = Path(tempfile.mkdtemp(prefix="deepseek-vision-"))  # only this user can open it
+        # The system may remove old temporary folders while a server runs for days.
+        if _store is None or not _store.is_dir():
+            _store = Path(tempfile.mkdtemp(prefix="deepseek-vision-")).resolve()  # only this user can open it
             atexit.register(remove_store)
         return _store
 
@@ -376,7 +393,7 @@ def _keep(items: list[dict[str, Any]], folder: Path) -> list[Source]:
         if item["status"] == "failed":
             source = _failed(url, name, kind, item["depth"], item.get("error") or "It could not be fetched.")
             source = source._replace(final_url=final_url, mime_type=item.get("mime_type"), parent_id=parent)
-            file = None
+            source = _remember(None, source, None)
         else:
             digest = _digest(file) if file else None
             source = Source(
@@ -395,12 +412,11 @@ def _keep(items: list[dict[str, Any]], folder: Path) -> list[Source]:
                 status=item["status"],
                 warnings=item.get("warnings") or None,
             )
-        if file:
-            file = file.rename(_store_folder() / f"{source.id}.{source.format}")
+            source = _remember(file, source, digest)
         ids.setdefault(url, source.id)
         ids.setdefault(final_url or url, source.id)
-        _remember(file, source)
         found.append(source)
+    _evict({source.id for source in found})
     return found
 
 
@@ -408,20 +424,20 @@ def _url_filename(url: str) -> str:
     """A name to show; files in the store have names of our own."""
     parts = urlsplit(url)
     name = unquote(parts.path.rstrip("/").rpartition("/")[2]) or parts.hostname or "page"
-    return re.sub(r"[\x00-\x1f\x7f/\\]", "_", name)[-200:]
+    return short_name(re.sub(r"[\x00-\x1f\x7f/\\]", "_", name)[-200:])
 
 
 # --- shared -----------------------------------------------------------------
 
 
 def _failed(origin: str, name: str, kind: str, depth: int, error: str) -> Source:
-    source = Source(
+    return Source(
         id=_make_id(origin, "failed"),
         type=kind,
         format=None,
         origin=origin,
         final_url=None,
-        filename=name,
+        filename=short_name(name),
         mime_type=None,
         size=None,
         sha256=None,
@@ -431,8 +447,6 @@ def _failed(origin: str, name: str, kind: str, depth: int, error: str) -> Source
         status="failed",
         error=error,
     )
-    _remember(None, source)
-    return source
 
 
 def _make_id(origin: str, content: str | None) -> str:
@@ -449,15 +463,36 @@ def _digest(file: Path) -> str | None:
         return None
 
 
-def _remember(file: Path | None, source: Source) -> None:
+def _content_key(file: Path) -> str | None:
+    """The digest, or size and time of a file too large for that; None if it cannot be read."""
+    try:
+        status = file.stat()
+    except OSError:
+        return None
+    return _digest(file) if status.st_size <= MAX_HASH_BYTES else f"{status.st_size} {status.st_mtime_ns}"
+
+
+def _remember(file: Path | None, source: Source, content: str | None) -> Source:
+    """Make the ID usable, and move a download into the store. The caller calls ``_evict`` afterwards."""
     with _lock:
+        while (known := _known.get(source.id)) and (known[1].origin, known[2]) != (source.origin, content):
+            source = source._replace(id="src_" + secrets.token_hex(6))  # the ID of another source is never reused
+        if file:
+            file = file.rename(_store_folder() / source.id)
         _known.pop(source.id, None)
-        _known[source.id] = file, source
-        stored = sum(entry.size or 0 for path, entry in _known.values() if path)
-        for id, (path, entry) in list(_known.items())[:-1]:
-            if stored <= MAX_STORE_BYTES and len(_known) <= MAX_STORED_SOURCES:
+        _known[source.id] = file, source, content
+        return source
+
+
+def _evict(keep: set[str]) -> None:
+    """Forget the oldest sources while there are too many, except those of the call that is running."""
+    with _lock:
+        stored = sum(entry.size or 0 for path, entry, _ in _known.values() if path)
+        for id, (path, entry, _) in list(_known.items()):
+            too_many = len(_known) > MAX_STORED_SOURCES
+            if stored <= MAX_STORE_BYTES and not too_many:
                 break
-            if path is None and len(_known) <= MAX_STORED_SOURCES:
+            if id in keep or (path is None and not too_many):
                 continue
             del _known[id]
             if path:
