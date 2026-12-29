@@ -3183,3 +3183,135 @@ def test_audit_g4_24_pptx_charts_3d_axes_dispunits_bubble_and_dlbl(tmp_path):
     by_loc_b = {s.location: parts_b[0].text[s.start : s.end] for s in parts_b[0].spans}
     assert by_loc_b["chart 1, series 1 (Deals), size 1"] == "7"
     assert by_loc_b["chart 1, series 1 (Deals), size 2"] == "9"
+
+
+def test_audit_g4_21_html_outdated_charset_label_with_valid_utf8(tmp_path):
+    """Audit item 21: UTF-8 HTML with non-UTF-8 <meta charset> decodes as UTF-8 and warns; real old charsets stay."""
+    # Valid UTF-8 bytes with outdated non-UTF-8 charset labels -> read as UTF-8 + 1 warning
+    vn_text = "Tổng cộng 1.250.000 đồng"
+    for label in ("iso-8859-1", "windows-1252", "gb2312", "shift_jis"):
+        raw = f'<html><head><meta charset="{label}"></head><body><p>{vn_text}</p></body></html>'.encode("utf-8")
+        p = tmp_path / f"utf8_as_{label}.html"
+        p.write_bytes(raw)
+        parts, warnings = parse(p, "html")
+        assert_valid_parts(parts)
+        assert parts[0].text == vn_text
+        assert warnings == [
+            f"The page names the charset {label}, but its bytes are valid UTF-8; it was read as UTF-8."
+        ]
+
+    # Real legacy encodings and pure ASCII must keep existing decoding with NO new warning
+    legacy_cases = [
+        ("windows-1252", "cp1252", "Café für Ärzte – 5 €"),
+        ("gb2312", "gbk", "联通 新闻 体育"),
+        ("shift_jis", "cp932", "請求書 合計"),
+        ("windows-1251", "cp1251", "Итого 100"),
+        ("iso-8859-1", "ascii", "Pure ASCII 12345"),
+    ]
+    for label, codec, expected in legacy_cases:
+        raw = f'<html><head><meta charset="{label}"></head><body><p>{expected}</p></body></html>'.encode(codec)
+        p = tmp_path / f"real_{label}.html"
+        p.write_bytes(raw)
+        parts, warnings = parse(p, "html")
+        assert_valid_parts(parts)
+        assert parts[0].text == expected
+        assert warnings == [], (label, warnings)
+
+
+def test_audit_g4_22_xlsx_unopenable_workbook_error_advice(tmp_path):
+    """Audit item 22: load_workbook failure gives actionable re-save advice."""
+    import zipfile
+
+    import openpyxl
+
+    raw = tmp_path / "raw_badstyle.xlsx"
+    wb = openpyxl.Workbook()
+    wb.active["A1"] = "Hello"
+    wb.save(raw)
+
+    # Corrupt styles.xml with invalid XML attribute/structure so _validate_ooxml_zip passes but load_workbook fails
+    bad = tmp_path / "badstyle.xlsx"
+    with zipfile.ZipFile(raw, "r") as zin, zipfile.ZipFile(bad, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+        for item in zin.infolist():
+            data = zin.read(item.filename)
+            if item.filename == "xl/styles.xml":
+                data = b"<styleSheet><broken"
+            zout.writestr(item.filename, data)
+
+    with pytest.raises(
+        DocumentError,
+        match=(
+            r"^The xlsx file is corrupt or could not be opened\. "
+            r"If it opens in Excel or LibreOffice, save it again there as \.xlsx and use the new copy\.$"
+        ),
+    ):
+        parse(bad, "xlsx")
+
+
+def test_audit_g4_23_large_rowspan_and_colspan_up_to_100(tmp_path):
+    """Audit item 23: HTML rowspan up to MAX_TABLE_COLSPAN and HTML/DOCX/PPTX colspan/gridBefore up to 100."""
+    import docx
+    from docx.oxml import OxmlElement
+    from docx.oxml.ns import qn
+    from pptx import Presentation
+    from pptx.util import Inches
+
+    # a) HTML rowspan 60 and 300: rows 51+ start with empty cell, row after group not shifted
+    for n in (60, 300):
+        body = "".join(
+            f"<tr>{f'<td rowspan={n}>North</td>' if i == 0 else ''}<td>item{i}</td><td>{i}.00</td></tr>"
+            for i in range(n)
+        )
+        html = (
+            f"<table><tr><th>Region</th><th>Item</th><th>Amount</th></tr>{body}"
+            "<tr><td>South</td><td>x</td><td>9</td></tr></table>"
+        )
+        parts, warnings = parse(make_html(tmp_path / f"rs_{n}.html", html), "html")
+        assert_valid_parts(parts)
+        assert warnings == []
+        lines = "\n".join(pt.text for pt in parts).splitlines()
+        assert lines[0] == "Region | Item | Amount"
+        assert lines[1] == "North | item0 | 0.00"
+        assert all(line.startswith(" | ") for line in lines[2:-1]), f"rowspan {n} shifted rows"
+        assert lines[-1] == "South | x | 9"
+
+    # b) HTML colspan 60 puts next cell in column 61
+    cs_html = "<table><tr><td colspan=60>a</td><td>b</td></tr></table>"
+    parts_cs, _ = parse(make_html(tmp_path / "cs60.html", cs_html), "html")
+    assert_valid_parts(parts_cs)
+    assert parts_cs[0].text.count(" | ") + 1 == 61
+    assert parts_cs[0].text.endswith(" | b")
+
+    # DOCX gridSpan 60 and gridBefore 60 followed by a cell
+    d = docx.Document()
+    tbl = d.add_table(2, 2)
+    tbl.cell(0, 0).text = "Wide"
+    tbl.cell(0, 1).text = "AfterSpan"
+    tbl.cell(1, 0).text = "AfterBefore"
+    tbl.cell(1, 1).text = ""
+    gs = OxmlElement("w:gridSpan")
+    gs.set(qn("w:val"), "60")
+    tbl.cell(0, 0)._tc.get_or_add_tcPr().append(gs)
+    gb = OxmlElement("w:gridBefore")
+    gb.set(qn("w:val"), "60")
+    tbl.rows[1]._tr.get_or_add_trPr().append(gb)
+    p_docx = tmp_path / "span60.docx"
+    d.save(p_docx)
+    parts_d, _ = parse(p_docx, "docx")
+    assert_valid_parts(parts_d)
+    d_lines = parts_d[0].text.splitlines()
+    assert d_lines[0].count(" | ") + 1 == 61 and d_lines[0].endswith(" | AfterSpan")
+    assert d_lines[1].count(" | ") + 1 == 61 and d_lines[1].endswith(" | AfterBefore")
+
+    # PPTX gridSpan 60 followed by a cell
+    prs = Presentation()
+    s = prs.slides.add_slide(prs.slide_layouts[6])
+    ptbl = s.shapes.add_table(1, 2, Inches(1), Inches(1), Inches(6), Inches(1)).table
+    ptbl.cell(0, 0).text = "Wide"
+    ptbl.cell(0, 1).text = "AfterSpan"
+    ptbl._tbl.tr_lst[0].tc_lst[0].set("gridSpan", "60")
+    p_pptx = tmp_path / "span60.pptx"
+    prs.save(p_pptx)
+    parts_p, _ = parse(p_pptx, "pptx")
+    assert_valid_parts(parts_p)
+    assert parts_p[0].text.count(" | ") + 1 == 61 and parts_p[0].text.endswith(" | AfterSpan")

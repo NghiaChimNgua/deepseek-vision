@@ -36,7 +36,7 @@ MAX_PART_CHARS = 200_000
 MAX_SHEET_CELLS = 200_000
 MAX_SLIDES = 500
 MAX_TABLE_COLSPAN = 1_000
-_MAX_COLSPAN_PAD = 50
+_MAX_COLSPAN_PAD = 100
 _MAX_XLSX_COL_GAP = 100
 _MAX_XLSX_SHEET_PAD = 100_000
 
@@ -752,7 +752,7 @@ _HTML_CHARSET_MAP: dict[str, str] = {
 
 
 def _decode_html_bytes(raw: bytes, warnings: list[str]) -> str:
-    """Decode HTML bytes per browser rules: BOM wins, then non-comment <meta charset>, else UTF-8/cp1252."""
+    """Decode HTML bytes: BOM wins, valid non-ASCII UTF-8 overrides non-UTF-8 <meta charset>, else declared/UTF-8."""
     _reject_binary_bytes(raw, "html")
     if not raw:
         return ""
@@ -772,6 +772,16 @@ def _decode_html_bytes(raw: bytes, warnings: list[str]) -> str:
         declared = match.group(1).decode("ascii", errors="ignore").strip().lower()
         codec_name = _HTML_CHARSET_MAP.get(declared)
         if codec_name:
+            if codec_name != "utf-8" and not raw.isascii():
+                try:
+                    utf8_text = raw.decode("utf-8")
+                except UnicodeDecodeError:
+                    utf8_text = None
+                if utf8_text is not None:
+                    warnings.append(
+                        f"The page names the charset {declared}, but its bytes are valid UTF-8; it was read as UTF-8."
+                    )
+                    return utf8_text
             try:
                 return raw.decode(codec_name)
             except UnicodeDecodeError:
@@ -1259,7 +1269,7 @@ def _html_extract_table(
                     if rowspan > MAX_TABLE_COLSPAN:
                         rowspan = 1
                 width = min(colspan, _MAX_COLSPAN_PAD)
-                height = min(rowspan, _MAX_COLSPAN_PAD) if rowspan > 0 else 0
+                height = rowspan
                 if rowspan == 0:
                     for offset in range(width):
                         active_rowspans[col_cursor + offset] = -1
@@ -1290,7 +1300,7 @@ def _html_extract_table(
                 if rowspan > MAX_TABLE_COLSPAN:
                     rowspan = 1
             width = min(colspan, _MAX_COLSPAN_PAD)
-            height = min(rowspan, _MAX_COLSPAN_PAD) if rowspan > 0 else 0
+            height = rowspan
             text = _html_collect_inline(cell, state, style_blocks=style_blocks)
             loc = _html_with_headings(headings, f"table {tbl_no}, row {row_idx}, cell {cell_idx}")
             items.append((text, loc, {}))
@@ -2955,7 +2965,10 @@ def _parse_xlsx(path: Path) -> tuple[list[PartTuple], list[str]]:
         try:
             wb = openpyxl.load_workbook(xlsx_fh, read_only=True, data_only=True, keep_links=False)
         except Exception:
-            raise DocumentError("The xlsx file is corrupt or could not be opened.") from None
+            raise DocumentError(
+                "The xlsx file is corrupt or could not be opened. "
+                "If it opens in Excel or LibreOffice, save it again there as .xlsx and use the new copy."
+            ) from None
 
         if not wb.sheetnames:
             raise DocumentError(
