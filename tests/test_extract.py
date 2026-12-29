@@ -440,7 +440,8 @@ async def test_prompt(run, mode):
     ("mode", "digest"),
     [
         ("finance", "e873df7de43a3f55"),
-        ("trade_docs", "cf4af6aee8be565c"),
+        ("contract", "6e12e1895444265e"),
+        ("trade_docs", "6c0f5bc48f791e6b"),
         ("general", "6e4376130832392e"),
     ],
 )
@@ -478,6 +479,21 @@ async def test_contract_prompt_asks_for_whole_clauses(run):
     system = requests[0]["messages"][0]["content"]
     assert "each obligation, restriction, exclusion and exception as its own field" in system
     assert "whole sentence" in system and "operative wording" in system
+
+
+@pytest.mark.anyio
+async def test_only_the_trade_prompt_asks_for_line_amounts(run):
+    for mode in extract.MODE_FOCUS:
+        requests = []
+        await run({"fields": []}, mode=mode, requests=requests)
+        system = requests[0]["messages"][0]["content"]
+        for instruction in (
+            'a quantity, a unit price and an amount as a "product" calculation',
+            "even if the amount looks wrong",
+            'every total as a "sum" calculation',
+            "has a discount, is free of charge, or states its price for another unit",
+        ):
+            assert (instruction in system) is (mode == "trade_docs")
 
 
 @pytest.mark.anyio
