@@ -1010,3 +1010,114 @@ async def test_unicode_multicell_repeated_locations_and_concurrent_tools(
                 c2.call_tool("render_page_zoom", {"path": "fin.pdf", "page": 1}),
             )
         assert not any(r.is_error for r in (r1, r2, r3, r4))
+
+
+_REMOTE_MIME = {
+    "pdf": "application/pdf",
+    "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    "html": "text/html; charset=utf-8",
+    "csv": "text/csv; charset=utf-8",
+    "md": "text/markdown; charset=utf-8",
+    "txt": "text/plain; charset=utf-8",
+}
+
+
+def _assert_location_hint(fmt: str, locs: list[dict[str, Any]], parts: dict[int, str], case: dict[str, Any]) -> None:
+    if fmt == "pdf":
+        return
+    assert locs, f"{fmt}: expected non-empty locations"
+    hint = case["location_hint"]
+    if not hint:
+        return
+    joined = " ".join(str(loc.get("location", "")) for loc in locs).lower()
+    if fmt == "pptx":
+        assert joined.strip() and "slide" in parts[case["page"]].lower()
+    else:
+        assert hint in joined, f"{fmt}: expected {hint!r} in {locs!r}"
+
+
+@pytest.mark.parametrize("fmt", ALL_FORMATS)
+async def test_remote_format_by_source_id_and_direct_url(
+    fmt: str, root: Path, monkeypatch: pytest.MonkeyPatch, mock_extract
+):
+    """Every format downloaded from a local site works via read_source, verify_quotes, and extract_document
+    both by discovered source ID and with the URL given directly as path.
+    """
+    build_dir = root / "_remote_build"
+    build_dir.mkdir(parents=True, exist_ok=True)
+    case = _build_format_case(fmt, build_dir)
+    raw = case["path"].read_bytes()
+    expected_hash = sha256_bytes(raw)
+    mime = _REMOTE_MIME[fmt]
+
+    if fmt == "html":
+        target_path = "/page"
+        pages = {"/page": (200, {"Content-Type": mime}, raw)}
+        start_path = "/page"
+    else:
+        target_path = f"/files/{case['filename']}"
+        pages = {
+            "/": site_fixture.html(f'<h1>Downloads</h1><a href="{target_path}">{case["filename"]}</a>'),
+            target_path: (200, {"Content-Type": mime}, raw),
+        }
+        start_path = "/"
+
+    with make_site(pages) as site:
+        monkeypatch.setenv("DEEPSEEK_VISION_PRIVATE_HOSTS", site.host)
+        target_url = f"{site.url}{target_path}"
+
+        # 1. Discover and download from the local site, then exercise by source ID.
+        disc = await call(
+            "discover_sources",
+            source=f"{site.url}{start_path}",
+            max_depth=0,
+            download_documents=True,
+        )
+        assert not disc.is_error, f"{fmt} discover_sources failed: {text_of(disc)}"
+        inv = structured_of(disc)
+        expected_type = "web_page" if fmt == "html" else "web_document"
+        matches = [s for s in inv["sources"] if s["type"] == expected_type and s["origin"] == target_url]
+        assert len(matches) == 1, inv
+        src = matches[0]
+        assert src["status"] == "ready", src
+        assert src["format"] == fmt
+        if fmt != "html":
+            assert src["sha256"] == expected_hash
+
+        # Exercise both the discovered source ID and the direct URL as path.
+        for label, target in (("source_id", src["id"]), ("direct_url", target_url)):
+            read_res = await call("read_source", path=target)
+            assert not read_res.is_error, f"{fmt} ({label}) read_source failed: {text_of(read_res)}"
+            read_txt = text_of(read_res)
+            assert case["expected_in_read"] in read_txt
+            if case.get("unexpected_in_read"):
+                assert case["unexpected_in_read"] not in read_txt
+            assert case["value"] in read_txt
+            assert has_untrusted_boundary(read_txt)
+
+            vq = await call(
+                "verify_quotes",
+                path=target,
+                quotes=[
+                    {"quote": case["quote"], "page": case["page"]},
+                    {"quote": "definitely not present anywhere 99182", "page": case["page"]},
+                ],
+            )
+            assert not vq.is_error, f"{fmt} ({label}) verify_quotes failed: {text_of(vq)}"
+            vq_data = structured_of(vq)
+            assert vq_data["source"]["format"] == fmt
+            assert vq_data["source"]["type"] == expected_type
+            assert vq_data["source"]["origin"] == target_url
+            assert [r["status"] for r in vq_data["results"]] == ["verified", "not_found"]
+            _assert_location_hint(fmt, collect_locations(vq_data["results"][0]), normalized_parts(vq_data), case)
+
+            answer = {"fields": [{"name": "key fact", **cite(case["value"], case["quote"], case["page"])}]}
+            extracted, prompts = await mock_extract(answer, path=target, mode="general")
+            assert case["value"] in prompts[0]
+            assert extracted["source"]["format"] == fmt
+            assert extracted["source"]["type"] == expected_type
+            assert extracted["source"]["origin"] == target_url
+            assert extracted["fields"][0]["quote_status"] == "verified"
+            _assert_location_hint(fmt, collect_locations(extracted["fields"][0]), normalized_parts(extracted), case)
