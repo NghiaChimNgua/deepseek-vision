@@ -65,6 +65,8 @@ _BROWSER_ARGUMENTS = [
     # WebRTC and QUIC use UDP, which would go past the proxy.
     "--webrtc-ip-handling-policy=disable_non_proxied_udp",
     "--disable-quic",
+    # A window that a script opens would not go through Browser.gate.
+    "--block-new-web-contents",
     # Nothing but the proxy itself is ever looked up by the browser.
     "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1",
 ]
@@ -400,7 +402,52 @@ class Browser(AsyncPlaywrightCrawlerStrategy):
         # No channel means chrome-headless-shell: unlike full Chromium, it does not call Google by itself.
         config.chrome_channel = None
         super().__init__(browser_config=config)
+        self.set_hook("before_goto", self.gate)
         self.set_hook("before_retrieve_html", self.settle)
+        self.refusals: dict[str, Exception] = {}  # by the address of the page
+        self.checks: set[asyncio.Task] = set()
+
+    async def gate(self, page: Any, url: str, **_: Any) -> None:
+        """Check each address the page itself goes to, redirects included, before it is requested or shown."""
+        cdp = await page.context.new_cdp_session(page)
+        main_frame = (await cdp.send("Page.getFrameTree"))["frameTree"]["frame"]["id"]
+        has_page = False
+
+        async def check(event: dict[str, Any]) -> None:
+            nonlocal has_page
+            request = {"requestId": event["requestId"]}
+            status = event.get("responseStatusCode")
+            try:
+                if event["frameId"] != main_frame:
+                    pass  # an embedded page is part of this one, like an image
+                elif status is None:
+                    await self.job.allow(event["request"]["url"])
+                elif 200 <= status < 300:
+                    headers = {header["name"].lower(): header["value"] for header in event["responseHeaders"]}
+                    mime_type = headers.get("content-type", "text/html").partition(";")[0].strip().lower()
+                    if mime_type not in _HTML_TYPES:
+                        raise _IsDocument(mime_type)
+                    has_page = True
+            except Exception as error:
+                reason = "Aborted"  # this keeps the page that is shown, such as one that starts a download
+                if not (has_page and isinstance(error, _IsDocument)):
+                    self.refusals.setdefault(url, error)
+                    reason = "BlockedByClient"  # Playwright would wait on after "Aborted"
+                await cdp.send("Fetch.failRequest", request | {"errorReason": reason})
+            else:
+                await cdp.send("Fetch.continueRequest", request)
+
+        def paused(event: dict[str, Any]) -> None:
+            task = asyncio.create_task(check(event))
+            self.checks.add(task)
+            task.add_done_callback(self.checks.discard)
+            task.add_done_callback(lambda done: done.cancelled() or done.exception())  # the page may be closed by now
+
+        cdp.on("Fetch.requestPaused", paused)
+        stages = ("Request", "Response")
+        await cdp.send(
+            "Fetch.enable", {"patterns": [{"resourceType": "Document", "requestStage": stage} for stage in stages]}
+        )
 
     async def settle(self, page: Any, **_: Any) -> None:
         """Give scripts time to load their data, but do not insist: some pages never stop loading."""
@@ -412,19 +459,20 @@ class Browser(AsyncPlaywrightCrawlerStrategy):
         try:
             response = await super().crawl(url, config)
         except Exception as error:
+            if refusal := self.refusals.pop(url, None):
+                raise refusal from None
             self.job.raise_refusal(url)
             if "Download is starting" in str(error) or "net::ERR_ABORTED" in str(error):
                 raise _IsDocument("application/octet-stream") from None
             raise
+        if refusal := self.refusals.pop(url, None):
+            raise refusal
         if response.redirected_url != url:
             await self.job.allow(response.redirected_url)
         status = response.redirected_status_code or response.status_code
         if status >= 400:
             self.job.raise_refusal(response.redirected_url)
             raise _Failure(f"The server answered with HTTP status {status}.", status)
-        mime_type = response.response_headers.get("content-type", "text/html").partition(";")[0].strip().lower()
-        if response.redirected_url == url and mime_type not in _HTML_TYPES:
-            raise _IsDocument(mime_type)
         return response
 
 

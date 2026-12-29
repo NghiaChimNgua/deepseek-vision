@@ -20,6 +20,8 @@ CLOSE_SECONDS = 30
 
 _NAT64 = ipaddress.ip_network("64:ff9b::/96")
 _GLOBAL_UNICAST = ipaddress.ip_network("2000::/3")
+# Protocol assignments and documentation. No site is there, but Python calls parts of them global.
+_NO_SITES = (ipaddress.ip_network("2001::/23"), ipaddress.ip_network("3fff::/20"))
 _AUTHORITY_RE = re.compile(r"(?:\[([0-9A-Fa-f:.]+)\]|([A-Za-z0-9_.-]{1,253}))(?::([0-9]{1,5}))?")
 # Resolvers and browsers read a name that ends in a number as an IPv4 address: 127.1, 0x7f000001, 0177.0.0.1.
 _NUMERIC_RE = re.compile(r"(?:.*\.)?(?:[0-9]+|0[xX][0-9A-Fa-f]*)\.?")
@@ -46,7 +48,7 @@ def is_public(address: str) -> bool:
             embedded = ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
         if embedded is not None:
             ip = embedded
-        elif ip not in _GLOBAL_UNICAST:
+        elif ip not in _GLOBAL_UNICAST or any(ip in network for network in _NO_SITES):
             return False
     return ip.is_global and not ip.is_multicast
 
