@@ -1471,20 +1471,72 @@ def _docx_scan_drawing(el: etree._Element, counters: dict[str, int]) -> None:
         stack.extend(reversed(list(node)))
 
 
-def _docx_extract_math_text(math_el: etree._Element) -> str:
-    """Read visible text (<m:t> and <w:t>) inside an OMML equation element."""
-    mt_tag = _mtag("t")
-    wt_tag = _wtag("t")
-    pieces: list[str] = []
-    stack: list[etree._Element] = list(reversed(list(math_el)))
-    while stack:
-        node = stack.pop()
-        if node.tag in (mt_tag, wt_tag):
-            if node.text:
-                pieces.append(node.text)
-        else:
-            stack.extend(reversed(list(node)))
-    return "".join(pieces)
+def _docx_extract_math_text(math_el: etree._Element, depth: int = 0) -> str:
+    """Format an OMML equation element without gluing separate numbers/arguments."""
+    if depth > 64:
+        return ""
+    local = math_el.tag.rsplit("}", 1)[-1] if isinstance(math_el.tag, str) else ""
+    if local.endswith("Pr"):
+        return ""
+    if local == "t":
+        return math_el.text or ""
+    if local == "r":
+        return "".join(
+            child.text or ""
+            for child in math_el
+            if isinstance(child.tag, str) and child.tag.rsplit("}", 1)[-1] == "t"
+        )
+    if local == "f":
+        num_el = math_el.find(_mtag("num"))
+        den_el = math_el.find(_mtag("den"))
+        num = _docx_extract_math_text(num_el, depth + 1).strip() if num_el is not None else ""
+        den = _docx_extract_math_text(den_el, depth + 1).strip() if den_el is not None else ""
+        if num and den:
+            return f"{num}/{den}"
+        return num or den
+    if local == "sSup":
+        e_el = math_el.find(_mtag("e"))
+        s_el = math_el.find(_mtag("sup"))
+        base = _docx_extract_math_text(e_el, depth + 1).strip() if e_el is not None else ""
+        sup = _docx_extract_math_text(s_el, depth + 1).strip() if s_el is not None else ""
+        return f"{base}^{sup}" if base and sup else (base or sup)
+    if local == "sSub":
+        e_el = math_el.find(_mtag("e"))
+        s_el = math_el.find(_mtag("sub"))
+        base = _docx_extract_math_text(e_el, depth + 1).strip() if e_el is not None else ""
+        sub = _docx_extract_math_text(s_el, depth + 1).strip() if s_el is not None else ""
+        return f"{base}_{sub}" if base and sub else (base or sub)
+    if local == "sSubSup":
+        e_el = math_el.find(_mtag("e"))
+        sub_el = math_el.find(_mtag("sub"))
+        sup_el = math_el.find(_mtag("sup"))
+        base = _docx_extract_math_text(e_el, depth + 1).strip() if e_el is not None else ""
+        sub = _docx_extract_math_text(sub_el, depth + 1).strip() if sub_el is not None else ""
+        sup = _docx_extract_math_text(sup_el, depth + 1).strip() if sup_el is not None else ""
+        out = base
+        if sub:
+            out = f"{out}_{sub}" if out else sub
+        if sup:
+            out = f"{out}^{sup}" if out else sup
+        return out
+
+    # For containers (oMath, e, num, den, d, nary, m, mr, etc.), separate distinct non-run children with spaces.
+    parts: list[str] = []
+    prev_was_run = False
+    for child in math_el:
+        c_local = child.tag.rsplit("}", 1)[-1] if isinstance(child.tag, str) else ""
+        if c_local.endswith("Pr"):
+            continue
+        piece = _docx_extract_math_text(child, depth + 1)
+        if not piece:
+            continue
+        is_run = c_local == "r"
+        if parts and not (is_run and prev_was_run):
+            if not parts[-1][-1].isspace() and not piece[0].isspace():
+                parts.append(" ")
+        parts.append(piece)
+        prev_was_run = is_run
+    return "".join(parts)
 
 
 def _docx_extract_run(
@@ -1498,10 +1550,14 @@ def _docx_extract_run(
 
     t_tag = _wtag("t")
     tab_tag = _wtag("tab")
+    ptab_tag = _wtag("ptab")
     br_tag = _wtag("br")
     cr_tag = _wtag("cr")
     nbh_tag = _wtag("noBreakHyphen")
     sym_tag = _wtag("sym")
+    ruby_tag = _wtag("ruby")
+    fn_ref_tag = _wtag("footnoteReference")
+    en_ref_tag = _wtag("endnoteReference")
     drawing_tag = _wtag("drawing")
     pict_tag = _wtag("pict")
     comment_ref_tag = _wtag("commentReference")
@@ -1518,7 +1574,7 @@ def _docx_extract_run(
         if tag == t_tag:
             if node.text:
                 pieces.append(node.text)
-        elif tag == tab_tag:
+        elif tag in (tab_tag, ptab_tag):
             pieces.append("\t")
         elif tag in (br_tag, cr_tag):
             pieces.append(" " if inline_breaks else "\n")
@@ -1527,6 +1583,22 @@ def _docx_extract_run(
         elif tag == sym_tag:
             has_sym = True
             counters["symbols"] += 1
+            pieces.append(" ")
+        elif tag in (fn_ref_tag, en_ref_tag):
+            pieces.append(" ")
+        elif tag == ruby_tag:
+            base_el = node.find(_wtag("rubyBase"))
+            rt_el = node.find(_wtag("rt"))
+            base_txt = (
+                _docx_paragraph_text(base_el, counters, inline_breaks=inline_breaks) if base_el is not None else ""
+            )
+            rt_txt = (
+                _docx_paragraph_text(rt_el, counters, inline_breaks=inline_breaks).strip() if rt_el is not None else ""
+            )
+            if base_txt:
+                pieces.append(base_txt)
+            if rt_txt:
+                pieces.append(f" ({rt_txt})" if base_txt else rt_txt)
         elif tag in (drawing_tag, pict_tag):
             _docx_scan_drawing(node, counters)
         elif tag == comment_ref_tag:
@@ -1550,6 +1622,8 @@ def _docx_extract_run(
 def _docx_paragraph_text(p_el: etree._Element, counters: dict[str, int], *, inline_breaks: bool = False) -> str:
     """Extract paragraph text including w:ins, w:bdo/w:dir, w:customXml, and m:oMath; skip w:del and w:vanish."""
     pieces: list[str] = []
+    last_ch = ""
+    prev_sup = False
     r_tag = _wtag("r")
     omath_tags = {_mtag("oMath"), _mtag("oMathPara")}
     mc_alt = f"{{{_MC_NS}}}AlternateContent"
@@ -1575,14 +1649,18 @@ def _docx_paragraph_text(p_el: etree._Element, counters: dict[str, int], *, inli
         if tag == r_tag:
             run_text, is_sup, _ = _docx_extract_run(node, counters, inline_breaks=inline_breaks)
             if run_text:
-                if is_sup and not run_text[0].isspace() and not run_text.startswith("^"):
-                    if _last_nonempty_char(pieces).isdigit():
+                if is_sup and not prev_sup and not run_text[0].isspace() and not run_text.startswith("^"):
+                    if last_ch.isdigit():
                         pieces.append("^")
                 pieces.append(run_text)
+                last_ch = run_text[-1]
+                prev_sup = is_sup
         elif tag in omath_tags:
             eq_txt = _docx_extract_math_text(node)
             if eq_txt:
                 pieces.append(eq_txt)
+                last_ch = eq_txt[-1]
+                prev_sup = False
         elif tag == mc_alt:
             choice = node.find(mc_choice)
             chosen = choice if choice is not None else node.find(mc_fallback)
@@ -1702,6 +1780,21 @@ def _docx_iter_unwrapped(parent: etree._Element) -> Iterable[etree._Element]:
             yield child
 
 
+def _docx_row_grid_before(tr_el: etree._Element) -> int:
+    trpr = tr_el.find(_wtag("trPr"))
+    if trpr is None:
+        return 0
+    gb = trpr.find(_wtag("gridBefore"))
+    if gb is None:
+        return 0
+    raw = gb.get(_wtag("val"), "")
+    try:
+        val = int(raw)
+        return val if val >= 0 else 0
+    except ValueError:
+        return 0
+
+
 def _docx_cell_grid_span(tc_el: etree._Element) -> int:
     tcpr = tc_el.find(_wtag("tcPr"))
     if tcpr is None:
@@ -1790,6 +1883,12 @@ def _docx_iter_container(
                     continue
                 row_num += 1
                 items: list[tuple[str, str, dict[str, str]]] = []
+                gbefore = _docx_row_grid_before(tr)
+                if gbefore > MAX_TABLE_COLSPAN:
+                    counters["huge_spans"] += 1
+                elif 1 <= gbefore <= _MAX_COLSPAN_PAD:
+                    for _ in range(gbefore):
+                        items.append(("", "", {}))
                 cell_num = 0
                 for tc in _docx_iter_unwrapped(tr):
                     if tc.tag != tc_tag:

@@ -1571,3 +1571,85 @@ def test_csv_title_row_above_table_does_not_disqualify_semicolon_or_tab(tmp_path
     p2 = make_csv(tmp_path / "stray_semi.csv", "a,b\n1,2;3\n4,5\n6,7\n")
     parts2, _ = parse(p2, "csv")
     assert parts2[0].text.splitlines()[1] == "1 | 2;3"
+
+
+def test_docx_math_structure_gridbefore_ptab_sym_ruby_fnref_and_multirun_sup(tmp_path):
+    import docx
+    from docx.oxml import parse_xml
+
+    w_ns = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+    m_ns = "http://schemas.openxmlformats.org/officeDocument/2006/math"
+    w_decl = f'xmlns:w="{w_ns}"'
+    m_decl = f'xmlns:m="{m_ns}"'
+
+    d = docx.Document()
+
+    # R1: OMML fraction 10/25 followed by 3^2 must not glue into "102532"
+    p_eq = d.add_paragraph("Calc: ")
+    p_eq._p.append(
+        parse_xml(
+            f"<m:oMath {m_decl}>"
+            "<m:f><m:num><m:r><m:t>10</m:t></m:r></m:num><m:den><m:r><m:t>25</m:t></m:r></m:den></m:f>"
+            "<m:sSup><m:e><m:r><m:t>3</m:t></m:r></m:e><m:sup><m:r><m:t>2</m:t></m:r></m:sup></m:sSup>"
+            "</m:oMath>"
+        )
+    )
+
+    # R6: w:ptab and w:sym between digits must not glue
+    p_ptab = d.add_paragraph("12")
+    p_ptab._p.append(
+        parse_xml(f'<w:r {w_decl}><w:ptab w:relativeTo="margin" w:alignment="right" w:leader="none"/></w:r>')
+    )
+    p_ptab.add_run("34")
+
+    p_sym = d.add_paragraph("56")
+    p_sym._p.append(parse_xml(f'<w:r {w_decl}><w:sym w:font="Symbol" w:char="F0B3"/></w:r>'))
+    p_sym.add_run("78")
+
+    # R7: w:ruby, w:footnoteReference between digits, and 2-run superscript ("1,000^12", not "1,000^1^2")
+    p_ruby = d.add_paragraph("Ruby: ")
+    p_ruby._p.append(
+        parse_xml(
+            f"<w:r {w_decl}><w:ruby>"
+            "<w:rt><w:r><w:t>にほん</w:t></w:r></w:rt>"
+            "<w:rubyBase><w:r><w:t>日本</w:t></w:r></w:rubyBase>"
+            "</w:ruby></w:r>"
+        )
+    )
+
+    p_fn = d.add_paragraph("100")
+    p_fn._p.append(parse_xml(f'<w:r {w_decl}><w:footnoteReference w:id="1"/></w:r>'))
+    p_fn.add_run("200")
+
+    p_sup2 = d.add_paragraph("1,000")
+    r1 = p_sup2.add_run("1")
+    r1.font.superscript = True
+    r2 = p_sup2.add_run("2")
+    r2.font.superscript = True
+
+    # R5: w:gridBefore leaves empty leading column slot
+    tbl = d.add_table(rows=2, cols=3)
+    tbl.cell(0, 0).text = "Item"
+    tbl.cell(0, 1).text = "2025"
+    tbl.cell(0, 2).text = "2026"
+    tbl.cell(1, 1).text = "3"
+    tbl.cell(1, 2).text = "4"
+    tr1 = tbl._tbl.tr_lst[1]
+    tr1.remove(tr1.tc_lst[0])
+    tr1.get_or_add_trPr().append(parse_xml(f'<w:gridBefore {w_decl} w:val="1"/>'))
+
+    p = tmp_path / "docx_r1_r7.docx"
+    d.save(p)
+
+    parts, warnings = parse(p, "docx")
+    assert_valid_parts(parts)
+    full = "\n".join(pt.text for pt in parts)
+
+    assert "10/25 3^2" in full and "102532" not in full
+    assert "12\t34" in full and "1234" not in full
+    assert "56 78" in full and "5678" not in full
+    assert "日本" in full
+    assert "100 200" in full and "100200" not in full
+    assert "1,000^12" in full and "1,000^1^2" not in full
+    assert " | 3 | 4" in full
+    assert any("symbol" in w.lower() for w in warnings)
