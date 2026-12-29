@@ -1941,3 +1941,37 @@ def test_pptx_baseline_superscripts_subscripts_and_xy_chart(tmp_path):
     full = parts[0].text
     assert "2024" in full and "2025" in full
     assert "150" in full and "225" in full
+
+
+def test_html_touching_inline_rule_preserves_formatted_numbers_and_quotes(tmp_path):
+    from deepseek_vision.quotes import verify_quote
+
+    cases = [
+        ("<span>100</span><span>200</span>", "100 200"),
+        ("<b>Q</b><b>1</b>", "Q 1"),
+        ("<b>1,</b><b>250</b>", "1,250"),
+        ("<span>12<span>.</span></span><span>99</span>", "12.99"),
+        ("<b>12</b><b>.</b><b>99</b>", "12.99"),
+        ("<b>$</b><b>100</b>", "$100"),
+        ("<b>12</b><i>%</i>", "12%"),
+        ("<b>(</b><b>5</b><b>)</b>", "(5)"),
+        ("<b>-</b><b>45</b>", "-45"),
+        ("<b>Hel</b><i>lo</i>", "Hello"),
+        ("<b>100</b><b></b><b>200</b>", "100 200"),
+        ("<b>100</b><!-- c --><b>200</b>", "100 200"),
+        ("<b>€</b><b>1</b><b>.</b><b>250</b><b>,</b><b>50</b>", "€1.250,50"),
+    ]
+    for idx, (snippet, expected) in enumerate(cases):
+        for wrap in ("<p>%s</p>", "<div>%s</div>", "<table><tr><td>%s</td></tr></table>"):
+            p = make_html(tmp_path / f"ti_{idx}.html", f"<html><body>{wrap % snippet}</body></html>")
+            parts, _ = parse(p, "html")
+            assert_valid_parts(parts)
+            assert parts[0].text == expected, f"{wrap % snippet}: got {parts[0].text!r}"
+
+    # Formatted number across touching inline tags verifies as "1,250" and NOT as partial "250"
+    p_quote = make_html(tmp_path / "split_num.html", "<html><body><p>Total <b>1,</b><b>250</b> USD</p></body></html>")
+    parts, _ = parse(p_quote, "html")
+    assert parts[0].text == "Total 1,250 USD"
+    texts = {1: parts[0].text}
+    assert verify_quote("1,250", texts)["status"] == "verified"
+    assert verify_quote("250", texts)["status"] == "not_found"

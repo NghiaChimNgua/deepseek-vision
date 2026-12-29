@@ -846,6 +846,11 @@ def _html_compute_pure_inline(root: object) -> tuple[set[object], set[object]]:
     return pure_contents, style_blocks
 
 
+def _needs_touch_space(left_ch: str, right_ch: str) -> bool:
+    """Separate touching inline elements when both border chars are letters/digits and at least one is a digit."""
+    return left_ch.isalnum() and right_ch.isalnum() and (left_ch.isdigit() or right_ch.isdigit())
+
+
 def _html_collect_inline(
     root: object,
     state: dict[str, int],
@@ -901,23 +906,21 @@ def _html_collect_inline(
                 if first_ch:
                     prev_closed_inline = "sup"
             elif kind == "strike":
-                _, start_nonws, tag_name, touch_slot, prev_digit = meta  # type: ignore[misc]
+                _, start_nonws, tag_name, touch_slot, prev_ch, saved_prev = meta  # type: ignore[misc]
                 if nonws_count > start_nonws:
                     state["strikethrough"] += 1
                 if touch_slot is not None:
                     first_ch = first_nonempty_char_after(touch_slot)
-                    if first_ch and not first_ch.isspace() and (prev_digit or first_ch.isdigit()):
+                    if first_ch and _needs_touch_space(prev_ch, first_ch):
                         pieces[touch_slot] = " "
-                if nonws_count > start_nonws:
-                    prev_closed_inline = tag_name
+                prev_closed_inline = tag_name if nonws_count > start_nonws else saved_prev
             elif kind == "inline":
-                _, start_nonws, tag_name, touch_slot, prev_digit = meta  # type: ignore[misc]
+                _, start_nonws, tag_name, touch_slot, prev_ch, saved_prev = meta  # type: ignore[misc]
                 if touch_slot is not None:
                     first_ch = first_nonempty_char_after(touch_slot)
-                    if first_ch and not first_ch.isspace() and (prev_digit or first_ch.isdigit()):
+                    if first_ch and _needs_touch_space(prev_ch, first_ch):
                         pieces[touch_slot] = " "
-                if nonws_count > start_nonws:
-                    prev_closed_inline = tag_name
+                prev_closed_inline = tag_name if nonws_count > start_nonws else saved_prev
             elif kind == "sep":
                 _, start_len = meta  # type: ignore[misc]
                 if len(pieces) > start_len:
@@ -970,7 +973,8 @@ def _html_collect_inline(
                 stack.append((2, node, ("sep", len(pieces))))
             else:
                 touch_slot: int | None = None
-                prev_digit = False
+                prev_ch = ""
+                saved_prev = prev_closed_inline
                 if (
                     prev_closed_inline is not None
                     and (
@@ -983,12 +987,12 @@ def _html_collect_inline(
                 ):
                     touch_slot = len(pieces)
                     pieces.append("")
-                    prev_digit = last_ch.isdigit()
+                    prev_ch = last_ch
                 prev_closed_inline = None
                 if tag in _HTML_STRIKE_TAGS:
-                    stack.append((2, node, ("strike", nonws_count, tag, touch_slot, prev_digit)))
+                    stack.append((2, node, ("strike", nonws_count, tag, touch_slot, prev_ch, saved_prev)))
                 else:
-                    stack.append((2, node, ("inline", nonws_count, tag, touch_slot, prev_digit)))
+                    stack.append((2, node, ("inline", nonws_count, tag, touch_slot, prev_ch, saved_prev)))
 
         if node.text:
             emit(node.text, clear_touch=True)
@@ -1382,13 +1386,12 @@ def _parse_html(path: Path) -> tuple[list[PartTuple], list[str]]:
                 elif (
                     inline_text
                     and prev_buf_inline is not None
-                    and not inline_text[0].isspace()
                     and (
                         (prev_buf_inline == "sup" and last_buf_ch.isdigit() and inline_text[0].isdigit())
                         or (
                             prev_buf_inline not in _HTML_OWN_RULE_INLINE
                             and tag not in _HTML_OWN_RULE_INLINE
-                            and (last_buf_ch.isdigit() or inline_text[0].isdigit())
+                            and _needs_touch_space(last_buf_ch, inline_text[0])
                         )
                     )
                 ):
