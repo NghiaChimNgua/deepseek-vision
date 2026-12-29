@@ -13,7 +13,7 @@ import time
 from pathlib import Path
 
 import pytest
-from site_fixture import PDF, ROBOTS, Site, html, links, loopback  # noqa: F401  (loopback is a fixture)
+from site_fixture import PDF, ROBOTS, Site, hard_timeout, html, links, loopback  # noqa: F401  (two are fixtures)
 
 from deepseek_vision import crawler
 from deepseek_vision.crawler import CrawlError
@@ -21,6 +21,7 @@ from deepseek_vision.crawler import CrawlError
 pytest.importorskip("crawl4ai", reason="needs the web extra")
 psutil = pytest.importorskip("psutil")
 
+HARD_TIMEOUT = 60
 PDF_TYPE = {"Content-Type": "application/pdf"}
 
 
@@ -424,7 +425,7 @@ def test_invalid_arguments_start_nothing(tmp_path, monkeypatch, arguments):
 
 def test_without_the_web_extra(tmp_path, monkeypatch):
     monkeypatch.setattr(crawler, "find_spec", lambda name: None)
-    with pytest.raises(CrawlError, match=r"deepseek-vision\[web\]"):
+    with pytest.raises(CrawlError, match="uv sync --extra web"):
         asyncio.run(crawler.crawl("http://site.example/", tmp_path))
 
 

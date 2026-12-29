@@ -1,15 +1,17 @@
 """The egress proxy is the crawler's network boundary. Names are resolved by an injected resolver: no DNS, no internet."""
 
 import asyncio
+import contextlib
 import socket
 import struct
 
 import pytest
-from site_fixture import loopback  # noqa: F401  (a fixture)
+from site_fixture import hard_timeout, loopback  # noqa: F401  (fixtures)
 
 from deepseek_vision import egress
 from deepseek_vision.egress import EgressProxy, Refused, is_public, parse_private_hosts
 
+HARD_TIMEOUT = 10
 pytestmark = [pytest.mark.anyio, pytest.mark.usefixtures("loopback")]
 
 
@@ -49,7 +51,10 @@ class Upstream:
         return self
 
     async def handle(self, reader, writer):
-        self.received.append(await reader.read(65536))
+        data = await reader.read(65536)
+        if b"Content-Length: 4\r\n" in data and data.endswith(b"\r\n\r\n"):
+            data += await reader.readexactly(4)  # the body can arrive later than the head
+        self.received.append(data)
         writer.write(self.answer)
         try:
             await writer.drain()
@@ -299,6 +304,31 @@ async def test_the_byte_budget_ends_transfers(tunnel):
             # Nothing more is fetched afterwards.
             assert (await exchange(proxy, line.encode())).startswith(b"HTTP/1.1 403 ")
         assert len(upstream.received) == 1
+
+
+@pytest.mark.parametrize("uploading", [False, True])
+async def test_a_client_that_reads_late_still_sees_the_end(uploading):
+    """With its receive window full, a client misses a TCP reset on macOS, and waits forever."""
+    async with Upstream(b"x" * 9_000_000) as upstream:
+        host = f"127.0.0.1:{upstream.port}"
+        for _ in range(8):
+            async with EgressProxy(max_bytes=3_000_000, private_hosts=parse_private_hosts(host)) as proxy:
+                with socket.socket() as client:
+                    client.connect(("127.0.0.1", proxy.port))
+                    client.setblocking(False)
+                    loop = asyncio.get_running_loop()
+                    await loop.sock_sendall(client, f"CONNECT {host} HTTP/1.1\r\n\r\nping".encode())
+                    await asyncio.sleep(0.02)
+                    if uploading:  # as much as the proxy takes, which leaves it with unread data
+                        with contextlib.suppress(TimeoutError, ConnectionError):
+                            await asyncio.wait_for(loop.sock_sendall(client, b"u" * 20_000_000), 0.05)
+                    await asyncio.sleep(0.05)
+                    received = 0
+                    async with asyncio.timeout(3):
+                        with contextlib.suppress(ConnectionError):
+                            while data := await loop.sock_recv(client, 2**20):
+                                received += len(data)
+                    assert received < 9_000_000
 
 
 async def test_private_hosts_are_exact():
