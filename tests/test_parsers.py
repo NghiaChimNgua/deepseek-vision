@@ -2670,7 +2670,7 @@ def test_audit_g3_14_docx_objects_watermarks_and_xlsx_smartart(tmp_path):
     # Chart (including AlternateContent with cx:chart Choice and c:chart Fallback -> counted once)
     chart_body = (
         "<w:p><w:r><w:t>Revenue</w:t></w:r></w:p>"
-        f'<w:p>{inline_obj("http://schemas.openxmlformats.org/drawingml/2006/chart", "<c:chart r:id=\"r1\"/>")}</w:p>'
+        "<w:p>" + inline_obj("http://schemas.openxmlformats.org/drawingml/2006/chart", '<c:chart r:id="r1"/>') + "</w:p>"
         "<w:p><w:r><mc:AlternateContent>"
         '<mc:Choice Requires="cx1"><w:drawing><wp:inline><a:graphic>'
         '<a:graphicData uri="http://schemas.microsoft.com/office/drawing/2014/chartex"><cx:chart r:id="r2"/>'
