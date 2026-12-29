@@ -10,6 +10,7 @@ from office_fixtures import (
     UNICODE_VIETNAMESE,
     make_csv,
     make_fake_pdf_bytes,
+    make_html,
     make_md,
     make_ole2_legacy,
     make_tiny_png_bytes,
@@ -286,3 +287,118 @@ def test_csv_numeric_first_row_not_used_as_header_and_hostile(tmp_path):
     with pytest.raises(DocumentError, match=r"200,000|block") as exc_info:
         parse(huge, "csv")
     assert "SECRET" not in str(exc_info.value)
+
+
+def test_html_blocks_headings_tables_and_unicode_spans(tmp_path):
+    html_doc = f"""<!DOCTYPE html>
+<html>
+<head><title>Ignored Head Title</title></head>
+<body>
+  <h1>Pricing</h1>
+  <p>Overview: <b>{UNICODE_VIETNAMESE}</b></p>
+  <table>
+    <thead><tr><th>Plan</th><th>Price</th></tr></thead>
+    <tbody>
+      <tr><td>{UNICODE_COMBINING}</td><td>$1,200.00</td></tr>
+      <tr><td>{UNICODE_EMOJI}</td><td>$2,400.00</td></tr>
+    </tbody>
+  </table>
+  <h2>Details</h2>
+  <ul>
+    <li>First item</li>
+    <li>Second item</li>
+  </ul>
+</body>
+</html>
+"""
+    p = make_html(tmp_path / "pricing.html", html_doc)
+    parts, warnings = parse(p, "html")
+    assert warnings == []
+    assert len(parts) == 1
+    assert_valid_parts(parts)
+    part = parts[0]
+    assert "Ignored Head Title" not in part.text
+    by_loc = {s.location: part.text[s.start : s.end] for s in part.spans}
+    assert by_loc["heading 1"] == "Pricing"
+    assert by_loc['under "Pricing", paragraph 1'] == f"Overview: {UNICODE_VIETNAMESE}"
+    assert by_loc['under "Pricing", table 1, row 1, cell 1'] == "Plan"
+    assert by_loc['under "Pricing", table 1, row 2, cell 1'] == UNICODE_COMBINING
+    assert by_loc['under "Pricing", table 1, row 2, cell 2'] == "$1,200.00"
+    assert by_loc['under "Pricing", table 1, row 3, cell 1'] == UNICODE_EMOJI
+    assert by_loc['under "Pricing", heading 2'] == "Details"
+    assert by_loc['under "Pricing" > "Details", list item 1'] == "First item"
+    assert by_loc['under "Pricing" > "Details", list item 2'] == "Second item"
+
+
+def test_html_skips_invisible_keeps_aria_hidden_warns_display_none_and_images(tmp_path):
+    html_doc = """<html><body>
+  <script>var secret_js = "NOPE_SCRIPT";</script>
+  <style>.x { content: "NOPE_STYLE"; }</style>
+  <noscript>NOPE_NOSCRIPT</noscript>
+  <template><p>NOPE_TEMPLATE</p></template>
+  <!-- NOPE_COMMENT -->
+  <div hidden>NOPE_HIDDEN_ATTR</div>
+  <p style="color: red; display: none;">NOPE_DISPLAY_NONE</p>
+  <p>Before <span style="DISPLAY:NONE">NOPE_INLINE_NONE</span> after</p>
+  <div><span>Hello </span><span>world</span></div>
+  <p><span aria-hidden="true">KEEP_ARIA_HIDDEN</span></p>
+  <img src="https://example.invalid/a.png" alt="Logo">
+  <img src="https://example.invalid/b.png">
+</body></html>"""
+    p = make_html(tmp_path / "vis.html", html_doc)
+    parts, warnings = parse(p, "html")
+    assert_valid_parts(parts)
+    full = "\n".join(part.text for part in parts)
+    for forbidden in (
+        "NOPE_SCRIPT",
+        "NOPE_STYLE",
+        "NOPE_NOSCRIPT",
+        "NOPE_TEMPLATE",
+        "NOPE_COMMENT",
+        "NOPE_HIDDEN_ATTR",
+        "NOPE_DISPLAY_NONE",
+        "NOPE_INLINE_NONE",
+    ):
+        assert forbidden not in full
+    assert "KEEP_ARIA_HIDDEN" in full
+    assert "Before after" in full
+    assert "Hello world" in full
+    assert any("display:none" in w.lower() for w in warnings)
+    assert any("2" in w and "image" in w.lower() for w in warnings)
+
+
+def test_html_hostile_deep_nesting_huge_colspan_xxe_and_mislabelled(tmp_path):
+    # Deeply nested HTML must not cause RecursionError or silent corruption
+    deep = make_html(tmp_path / "deep.html", "<div>" * 3000 + "<p>Deep text</p>" + "</div>" * 3000)
+    with pytest.raises(DocumentError, match="depth"):
+        parse(deep, "html")
+
+    # Table with huge colspan/rowspan must finish quickly in O(1) memory
+    huge_table = make_html(
+        tmp_path / "colspan.html",
+        '<html><body><table><tr><td colspan="100000000" rowspan="99999999">Alpha</td>'
+        "<td>Beta</td></tr></table></body></html>",
+    )
+    parts, warnings = parse(huge_table, "html")
+    assert_valid_parts(parts)
+    assert parts[0].text == "Alpha | Beta"
+    assert any("colspan" in w.lower() or "span" in w.lower() for w in warnings)
+
+    # XXE / XML entity expansion payload must never fetch external files or expand entities
+    xxe = make_html(
+        tmp_path / "xxe.html",
+        '<!DOCTYPE foo [<!ENTITY xxe SYSTEM "file:///etc/passwd">'
+        '<!ENTITY lol "lol"><!ENTITY lol2 "&lol;&lol;&lol;&lol;&lol;">]>'
+        "<html><body><p>&xxe; &lol2; SafeText</p></body></html>",
+    )
+    parts, _ = parse(xxe, "html")
+    assert_valid_parts(parts)
+    assert "root:" not in parts[0].text
+    assert "lolololol" not in parts[0].text
+    assert "SafeText" in parts[0].text
+
+    # Mislabelled binary file
+    bad = tmp_path / "fake.html"
+    bad.write_bytes(make_fake_pdf_bytes())
+    with pytest.raises(DocumentError, match="does not match"):
+        parse(bad, "html")

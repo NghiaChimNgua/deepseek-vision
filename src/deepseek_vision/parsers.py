@@ -12,6 +12,8 @@ from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import NamedTuple
 
+from lxml import html as lxml_html
+
 from .pdf import DocumentError
 
 FORMATS: tuple[str, ...] = ("docx", "xlsx", "pptx", "html", "csv", "md", "txt")
@@ -540,10 +542,351 @@ def _parse_csv(path: Path) -> tuple[list[PartTuple], list[str]]:
     return parts, warnings
 
 
+_HTML_SKIP_TAGS = frozenset({"head", "script", "style", "noscript", "template", "iframe", "object", "embed"})
+_HTML_HEADING_TAGS: dict[str, int] = {"h1": 1, "h2": 2, "h3": 3, "h4": 4, "h5": 5, "h6": 6}
+_HTML_BLOCK_LABELS: dict[str, tuple[str, str]] = {
+    "p": ("paragraph", "paragraph"),
+    "li": ("list_item", "list item"),
+    "blockquote": ("blockquote", "blockquote"),
+    "pre": ("pre", "preformatted"),
+    "dt": ("dt", "term"),
+    "dd": ("dd", "definition"),
+    "figcaption": ("figcaption", "caption"),
+    "address": ("address", "address"),
+    "summary": ("summary", "summary"),
+}
+_HTML_CONTAINER_TAGS = frozenset(
+    {
+        "html", "body", "div", "section", "article", "main", "header", "footer", "aside", "nav",
+        "ul", "ol", "dl", "form", "fieldset", "details", "figure", "center", "dialog", "search",
+    }
+)
+_HTML_STRUCTURAL_TAGS = _HTML_CONTAINER_TAGS | set(_HTML_BLOCK_LABELS) | set(_HTML_HEADING_TAGS) | {"table"}
+_DISPLAY_NONE_RE = re.compile(r"(?:^|;)\s*display\s*:\s*none(?:\s*!important)?\s*(?:;|$)", re.IGNORECASE)
+_XML_DECL_RE = re.compile(r"^\s*<\?xml\b[^>]*\?>", re.IGNORECASE)
+_WS_RE = re.compile(r"[ \t\r\n\f]+")
+
+
+def _html_tag(el: object) -> str | None:
+    tag = getattr(el, "tag", None)
+    return tag.lower() if isinstance(tag, str) else None
+
+
+def _html_skip_reason(el: object) -> str | None:
+    tag = _html_tag(el)
+    if tag is None or tag in _HTML_SKIP_TAGS:
+        return "skip"
+    attrib = el.attrib
+    if "hidden" in attrib:
+        return "skip"
+    style = attrib.get("style")
+    if style and _DISPLAY_NONE_RE.search(style):
+        return "display_none"
+    return None
+
+
+def _html_with_headings(headings: list[tuple[int, str]], elem_loc: str) -> str:
+    if not headings:
+        return elem_loc
+    path = " > ".join(f'"{title}"' for _, title in headings)
+    return f"under {path}, {elem_loc}"
+
+
+def _html_collect_inline(
+    root: object, state: dict[str, int], *, preserve_ws: bool = False, strip: bool = True
+) -> str:
+    """Iteratively collect visible inline text under root, counting skipped display:none and img nodes."""
+    pieces: list[str] = []
+    # Stack holds (node, phase): phase 0 = enter node, phase 1 = emit tail.
+    stack: list[tuple[object, int]] = [(root, 0)]
+    while stack:
+        node, phase = stack.pop()
+        if phase == 1:
+            if node.tail:
+                pieces.append(node.tail)
+            continue
+
+        if node is not root:
+            reason = _html_skip_reason(node)
+            if reason == "display_none":
+                state["display_none"] += 1
+                continue
+            if reason == "skip":
+                continue
+
+        tag = _html_tag(node)
+        if tag == "img":
+            state["images"] += 1
+            continue
+        if tag == "br":
+            pieces.append("\n" if preserve_ws else " ")
+            continue
+
+        if node.text:
+            pieces.append(node.text)
+
+        children = list(node)
+        for child in reversed(children):
+            stack.append((child, 1))
+            stack.append((child, 0))
+
+    raw = "".join(pieces)
+    if preserve_ws:
+        return raw.replace("\r\n", "\n").replace("\r", "\n").strip("\n")
+    collapsed = _WS_RE.sub(" ", raw)
+    return collapsed.strip() if strip else collapsed
+
+
+def _html_has_structural_child(el: object) -> bool:
+    """Return True if el has a direct or nested structural block child (bounded iterative check)."""
+    stack = list(el)
+    while stack:
+        child = stack.pop()
+        if _html_skip_reason(child) is not None:
+            continue
+        tag = _html_tag(child)
+        if tag in _HTML_STRUCTURAL_TAGS:
+            return True
+        stack.extend(child)
+    return False
+
+
+def _html_parse_span_attr(val: str | None) -> int:
+    if not val:
+        return 1
+    try:
+        return int(val.strip())
+    except ValueError:
+        return 1
+
+
+def _html_extract_table(
+    table_el: object, headings: list[tuple[int, str]], state: dict[str, int]
+) -> Iterable[Block]:
+    """Extract one HTML table row by row without expanding colspan/rowspan."""
+    state["table"] += 1
+    t_idx = state["table"]
+    row_idx = 0
+
+    # Walk direct table sections (caption, thead, tbody, tfoot, tr) without descending into nested tables.
+    queue: list[object] = list(table_el)
+    rows: list[object] = []
+    for child in queue:
+        reason = _html_skip_reason(child)
+        if reason == "display_none":
+            state["display_none"] += 1
+            continue
+        if reason == "skip":
+            continue
+        tag = _html_tag(child)
+        if tag == "caption":
+            cap = _html_collect_inline(child, state)
+            if cap:
+                loc = _html_with_headings(headings, f"table {t_idx}, caption")
+                yield Block(cap, [(0, len(cap), loc, {})], None)
+        elif tag == "tr":
+            rows.append(child)
+        elif tag in ("thead", "tbody", "tfoot"):
+            for sub in child:
+                sub_reason = _html_skip_reason(sub)
+                if sub_reason == "display_none":
+                    state["display_none"] += 1
+                    continue
+                if sub_reason == "skip":
+                    continue
+                if _html_tag(sub) == "tr":
+                    rows.append(sub)
+
+    for tr in rows:
+        row_idx += 1
+        items: list[tuple[str, str, dict[str, str]]] = []
+        cell_idx = 0
+        for cell in tr:
+            c_reason = _html_skip_reason(cell)
+            if c_reason == "display_none":
+                state["display_none"] += 1
+                continue
+            if c_reason == "skip":
+                continue
+            if _html_tag(cell) not in ("td", "th"):
+                continue
+            cell_idx += 1
+            if (
+                _html_parse_span_attr(cell.attrib.get("colspan")) > MAX_TABLE_COLSPAN
+                or _html_parse_span_attr(cell.attrib.get("rowspan")) > MAX_TABLE_COLSPAN
+            ):
+                state["huge_spans"] += 1
+            text = _html_collect_inline(cell, state)
+            if text:
+                loc = _html_with_headings(headings, f"table {t_idx}, row {row_idx}, cell {cell_idx}")
+                items.append((text, loc, {}))
+        block = _join_cells(items)
+        if block.text:
+            yield block
+
+
+def _parse_html(path: Path) -> tuple[list[PartTuple], list[str]]:
+    """Parse static or rendered HTML into visible text blocks with heading-path locations."""
+    warnings: list[str] = []
+    raw = _read_bytes(path)
+    text = _decode_text(raw, "html", warnings)
+    if not text or not text.strip():
+        return [PartTuple("html", "", [])], warnings
+
+    cleaned = _XML_DECL_RE.sub("", text, count=1)
+    parser = lxml_html.HTMLParser(no_network=True, huge_tree=False, recover=True, remove_comments=False)
+    try:
+        doc = lxml_html.fromstring(cleaned, parser=parser)
+    except (ValueError, TypeError):
+        return [PartTuple("html", "", [])], warnings
+    except Exception:
+        raise DocumentError("The html file is corrupt or could not be parsed.") from None
+
+    for err in parser.error_log:
+        if err.type_name == "ERR_RESOURCE_LIMIT" or "Excessive depth" in err.message:
+            raise DocumentError("HTML document exceeds the maximum nesting depth.")
+
+    body = doc.find("body")
+    root = body if body is not None else doc
+
+    state: dict[str, int] = {
+        "display_none": 0,
+        "images": 0,
+        "huge_spans": 0,
+        "table": 0,
+        "block": 0,
+        "paragraph": 0,
+        "list_item": 0,
+        "blockquote": 0,
+        "pre": 0,
+        "dt": 0,
+        "dd": 0,
+        "figcaption": 0,
+        "address": 0,
+        "summary": 0,
+    }
+    headings: list[tuple[int, str]] = []
+
+    def iter_blocks() -> Iterable[Block]:
+        inline_buf: list[str] = []
+
+        def flush_inline() -> Block | None:
+            if not inline_buf:
+                return None
+            joined = _WS_RE.sub(" ", "".join(inline_buf)).strip()
+            inline_buf.clear()
+            if not joined:
+                return None
+            state["block"] += 1
+            loc = _html_with_headings(headings, f"text block {state['block']}")
+            return Block(joined, [(0, len(joined), loc, {})], None)
+
+        # Iterative traversal: ("enter", el) | ("flush", None) | ("tail", text)
+        stack: list[tuple[str, object]] = [("enter", root)]
+        while stack:
+            action, payload = stack.pop()
+            if action == "tail":
+                if isinstance(payload, str) and payload:
+                    inline_buf.append(payload)
+                continue
+            if action == "flush":
+                blk = flush_inline()
+                if blk is not None:
+                    yield blk
+                continue
+
+            el = payload
+            reason = _html_skip_reason(el)
+            if reason == "display_none":
+                state["display_none"] += 1
+                continue
+            if reason == "skip":
+                continue
+
+            tag = _html_tag(el)
+            if tag == "img":
+                state["images"] += 1
+                continue
+            if tag == "br":
+                inline_buf.append(" ")
+                continue
+
+            if tag in _HTML_HEADING_TAGS:
+                blk = flush_inline()
+                if blk is not None:
+                    yield blk
+                level = _HTML_HEADING_TAGS[tag]
+                heading_text = _html_collect_inline(el, state)
+                if heading_text:
+                    while headings and headings[-1][0] >= level:
+                        headings.pop()
+                    loc = _html_with_headings(headings, f"heading {level}")
+                    headings.append((level, heading_text[:80]))
+                    yield Block(heading_text, [(0, len(heading_text), loc, {})], None)
+                continue
+
+            if tag == "table":
+                blk = flush_inline()
+                if blk is not None:
+                    yield blk
+                yield from _html_extract_table(el, headings, state)
+                continue
+
+            if tag in _HTML_BLOCK_LABELS and not _html_has_structural_child(el):
+                blk = flush_inline()
+                if blk is not None:
+                    yield blk
+                key, label_name = _HTML_BLOCK_LABELS[tag]
+                content = _html_collect_inline(el, state, preserve_ws=(tag == "pre"))
+                if content:
+                    state[key] += 1
+                    loc = _html_with_headings(headings, f"{label_name} {state[key]}")
+                    yield Block(content, [(0, len(content), loc, {})], None)
+                continue
+
+            if tag in _HTML_CONTAINER_TAGS or tag in _HTML_BLOCK_LABELS:
+                blk = flush_inline()
+                if blk is not None:
+                    yield blk
+                stack.append(("flush", None))
+                children = list(el)
+                for child in reversed(children):
+                    if child.tail:
+                        stack.append(("tail", child.tail))
+                    stack.append(("enter", child))
+                if el.text:
+                    stack.append(("tail", el.text))
+                continue
+
+            # Inline element encountered directly inside a container.
+            inline_text = _html_collect_inline(el, state, strip=False)
+            if inline_text:
+                inline_buf.append(inline_text)
+
+        blk = flush_inline()
+        if blk is not None:
+            yield blk
+
+    def label_html(_base: str | None, _split: int, _spans: list[SpanTuple], first: int, last: int) -> str:
+        return f"block {first}" if first == last else f"blocks {first}-{last}"
+
+    parts = _assemble_parts(iter_blocks(), label_part=label_html, empty_label="html")
+    if state["display_none"]:
+        warnings.append(f"Skipped {state['display_none']} element(s) with inline display:none.")
+    if state["images"]:
+        warnings.append(f"Skipped {state['images']} image(s); images are not read (no OCR).")
+    if state["huge_spans"]:
+        warnings.append(
+            f"Ignored {state['huge_spans']} table cell span attribute(s) exceeding {MAX_TABLE_COLSPAN:,}."
+        )
+    return parts, warnings
+
+
 _PARSERS: dict[str, Callable[[Path], tuple[list[PartTuple], list[str]]]] = {
     "txt": lambda path: _parse_lines(path, "txt"),
     "md": lambda path: _parse_lines(path, "md"),
     "csv": _parse_csv,
+    "html": _parse_html,
 }
 
 
