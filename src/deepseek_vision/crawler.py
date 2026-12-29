@@ -45,7 +45,16 @@ DOCUMENT_FORMATS = ("pdf", "docx", "xlsx", "pptx", "csv", "md", "txt")
 
 _CHILD = [sys.executable, "-P", "-m", "deepseek_vision.crawl_child"]
 # The child gets nothing else from the environment: no API key, and no proxy settings that would bypass ours.
-_ENVIRONMENT = ("PATH", "HOME", "LANG", "LC_ALL", "PLAYWRIGHT_BROWSERS_PATH", "SYSTEMROOT", "LOCALAPPDATA", "USERPROFILE")
+_ENVIRONMENT = (
+    "PATH",
+    "HOME",
+    "LANG",
+    "LC_ALL",
+    "PLAYWRIGHT_BROWSERS_PATH",
+    "SYSTEMROOT",
+    "LOCALAPPDATA",
+    "USERPROFILE",
+)
 _FILE_RE = re.compile(r"(?:page|document)-[0-9]{1,4}\.[a-z]{2,4}")
 _DOMAIN_RE = re.compile(r"[a-z0-9_-]+(?:\.[a-z0-9_-]+)*")
 _FAILED = "The crawl could not be completed."
@@ -73,6 +82,8 @@ async def crawl(
     formats: list[str] | None = None,
 ) -> dict[str, Any]:
     """Crawl from ``url`` and save pages, and documents if asked for, in ``out_dir`` under names of our own.
+
+    Use a new folder for each crawl: the names repeat, and at a limit an unfinished file can be left in it.
 
     Returns ``{"items": [...], "warnings": [...]}``. Pages are UTF-8 with a byte order mark, whatever their own
     encoding and ``meta`` tag were. ``include``, ``exclude`` and ``formats`` do not apply to ``url`` itself;
@@ -116,6 +127,7 @@ async def _run(request: dict[str, Any]) -> bytes:
     environment = {name: os.environ[name] for name in _ENVIRONMENT if name in os.environ}
     environment |= dict.fromkeys(("TMPDIR", "TEMP", "TMP", "CRAWL4_AI_BASE_DIRECTORY"), work)
     environment |= {"CRAWL4AI_NO_CLOUD_NOTICE": "1", "CRAWL4AI_CHROMIUM_SANDBOX": "true"}
+    request = request | {"work": work}
     child = None
     try:
         with open(os.path.join(work, "answer"), "w+b") as answer:

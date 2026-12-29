@@ -1,12 +1,14 @@
 """The egress proxy is the crawler's network boundary. Names are resolved by an injected resolver: no DNS, no internet."""
 
 import asyncio
+import socket
+import struct
 
 import pytest
 from site_fixture import loopback  # noqa: F401  (a fixture)
 
 from deepseek_vision import egress
-from deepseek_vision.egress import EgressProxy, Refused, _reset, is_public, parse_private_hosts
+from deepseek_vision.egress import EgressProxy, Refused, is_public, parse_private_hosts
 
 pytestmark = [pytest.mark.anyio, pytest.mark.usefixtures("loopback")]
 
@@ -89,7 +91,8 @@ async def test_addresses_that_are_not_public(address):
 
 
 @pytest.mark.parametrize(
-    "answers", [["10.0.0.1"], ["93.184.216.34", "127.0.0.1"], ["::1", "93.184.216.34"], ["93.184.216.34", "::ffff:10.0.0.1"]]
+    "answers",
+    [["10.0.0.1"], ["93.184.216.34", "127.0.0.1"], ["::1", "93.184.216.34"], ["93.184.216.34", "::ffff:10.0.0.1"]],
 )
 async def test_one_private_answer_refuses_the_name(answers):
     with pytest.raises(Refused, match="private"):
@@ -156,7 +159,9 @@ async def test_rebinding_between_two_requests_is_refused():
         await proxy.addresses("rebind.example", 80)
 
 
-@pytest.mark.parametrize("target", ["127.0.0.1:{port}", "[::1]:{port}", "localhost:{port}", "[::ffff:127.0.0.1]:{port}"])
+@pytest.mark.parametrize(
+    "target", ["127.0.0.1:{port}", "[::1]:{port}", "localhost:{port}", "[::ffff:127.0.0.1]:{port}"]
+)
 @pytest.mark.parametrize("request_line", ["GET http://{target}/ HTTP/1.1", "CONNECT {target} HTTP/1.1"])
 async def test_loopback_is_never_reached(monkeypatch, target, request_line):
     async with Upstream() as upstream, EgressProxy(resolve=resolver(["127.0.0.1"])) as proxy:
@@ -165,7 +170,7 @@ async def test_loopback_is_never_reached(monkeypatch, target, request_line):
         answer = await exchange(proxy, f"{line}\r\nHost: public.example\r\n\r\n".encode())
         assert answer.startswith(b"HTTP/1.1 403 ")
         assert upstream.received == []
-        ((_, port), reason), = proxy.refusals.items()
+        (((_, port), reason),) = proxy.refusals.items()
         assert port == upstream.port and "private" in reason
 
 
@@ -216,7 +221,9 @@ async def test_forwarded_request_and_answer():
 
 
 async def test_interim_answers_are_skipped():
-    async with Upstream(b"HTTP/1.1 103 Early Hints\r\nLink: x\r\n\r\nHTTP/1.1 204 No Content\r\n\r\n", hold=True) as upstream:
+    async with Upstream(
+        b"HTTP/1.1 103 Early Hints\r\nLink: x\r\n\r\nHTTP/1.1 204 No Content\r\n\r\n", hold=True
+    ) as upstream:
         host = f"127.0.0.1:{upstream.port}"
         async with EgressProxy(private_hosts=parse_private_hosts(host)) as proxy:
             reader, writer = await asyncio.open_connection("127.0.0.1", proxy.port)
@@ -244,16 +251,28 @@ async def test_an_answer_that_breaks_off_is_not_passed_off_as_complete():
         writer.write(b"HTTP/1.1 200 OK\r\n\r\nhalf")
         await writer.drain()
         await asyncio.sleep(0.1)
-        _reset(writer)
+        connection = writer.get_extra_info("socket")
+        connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))  # a TCP reset
+        writer.transport.abort()
 
     server = await asyncio.start_server(cut_off, "127.0.0.1", 0)
     host = f"127.0.0.1:{server.sockets[0].getsockname()[1]}"
     async with server, EgressProxy(private_hosts=parse_private_hosts(host)) as proxy:
         reader, writer = await asyncio.open_connection("127.0.0.1", proxy.port)
         writer.write(f"GET http://{host}/ HTTP/1.1\r\n\r\n".encode())
-        with pytest.raises(ConnectionResetError):
-            await reader.read()
+        assert (await reader.read()).endswith(b"\r\n\r\n4\r\nhalf\r\n")  # without the last chunk
         writer.close()
+
+
+async def test_an_answer_without_a_length_is_sent_in_chunks():
+    async with Upstream(b"HTTP/1.0 200 OK\r\nX-Kept: 1\r\n\r\nwhole") as upstream:
+        host = f"127.0.0.1:{upstream.port}"
+        async with EgressProxy(private_hosts=parse_private_hosts(host)) as proxy:
+            received = await exchange(proxy, f"GET http://{host}/ HTTP/1.1\r\n\r\n".encode())
+            assert received.startswith(b"HTTP/1.1 200 OK\r\nX-Kept: 1\r\nTransfer-Encoding: chunked\r\n")
+            assert received.endswith(b"\r\n\r\n5\r\nwhole\r\n0\r\n\r\n")
+            received = await exchange(proxy, f"HEAD http://{host}/ HTTP/1.1\r\n\r\n".encode())
+            assert b"Transfer-Encoding" not in received
 
 
 @pytest.mark.parametrize("answer", [b"", b"SSH-2.0-x\r\n\r\n", b"HTTP/1.1 101 Switching\r\n\r\n"])
@@ -273,9 +292,9 @@ async def test_the_byte_budget_ends_transfers(tunnel):
             line = f"CONNECT {host} HTTP/1.1\r\n\r\nping" if tunnel else f"GET http://{host}/ HTTP/1.1\r\n\r\n"
             reader, writer = await asyncio.open_connection("127.0.0.1", proxy.port, limit=10**7)
             writer.write(line.encode())
-            with pytest.raises(ConnectionResetError):
-                await reader.read()
+            received = await reader.read()
             writer.close()
+            assert len(received) < 1_100_000 and not received.endswith(b"\r\n0\r\n\r\n")
             assert proxy.exhausted
             # Nothing more is fetched afterwards.
             assert (await exchange(proxy, line.encode())).startswith(b"HTTP/1.1 403 ")
@@ -288,7 +307,13 @@ async def test_private_hosts_are_exact():
     assert await proxy.addresses("0:0:0:0:0:0:0:1", 9000) == ["::1"]
     proxy.resolve = resolver(["10.0.0.5"])
     assert await proxy.addresses("WIKI.local", 3000) == ["10.0.0.5"]
-    for host, port in [("127.0.0.1", 8443), ("127.0.0.2", 8080), ("wiki.local", 80), ("a.wiki.local", 3000), ("::1", 8080)]:
+    for host, port in [
+        ("127.0.0.1", 8443),
+        ("127.0.0.2", 8080),
+        ("wiki.local", 80),
+        ("a.wiki.local", 3000),
+        ("::1", 8080),
+    ]:
         with pytest.raises(Refused):
             await proxy.addresses(host, port)
 
@@ -297,7 +322,9 @@ async def test_no_private_hosts_by_default():
     assert parse_private_hosts("") == parse_private_hosts(None) == frozenset()
 
 
-@pytest.mark.parametrize("value", ["127.0.0.1", "*", "10.0.0.0/8", "http://127.0.0.1:80", "a:b", "host:0", "host:70000", "*:80"])
+@pytest.mark.parametrize(
+    "value", ["127.0.0.1", "*", "10.0.0.0/8", "http://127.0.0.1:80", "a:b", "host:0", "host:70000", "*:80"]
+)
 async def test_malformed_private_hosts(value):
     with pytest.raises(ValueError):
         parse_private_hosts(value)

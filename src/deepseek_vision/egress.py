@@ -9,10 +9,8 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
-import os
 import re
 import socket
-import struct
 from collections.abc import Awaitable, Callable
 
 PORTS = frozenset({80, 443, 8080, 8443})
@@ -174,16 +172,16 @@ class EgressProxy:
                     return
                 length -= len(data)
                 await self._forward(data, upstream[1])
-            await self._answer(upstream[0], writer)
+            chunked = await self._answer(method, upstream[0], writer)
             started = True
-            await _first(self._pipe(upstream[0], writer), _discard(reader))
+            await _first(self._pipe(upstream[0], writer, chunked), _discard(reader))
         except (ValueError, _Malformed, asyncio.LimitOverrunError):
             _refuse(writer, b"400 Bad Request")
         except Refused:
             _refuse(writer, b"403 Forbidden")
         except (OSError, asyncio.IncompleteReadError):
             if started:
-                _reset(writer)
+                writer.transport.abort()
             else:
                 _refuse(writer, b"502 Bad Gateway")
         finally:
@@ -191,8 +189,12 @@ class EgressProxy:
             if upstream is not None:
                 upstream[1].close()
 
-    async def _answer(self, upstream: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        """Pass on the head of the answer, marked as the last on this connection."""
+    async def _answer(self, method: bytes, upstream: asyncio.StreamReader, writer: asyncio.StreamWriter) -> bool:
+        """Pass on the head of the answer, marked as the last on this connection.
+
+        Returns whether the body has to be sent in chunks. That is so if it would end with the connection, because
+        clients then take an answer that was cut off for a complete one.
+        """
         while True:
             try:
                 status, *lines = (await upstream.readuntil(b"\r\n\r\n"))[:-4].split(b"\r\n")
@@ -202,17 +204,26 @@ class EgressProxy:
                 raise OSError("The answer is not HTTP.")
             if status[9:10] != b"1":
                 break
-        kept = [line for line in lines if line.partition(b":")[0].strip().lower() not in _HOP_HEADERS]
+        names = [line.partition(b":")[0].strip().lower() for line in lines]
+        kept = [line for name, line in zip(names, lines, strict=True) if name not in _HOP_HEADERS]
+        has_body = method != b"HEAD" and status[9:12] not in (b"204", b"304")
+        chunked = has_body and not {b"content-length", b"transfer-encoding"} & set(names)
+        if chunked:
+            status = b"HTTP/1.1" + status[8:]
+            kept.append(b"Transfer-Encoding: chunked")
         await self._forward(b"\r\n".join([status, *kept, b"Connection: close"]) + b"\r\n\r\n", writer)
+        return chunked
 
-    async def _pipe(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    async def _pipe(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, chunked: bool = False) -> None:
         while data := await reader.read(MAX_HEAD_BYTES):
-            await self._forward(data, writer)
+            await self._forward(b"%x\r\n%b\r\n" % (len(data), data) if chunked else data, writer)
+        if chunked:
+            await self._forward(b"0\r\n\r\n", writer)
 
     async def _forward(self, data: bytes, writer: asyncio.StreamWriter) -> None:
         self.transferred += len(data)
         if self.exhausted:
-            _reset(writer)
+            writer.transport.abort()
             raise ConnectionAbortedError
         writer.write(data)
         await writer.drain()
@@ -255,15 +266,6 @@ def _parse_request(head: bytes) -> tuple[bytes, str, bytes, list[bytes], int]:
 def _refuse(writer: asyncio.StreamWriter, status: bytes) -> None:
     if not writer.is_closing():
         writer.write(b"HTTP/1.1 " + status + b"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-
-
-def _reset(writer: asyncio.StreamWriter) -> None:
-    """End the connection with an error (TCP reset), because a cut-off answer must not look complete."""
-    if writer.is_closing():
-        return
-    connection = writer.get_extra_info("socket")
-    connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("HH" if os.name == "nt" else "ii", 1, 0))
-    writer.transport.abort()
 
 
 async def _discard(reader: asyncio.StreamReader) -> None:

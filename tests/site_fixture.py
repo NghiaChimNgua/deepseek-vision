@@ -76,9 +76,24 @@ class Site(ThreadingHTTPServer):
             "/": html(
                 "<h1>Home</h1>"
                 + links(
-                    "/a", "/a#part", "/b", "/nested/1", "/broken", "/redirect", "/secret/x", "/only-us", "/", "/report.pdf",
-                    "/download?id=7", "/photo.png", "/archive.zip", "mailto:x@example.com", "javascript:void(0)",
-                    "file:///etc/passwd", "http://other.example/page", "http://other.example/remote.pdf",
+                    "/a",
+                    "/a#part",
+                    "/b",
+                    "/nested/1",
+                    "/broken",
+                    "/redirect",
+                    "/secret/x",
+                    "/only-us",
+                    "/",
+                    "/report.pdf",
+                    "/download?id=7",
+                    "/photo.png",
+                    "/archive.zip",
+                    "mailto:x@example.com",
+                    "javascript:void(0)",
+                    "file:///etc/passwd",
+                    "http://other.example/page",
+                    "http://other.example/remote.pdf",
                     f"http://user:pw@{self.host}/a",
                 )  # fmt: skip
             ),
@@ -99,14 +114,21 @@ class Site(ThreadingHTTPServer):
             "/deep.pdf": (200, {"Content-Type": "application/pdf"}, PDF),
             "/download?id=7": (
                 200,
-                {"Content-Type": "application/pdf", "Content-Disposition": 'attachment; filename="../../Q1 report.pdf"'},
+                {
+                    "Content-Type": "application/pdf",
+                    "Content-Disposition": 'attachment; filename="../../Q1 report.pdf"',
+                },
                 PDF,
             ),
             "/table": (200, {"Content-Type": "text/csv; charset=utf-8"}, b"a,b\n1,2\n"),
             "/photo": (200, {"Content-Type": "image/png"}, b"\x89PNG"),
             "/readme.md": html("<p>A page about a file</p>"),
             "/empty": b"",
-            "/latin": (200, {"Content-Type": "text/html"}, "<meta charset=windows-1252><p>Café 5 €</p>".encode("cp1252")),
+            "/latin": (
+                200,
+                {"Content-Type": "text/html"},
+                "<meta charset=windows-1252><p>Café 5 €</p>".encode("cp1252"),
+            ),
             "/js": html(
                 "<div id=x>static</div>",
                 '<script>addEventListener("load", () => setTimeout(() => {'
@@ -148,7 +170,7 @@ class _Handler(BaseHTTPRequestHandler):
         if self.path.startswith("/slow"):
             time.sleep(20 if self.path == "/slow" else 0.3)
             return self.send(200, {}, html("<p>Slow</p>"))
-        if self.path in ("/big", "/bomb", "/big.pdf", "/bomb.pdf"):
+        if self.path in ("/big", "/bomb", "/big.pdf", "/bomb.pdf") or self.path.startswith("/heavy"):
             compress = "bomb" in self.path
             kind = "application/pdf" if self.path.endswith("pdf") else "text/html"
             self.send_response(200)
@@ -156,7 +178,8 @@ class _Handler(BaseHTTPRequestHandler):
             if compress:
                 self.send_header("Content-Encoding", "gzip")
             self.end_headers()
-            for block in zeros(60 << 20 if not compress else 300 << 20, compress):
+            size = 300 if compress else 45 if self.path.startswith("/heavy") else 60
+            for block in zeros(size << 20, compress):
                 self.wfile.write(block)
             return None
         page = site.pages.get(self.path, (404, {}, html("<h1>Not found</h1>")))
