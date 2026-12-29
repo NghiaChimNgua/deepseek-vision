@@ -1479,6 +1479,29 @@ def _docx_scan_drawing(el: etree._Element, counters: dict[str, int]) -> None:
         stack.extend(reversed(list(node)))
 
 
+_SIMPLE_MATH_TOKEN_RE = re.compile(r"^[A-Za-z0-9.,]+$")
+
+
+def _math_group(text: str) -> str:
+    """Wrap compound math numerator/denominator/base/exponent in parentheses unless already grouped."""
+    if not text or _SIMPLE_MATH_TOKEN_RE.fullmatch(text):
+        return text
+    if text.startswith("(") and text.endswith(")"):
+        depth = 0
+        balanced = True
+        for i, ch in enumerate(text):
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0 and i < len(text) - 1:
+                    balanced = False
+                    break
+        if balanced and depth == 0:
+            return text
+    return f"({text})"
+
+
 def _docx_extract_math_text(math_el: etree._Element, depth: int = 0) -> str:
     """Format an OMML equation element without gluing separate numbers/arguments."""
     if depth > 64:
@@ -1500,20 +1523,20 @@ def _docx_extract_math_text(math_el: etree._Element, depth: int = 0) -> str:
         num = _docx_extract_math_text(num_el, depth + 1).strip() if num_el is not None else ""
         den = _docx_extract_math_text(den_el, depth + 1).strip() if den_el is not None else ""
         if num and den:
-            return f"{num}/{den}"
+            return f"{_math_group(num)}/{_math_group(den)}"
         return num or den
     if local == "sSup":
         e_el = math_el.find(_mtag("e"))
         s_el = math_el.find(_mtag("sup"))
         base = _docx_extract_math_text(e_el, depth + 1).strip() if e_el is not None else ""
         sup = _docx_extract_math_text(s_el, depth + 1).strip() if s_el is not None else ""
-        return f"{base}^{sup}" if base and sup else (base or sup)
+        return f"{_math_group(base)}^{_math_group(sup)}" if base and sup else (base or sup)
     if local == "sSub":
         e_el = math_el.find(_mtag("e"))
         s_el = math_el.find(_mtag("sub"))
         base = _docx_extract_math_text(e_el, depth + 1).strip() if e_el is not None else ""
         sub = _docx_extract_math_text(s_el, depth + 1).strip() if s_el is not None else ""
-        return f"{base}_{sub}" if base and sub else (base or sub)
+        return f"{_math_group(base)}_{_math_group(sub)}" if base and sub else (base or sub)
     if local == "sSubSup":
         e_el = math_el.find(_mtag("e"))
         sub_el = math_el.find(_mtag("sub"))
@@ -1521,11 +1544,11 @@ def _docx_extract_math_text(math_el: etree._Element, depth: int = 0) -> str:
         base = _docx_extract_math_text(e_el, depth + 1).strip() if e_el is not None else ""
         sub = _docx_extract_math_text(sub_el, depth + 1).strip() if sub_el is not None else ""
         sup = _docx_extract_math_text(sup_el, depth + 1).strip() if sup_el is not None else ""
-        out = base
+        out = _math_group(base) if base and (sub or sup) else base
         if sub:
-            out = f"{out}_{sub}" if out else sub
+            out = f"{out}_{_math_group(sub)}" if out else sub
         if sup:
-            out = f"{out}^{sup}" if out else sup
+            out = f"{out}^{_math_group(sup)}" if out else sup
         return out
 
     # For containers (oMath, e, num, den, d, nary, m, mr, etc.), separate distinct non-run children with spaces.
@@ -1632,6 +1655,7 @@ def _docx_paragraph_text(p_el: etree._Element, counters: dict[str, int], *, inli
     pieces: list[str] = []
     last_ch = ""
     prev_sup = False
+    prev_math = False
     r_tag = _wtag("r")
     omath_tags = {_mtag("oMath"), _mtag("oMathPara")}
     mc_alt = f"{{{_MC_NS}}}AlternateContent"
@@ -1660,15 +1684,21 @@ def _docx_paragraph_text(p_el: etree._Element, counters: dict[str, int], *, inli
                 if is_sup and not prev_sup and not run_text[0].isspace() and not run_text.startswith("^"):
                     if last_ch.isdigit():
                         pieces.append("^")
+                elif not is_sup and (prev_sup or prev_math) and last_ch.isdigit() and run_text[0].isdigit():
+                    pieces.append(" ")
                 pieces.append(run_text)
                 last_ch = run_text[-1]
                 prev_sup = is_sup
+                prev_math = False
         elif tag in omath_tags:
             eq_txt = _docx_extract_math_text(node)
             if eq_txt:
+                if last_ch.isdigit() and eq_txt[0].isdigit():
+                    pieces.append(" ")
                 pieces.append(eq_txt)
                 last_ch = eq_txt[-1]
                 prev_sup = False
+                prev_math = True
         elif tag == mc_alt:
             choice = node.find(mc_choice)
             chosen = choice if choice is not None else node.find(mc_fallback)

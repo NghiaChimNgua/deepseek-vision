@@ -1707,7 +1707,7 @@ def test_xlsx_literal_17_digit_int_and_docx_linear_time_superscripts(tmp_path):
     elapsed = time.process_time() - t0
     assert_valid_parts(parts)
     assert elapsed < 2.0
-    assert parts[0].text.startswith("1^21^2")
+    assert parts[0].text.startswith("1^2 1^2")
 
 
 def test_pptx_alternate_content_preserves_order_and_inside_groups(tmp_path):
@@ -1742,3 +1742,86 @@ def test_pptx_alternate_content_preserves_order_and_inside_groups(tmp_path):
     parts, _ = parse(p, "pptx")
     assert_valid_parts(parts)
     assert parts[0].text.splitlines() == ["FIRST_ALT", "SECOND_NORMAL", "THIRD_GROUPED_ALT"]
+
+
+def test_docx_equation_borders_grouping_parens_and_post_superscript_digits(tmp_path):
+    import docx
+    from docx.oxml import parse_xml
+
+    m_ns = "http://schemas.openxmlformats.org/officeDocument/2006/math"
+    m_decl = f'xmlns:m="{m_ns}"'
+
+    d = docx.Document()
+
+    # S8: run "10" + m:oMath fraction 2/3 + run "5" => "10 2/3 5"
+    p1 = d.add_paragraph("10")
+    p1._p.append(
+        parse_xml(
+            f"<m:oMath {m_decl}><m:f>"
+            "<m:num><m:r><m:t>2</m:t></m:r></m:num>"
+            "<m:den><m:r><m:t>3</m:t></m:r></m:den>"
+            "</m:f></m:oMath>"
+        )
+    )
+    p1.add_run("5")
+
+    # S8: m:sSup 10^6 followed by run "5" => "10^6 5"
+    p2 = d.add_paragraph()
+    p2._p.append(
+        parse_xml(
+            f"<m:oMath {m_decl}><m:sSup>"
+            "<m:e><m:r><m:t>10</m:t></m:r></m:e>"
+            "<m:sup><m:r><m:t>6</m:t></m:r></m:sup>"
+            "</m:sSup></m:oMath>"
+        )
+    )
+    p2.add_run("5")
+
+    # S8: run "10" + m:acc over 8 + run "5" => "10 8 5"
+    p3 = d.add_paragraph("10")
+    p3._p.append(parse_xml(f"<m:oMath {m_decl}><m:acc><m:e><m:r><m:t>8</m:t></m:r></m:e></m:acc></m:oMath>"))
+    p3.add_run("5")
+
+    # S8: run "10" + superscript run "6" + run "5" => "10^6 5"
+    p4 = d.add_paragraph("10")
+    r_sup = p4.add_run("6")
+    r_sup.font.superscript = True
+    p4.add_run("5")
+
+    # S9: compound fractions & superscripts get grouping parentheses
+    p5 = d.add_paragraph()
+    p5._p.append(
+        parse_xml(
+            f"<m:oMath {m_decl}><m:f>"
+            "<m:num><m:r><m:t>a+b</m:t></m:r></m:num>"
+            "<m:den><m:r><m:t>c+d</m:t></m:r></m:den>"
+            "</m:f></m:oMath>"
+        )
+    )
+    p6 = d.add_paragraph()
+    p6._p.append(
+        parse_xml(
+            f"<m:oMath {m_decl}><m:f>"
+            "<m:num><m:r><m:t>1</m:t></m:r><m:f>"
+            "<m:num><m:r><m:t>2</m:t></m:r></m:num><m:den><m:r><m:t>3</m:t></m:r></m:den>"
+            "</m:f></m:num>"
+            "<m:den><m:r><m:t>4</m:t></m:r></m:den>"
+            "</m:f></m:oMath>"
+        )
+    )
+    p7 = d.add_paragraph()
+    p7._p.append(
+        parse_xml(
+            f"<m:oMath {m_decl}><m:sSup>"
+            "<m:e><m:r><m:t>2</m:t></m:r></m:e>"
+            "<m:sup><m:r><m:t>n+1</m:t></m:r></m:sup>"
+            "</m:sSup></m:oMath>"
+        )
+    )
+
+    p = tmp_path / "docx_s8_s9.docx"
+    d.save(p)
+    parts, _ = parse(p, "docx")
+    assert_valid_parts(parts)
+    lines = parts[0].text.splitlines()
+    assert lines == ["10 2/3 5", "10^6 5", "10 8 5", "10^6 5", "(a+b)/(c+d)", "(1 2/3)/4", "2^(n+1)"]
