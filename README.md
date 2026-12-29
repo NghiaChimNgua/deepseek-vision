@@ -19,7 +19,7 @@ path | folder | URL ─► find and identify ─► numbered parts of text ─�
 
 ## Install
 
-Requires Python 3.11+ and [uv](https://docs.astral.sh/uv/).
+Requires Python 3.11 or newer and [uv](https://docs.astral.sh/uv/). The `web` extra needs Python 3.11 to 3.14; uv uses 3.13 here.
 
 ```sh
 git clone https://github.com/NghiaChimNgua/deepseek-vision.git
@@ -107,7 +107,7 @@ Lists the documents of a website or folder and gives each an ID. It does not use
 - `status`: `ready` (the ID can be used), `discovered` (a linked document that was not fetched) or `failed` (see `error`).
 - `max_depth` 0 to 5: how many links or subfolders deep. The default 0 reads one page, or one folder without subfolders.
 - `max_pages` 1 to 100: web pages, and as many linked documents; or files.
-- `include`, `exclude`: patterns for URLs or relative file paths, such as `["*/reports/*"]`.
+- `include`, `exclude`: patterns such as `["*/reports/*"]`. They are matched against the whole URL, or against the path relative to the folder; `*` also matches `/`.
 - `formats`: any of `pdf`, `docx`, `xlsx`, `pptx`, `html`, `csv`, `md`, `txt`.
 - For websites only: `allowed_domains` (default: the host of the URL), `download_documents`, `render_js` (run JavaScript in a browser), and `timeout` (1 to 300 seconds, default 60; what is finished by then is returned).
 
@@ -142,7 +142,7 @@ Extracts fields, calculations and discrepancies. Modes: `finance`, `contract`, `
 - For formats other than PDF, `parts` names the numbered parts (above 100 parts, only the cited ones), and each verified quote has `locations`, such as `{"page": 1, "location": "B4", "formula": "=SUM(B2:B3)"}`. A value that is printed in several places lists up to 10 of them.
 - `quote_status`: `verified`, `wrong_page` (see `found_on_pages`), `not_found` or `no_text`. Rely only on `verified` items.
 - `value_in_quote`: `false` means the value is not written literally in its quote, so check it. This includes a currency sign that the model added (`$ 24,972` from `24,972`), but the warning does not count a value if that is the only difference.
-- Values are as printed, not converted. In `finance` mode, DeepSeek is asked to report each stated unit, such as "in millions", in its own field; apply it to the amounts yourself.
+- Values are as printed, not converted, except that workbook cells and slide charts are read as stored: `0.075` for a cell that shows `7.5%`, `1250.5` for `$1,250.50`, and `2026-12-31` for any date format. `number_format` in `locations` tells how the value is shown, and a total may differ only by the rounding that its cell shows. In `finance` mode, DeepSeek is asked to report each stated unit, such as "in millions", in its own field; apply it to the amounts yourself.
 - Calculation `status`: `match`, `mismatch`, or `unverifiable` when a number is missing from its verified quote or its format is ambiguous.
 - Discrepancy `source`: `computed` was found by local arithmetic; `model` is DeepSeek's suggestion.
 
@@ -152,7 +152,7 @@ PDFs only. Returns one PNG with up to 20 labelled page thumbnails. Example: `{"p
 
 ### `render_page_zoom(path, page, dpi=200)`
 
-PDFs only. Returns one page as a PNG, at 72 to 400 dpi. Example: `{"path": "scan.pdf", "page": 3, "dpi": 300}`.
+PDFs only. Returns one page as a PNG, at 72 to 400 dpi. A large page gets a lower resolution, because the image has at most 16 million pixels: about 290 dpi for A3 and 100 dpi for A0. Example: `{"path": "scan.pdf", "page": 3, "dpi": 300}`.
 
 ### `verify_quotes(path, quotes)`
 
@@ -176,14 +176,14 @@ PDFs only. Returns one page as a PNG, at 72 to 400 dpi. Example: `{"path": "scan
 
 ## Privacy
 
-`extract_document` sends the text of the selected pages to DeepSeek, an external API. Do not use it on documents you may not share with them. The other tools do not use DeepSeek, but their results go to your AI host, and a URL is of course requested from its website. The server does not log keys or document text. It keeps the text of recently checked pages in memory until it exits. Downloads are kept in a private temporary folder and removed when the server exits; a killed or crashed server can leave the folder behind.
+`extract_document` sends the text of the selected pages to DeepSeek, an external API. Do not use it on documents you may not share with them. The other tools do not use DeepSeek, but their results go to your AI host, and a URL is of course requested from its website. The server does not log keys or document text. It keeps the text of checked pages in memory only until the call ends. Downloads are kept in a private temporary folder and removed when the server exits; a killed or crashed server can leave the folder behind.
 
 ## Web security
 
 Web pages are untrusted. Crawling runs in a separate process that does not get your API key or other environment variables, and every request, including redirects and what a page loads in the browser, goes through one filter:
 
 - Only `http` and `https`, on ports 80, 443, 8080 and 8443, and only to public addresses. Localhost, private networks and names that resolve to them are refused. The filter connects to the address it checked, so a name cannot change in between. `DEEPSEEK_VISION_PRIVATE_HOSTS` makes exceptions, and then every crawled page can reach those addresses too, so list only what you need.
-- No logins, cookies or URLs with a password. The user agent is `deepseek-vision/0.2`, and `robots.txt` is respected. There is no attempt to get past bot protection.
+- No logins, no URLs with a password, and none of your cookies. With `render_js`, cookies that a site sets are kept until that crawl ends. The user agent is `deepseek-vision/0.2`, and `robots.txt` is respected. There is no attempt to get past bot protection.
 - The browser runs only for `render_js`, always with its sandbox; if the sandbox cannot start, you get an error.
 - Links to other hosts are not followed unless you name them in `allowed_domains`.
 
@@ -195,13 +195,14 @@ These controls are tested against local fixtures. They do not protect against an
 
 | What | Limit |
 |---|---|
-| One crawl | depth 5, 100 pages and 100 documents, 300 s, 200 MB of downloads, 2 GB of memory with the browser, 3 pages at once; one crawl at a time |
+| One crawl | depth 5, 100 pages and 100 documents, 1,000 linked documents listed, 300 s, 200 MB of downloads, 2 GB of memory with the browser, 3 pages at once; one crawl at a time |
 | One download | 50 MB; an HTML page 10 MB |
 | Downloads kept | 500 MB; then the oldest are removed |
 | Folder search | depth 5, 100 files listed, 10,000 entries looked at |
 | File hash (`sha256`) | files up to 200 MB; larger ones have no hash |
 | Reading a file | 20 s and 1 GB of memory, in a separate process; one file at a time |
 | Text | 200,000 characters per page or part, 20 million per document |
+| One part (other formats than PDF and slides) | ends after 150 rows or paragraphs, or 20,000 characters |
 | Other formats than PDF | 50 MB per file, 500,000 cells or paragraphs per call; Office files 5,000 members and 300 MB unpacked; 200,000 cells per worksheet; 500 slides |
 | `read_source` | 50,000 characters per call |
 | Names, locations, formulas in results | 200 characters; longer ones end with `…`. At most 20 warnings from a document |
@@ -212,12 +213,15 @@ Files over a limit are refused with an error, not truncated. The exceptions say 
 ## Limitations
 
 - No OCR. Scanned PDF pages have no text to extract or verify; use the render tools. Images in other formats are not read; a warning gives their number.
+- PDF forms and annotations: the values of form fields and text boxes stand at the end of the page's text, away from their labels. Strike-outs, ticked boxes, notes, drawings, stamps and signatures are not in the text, and struck-out text is read like any other. Both cases give a warning with the page numbers; look at those pages with `render_page_zoom`. Links, highlights, underlines, hidden fields and empty fields give no warning.
 - How other formats become text: an empty table cell stays as an empty place (`Rent |  | 500`), a superscript after a digit is written `10^2` (after a letter it is not marked: `m2`), and a fraction in a Word equation `2/3`. Quote it that way.
-- Not read, with a warning: comments in Word files and workbooks, charts in workbooks, SmartArt, symbols from a symbol font, hidden Word text, HTML elements hidden with `display:none`, and automatic list and clause numbers in Word files. Hidden sheets and slides and struck-through text are read, also with a warning.
+- Not read, with a warning: comments in Word files and workbooks, charts in Word files and workbooks, SmartArt, embedded objects and watermarks in Word files, symbols from a symbol font, hidden Word text, HTML elements hidden with `display:none`, and automatic list and clause numbers in Word files. Hidden sheets, slides and shapes, and struck-through text in Word files, presentations, workbooks and inline styles of web pages are read, also with a warning.
+- Not read, without a warning: headers and footers of worksheets, text on slide masters and layouts, automatic numbers of lists in HTML and PowerPoint, and ticked boxes in web pages.
+- Old check boxes and drop-down fields in Word files are read. Footnotes are named by their order in the document.
 - Other parts of Word equations, such as roots and matrices, are only separated by spaces, so their structure is lost.
 - A table row deleted with tracked changes in Word can still be read as text; accept or reject the changes first.
 - Style sheets are not read, so text that a page hides with a CSS class counts as text. A number split over custom elements or inline boxes (`1,` and `250`) is read as two parts, so a quote of one part can be `verified`.
-- A workbook with text in a number cell, or a broken reference to its text table, is refused as corrupt.
+- A workbook with text in a number cell, or a broken reference to its text table, is refused as corrupt. Workbooks saved as Strict Open XML are refused too.
 - The delimiter of a CSV file is guessed. A comma file without a header whose only column holds decimal commas (`1,5`) is read as two columns.
 - Not supported: old Office files (`.doc`, `.xls`, `.ppt`), files with macros, password-protected files, archives, e-mail, and pages behind a login.
 - Crawling: no company proxy. A link to a document that redirects to another host needs that host in `allowed_domains`. Failed pages count towards `max_pages`. `<meta>` refresh is followed only with `render_js`. `Crawl-delay` in `robots.txt` is ignored. Crawl4AI drops `ref` and `utm_*` parameters, and parameters without a value, from links.
@@ -233,7 +237,7 @@ Files over a limit are refused with an error, not truncated. The exceptions say 
 - A quote that leaves out a leading or trailing minus sign or accounting brackets of its amount is usually `not_found` (quote `($500.00)`, not `$500.00`). Deliberate exceptions are bracketed rates (`(8%)`), plain counts before a lowercase word (`thirty (30) days`), ranges (`10 - 100`), and list bullets (`- 500 units`).
 - Each PDF is read and rendered in a separate process that is stopped with an error after 20 seconds or 1 GB of memory. On Windows, only the time limit applies. Calls wait for each other, so parallel calls on slow files take longer. The limits do not protect against an unknown security hole in PDFium.
 - A PDF is refused, never truncated, if one selected page has more than 200,000 characters of text, or all selected pages together more than 20 million. Leave out the long page or select fewer pages. `verify_quotes` always reads all pages, so there you must remove the page from the PDF or split the PDF.
-- Matching quotes runs in the server and has no time or memory limit of its own. In tests with 13 to 20 million characters, checking one quote took 11 to 25 seconds; many quotes on a long PDF can take about a minute or more. Ordinary PDFs of that size used up to about 450 MB of server memory. A hostile PDF within the limits can still use 1.5 GB or more, and take a minute for one quote.
+- Matching quotes runs in the server and has no time or memory limit of its own. In tests with PDFs of 13 and 20 million characters, checking one quote took 9 and 19 seconds, 200 quotes took 15 and 21 seconds, and the server used up to about 450 MB of memory. Hostile text within the limits can still take about a minute for one quote and 1.5 GB of memory. A text file full of characters that Unicode expands is worse: 3.2 million of them took 32 seconds.
 - A `match` covers only the numbers the model cited. A missing line item can cause a false `mismatch`.
 - Numbers use `1,234.56` notation. Ambiguous forms such as `1.234`, `1.234,56`, `1 234`, `1.2 million` and a bracketed rate like `(8%)` are reported as `unverifiable`.
 - A number is also `unverifiable` when the text next to it is unrecognized or doubtful, such as `200.00 -` or `— $500.00`.
@@ -242,7 +246,7 @@ Files over a limit are refused with an error, not truncated. The exceptions say 
 - A small `mismatch` may only be rounding of the printed values; its description then says so.
 - If a PDF's text layer stores a superscript as an ordinary digit, `10²` reads as `102`. Check such values with `render_page_zoom`.
 - One request accepts up to 200,000 characters. Larger selections are refused, never truncated.
-- DeepSeek's answer has a maximum length (32,768 tokens). Four pages of dense financial statements used about three quarters of it, so read long statements about four pages per call. Long invoices in `trade_docs` mode also give long answers, because each line is listed as a calculation: one with 25 lines used about 4,300 tokens. A cut-off answer gives an error, but the request is still charged.
+- DeepSeek's answer has a maximum length (32,768 tokens). Four pages of dense financial statements used about three quarters of it, so read long statements about four pages per call. Long invoices in `trade_docs` mode also give long answers, because each line is listed as a calculation: one with 25 lines used about 4,300 tokens. One part of a long invoice as CSV or workbook fits into one answer, so read a few parts per call. A cut-off answer gives an error, but the request is still charged.
 - Failed requests are not retried, because a retry can cost money. DeepSeek's thinking mode is turned off to limit cost.
 
 ## Tests
