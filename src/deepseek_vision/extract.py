@@ -1,23 +1,28 @@
-"""Extract evidence from a PDF with DeepSeek, then check every claim locally."""
+"""Extract evidence from a document with DeepSeek, then check every claim locally."""
 
 import asyncio
 import re
 import unicodedata
 from bisect import bisect_left
 from decimal import Context, Decimal, localcontext
+from itertools import islice
 from math import prod
-from typing import Annotated, Any, Literal, NamedTuple
+from typing import Any, Literal, NamedTuple
 
 import httpx2
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from .deepseek import DeepSeekError, complete_json
+from .documents import Document, locate, part_labels, verify
 from .pdf import DocumentError, extract_pages, resolve_document
 from .quotes import CURRENCY_CODES, verify_quote
+from .sources import open_document
 
 Mode = Literal["finance", "contract", "trade_docs", "general"]
 
 MAX_INPUT_CHARS = 200_000
+# Every place that a repeated value is printed is listed, up to this number.
+MAX_LOCATIONS = 10
 
 MODE_FOCUS: dict[str, str] = {
     "finance": "Focus on parties, dates, currencies, line items, subtotals, taxes, totals and balances. "
@@ -65,11 +70,13 @@ When deductions are already printed as negatives, use "sum", not "difference".
 """
 
 
-# Page text could close its own block and open a false one, so its "<" is shown as "‹" there. Quotes are changed back.
-_TAG = re.compile(r"<(?=\W{0,9}page)", re.IGNORECASE)
-_SHOWN_TAG = re.compile(r"‹(?=\W{0,9}page)", re.IGNORECASE)
+# Added for formats without pages; the prompt for PDFs stays as it was.
+_PARTS_NOTE = ' A "page" here is one numbered part of the document, such as a worksheet, a slide or a run of paragraphs.'
 
-_PageText = Annotated[str, AfterValidator(lambda text: _SHOWN_TAG.sub("<", text))]
+# Page text could close its own block and open a false one, so its "<" is shown as "‹" there. Quotes are changed back.
+# Without "<" in the gap, because a long row of "<" would take quadratic time.
+_TAG = re.compile(r"<(?=[^\w<]*page)", re.IGNORECASE)
+_SHOWN_TAG = re.compile(r"‹(?=[^\w‹]*page)", re.IGNORECASE)
 
 
 class _Model(BaseModel):
@@ -79,11 +86,11 @@ class _Model(BaseModel):
 
 class _Evidence(_Model):
     page: int
-    quote: _PageText
+    quote: str
 
 
 class _Value(_Evidence):
-    value: _PageText
+    value: str
 
 
 class _Field(_Value):
@@ -115,23 +122,28 @@ async def extract_document(
     pages: str | None = None,
     transport: httpx2.AsyncBaseTransport | None = None,
 ) -> dict[str, Any]:
-    document = await asyncio.to_thread(resolve_document, path)
-    page_count, texts = await asyncio.to_thread(extract_pages, document, pages)
+    source, document = await open_document(path, pages, resolve_document, extract_pages)
+    texts = {page: part.text for page, part in document.parts.items()}
     missing = [page for page, text in texts.items() if not text]
     result: dict[str, Any] = {
-        "document": document.name,
+        "document": source.filename,
+        "source": source.provenance(),
         "mode": mode,
-        "page_count": page_count,
+        "page_count": document.count,
         "pages": list(texts),
         "pages_without_text": missing,
         "fields": [],
         "calculations": [],
         "discrepancies": [],
-        "warnings": [],
+        "warnings": list(document.warnings),
         "model": None,
         "usage": None,
     }
-    if missing:
+    if source.format != "pdf":
+        result["parts"] = part_labels(document, [])
+        if missing:
+            result["warnings"].append("Some parts of the document hold no text (see pages_without_text).")
+    elif missing:
         result["warnings"].append(
             "Some pages have no text layer and were not extracted (see pages_without_text). "
             "View them with render_contact_sheet or render_page_zoom."
@@ -145,12 +157,22 @@ async def extract_document(
             f"The selected pages hold {len(prompt)} characters; the limit is {MAX_INPUT_CHARS}. "
             "Select a smaller page range with the pages argument."
         )
-    completion = await complete_json(_SYSTEM_PROMPT + MODE_FOCUS[mode], prompt, transport)
+    system = _SYSTEM_PROMPT + MODE_FOCUS[mode] + ("" if source.format == "pdf" else _PARTS_NOTE)
+    completion = await complete_json(system, prompt, transport)
     result["model"], result["usage"] = completion.model, completion.usage
     items, dropped = _normalize(completion.content)
     result["warnings"] += dropped
-    await asyncio.to_thread(_check, items, texts, result)
+    if source.format == "pdf":
+        await asyncio.to_thread(_check, items, texts, result, None)
+    else:
+        cited = await asyncio.to_thread(_check, items, texts, result, document)
+        result["parts"] = part_labels(document, cited)
     return result
+
+
+def locations(document: Document, matches: list[dict]) -> list[dict[str, Any]]:
+    """The first places of the matches, such as cells or paragraphs."""
+    return list(islice((place for match in matches for place in locate(document, match)), MAX_LOCATIONS))
 
 
 def _normalize(content: Any) -> tuple[dict[str, list], list[str]]:
@@ -174,19 +196,32 @@ def _normalize(content: Any) -> tuple[dict[str, list], list[str]]:
     return items, warnings
 
 
-def _check(items: dict[str, list], texts: dict[int, str], result: dict[str, Any]) -> None:
+def _check(items: dict[str, list], texts: dict[int, str], result: dict[str, Any], located: Document | None) -> set[int]:
+    """Fill in ``result`` and return the pages that it cites."""
     statuses: list[str] = []
+    cited_pages: set[int] = set()
     numbers: dict[int, tuple[list, list[int]]] = {}  # page: its find_numbers result, and the start of each
 
     def cite(evidence: _Evidence) -> tuple[dict[str, Any], list[dict]]:
         """The item as output, and where its verified quote is on the claimed page."""
-        check = verify_quote(evidence.quote, texts, evidence.page)
+        written, original = evidence.quote, _SHOWN_TAG.sub("<", evidence.quote)
+        check = verify(original, texts, evidence.page, located)
+        if check["status"] != "verified" and written != original:
+            check = verify(written, texts, evidence.page, located)  # the document itself may print "‹page"
+        if check["status"] != "verified" or check["quote"] == original:
+            evidence.quote = original
+            if isinstance(evidence, _Value):
+                evidence.value = _SHOWN_TAG.sub("<", evidence.value)
+        cited_pages.add(evidence.page)
         statuses.append(check["status"])
         output = evidence.model_dump() | {"quote_status": check["status"]}
         if check["status"] == "wrong_page":
             output["found_on_pages"] = sorted({match["page"] for match in check["matches"]})
         verified = check["status"] == "verified"
-        return output, [match for match in check["matches"] if verified and match["page"] == evidence.page]
+        matches = [match for match in check["matches"] if verified and match["page"] == evidence.page]
+        if located and verified:
+            output["locations"] = locations(located, matches)
+        return output, matches
 
     def cite_number(evidence: _Value) -> tuple[dict[str, Any], Number | None, set[tuple[int, int]]]:
         """The item as output, the printed number that its value names, and where that is printed."""
@@ -284,6 +319,7 @@ def _check(items: dict[str, list], texts: dict[int, str], result: dict[str, Any]
             f"{not_in_quote} of {len(result['fields'])} field values are not written literally in their quote. "
             "Check them against the quote (see value_in_quote); reformatted dates or numbers also trigger this."
         )
+    return cited_pages
 
 
 # --- numbers ----------------------------------------------------------------
