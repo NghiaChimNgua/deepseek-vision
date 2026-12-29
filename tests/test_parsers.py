@@ -2496,3 +2496,132 @@ def test_audit_g1_11_long_table_splits_at_150_blocks(tmp_path):
     assert_valid_parts(parts_xlsx)
     assert len(parts_xlsx) == 3
     assert len(parts_xlsx[0].text.splitlines()) == 150
+
+
+def test_audit_g2_12_html_real_nested_tables_in_cells(tmp_path):
+    """Audit item 12 (v_e4): HTML outer rows holding a real nested table walk cells as blocks; 1-col stays inline."""
+    import time
+
+    item = (
+        "<table>"
+        "<tr><th>Item</th><th>Qty</th><th>Free</th><th>Price</th><th>Amount</th></tr>"
+        "<tr><td>Widget</td><td>2</td><td></td><td>5.00</td><td>10.00</td></tr>"
+        "<tr><td>Gadget</td><td></td><td>3</td><td>7.00</td><td>0.00</td></tr>"
+        '<tr><td colspan="4">Total</td><td>10.00</td></tr>'
+        "</table>"
+    )
+    plain = make_html(tmp_path / "plain.html", f"<html><body>{item}</body></html>")
+    layout = make_html(
+        tmp_path / "layout.html",
+        f'<html><body><table width="600" role="presentation"><tr><td>{item}</td></tr></table></body></html>',
+    )
+    layout_nbsp = make_html(
+        tmp_path / "layout_nbsp.html",
+        f'<html><body><table><tr><td>{item.replace("<td></td>", "<td>&nbsp;</td>")}</td></tr></table></body></html>',
+    )
+    parts_plain, _ = parse(plain, "html")
+    for p_lay in (layout, layout_nbsp):
+        parts_lay, _ = parse(p_lay, "html")
+        assert_valid_parts(parts_lay)
+        assert parts_lay[0].text == parts_plain[0].text
+        assert "Widget | 2 |  | 5.00 | 10.00" in parts_lay[0].text
+        assert "Total |  |  |  | 10.00" in parts_lay[0].text
+        locs = {parts_lay[0].text[s.start : s.end]: s.location for s in parts_lay[0].spans}
+        assert "row 2, cell 4" in locs["5.00"]
+
+    span = (
+        "<table><tr><th>Region</th><th>Product</th><th>2025</th><th>2026</th></tr>"
+        '<tr><td rowspan="2">North</td><td>Widget</td><td>10</td><td>20</td></tr>'
+        "<tr><td>Gadget</td><td>30</td><td>40</td></tr></table>"
+    )
+    p_span = make_html(tmp_path / "layout2.html", f"<html><body><table><tr><td>{span}</td></tr></table></body></html>")
+    parts_span, _ = parse(p_span, "html")
+    assert_valid_parts(parts_span)
+    assert " | Gadget | 30 | 40" in parts_span[0].text.splitlines()
+
+    # Common invoice template: header rows hold nested 2-col table, item rows stay rows of outer table
+    invoice_html = (
+        "<html><body><table>"
+        '<tr><td colspan="2"><table><tr><td>ACME Logo</td><td>Invoice #: 123</td></tr></table></td></tr>'
+        '<tr><td colspan="2"><table><tr><td>Bill To</td><td>Client Corp</td></tr></table></td></tr>'
+        "<tr><td>Website design</td><td>$300.00</td></tr>"
+        "<tr><td>Hosting</td><td>$50.00</td></tr>"
+        "</table></body></html>"
+    )
+    parts_inv, _ = parse(make_html(tmp_path / "invoice.html", invoice_html), "html")
+    assert_valid_parts(parts_inv)
+    inv_lines = parts_inv[0].text.splitlines()
+    assert "ACME Logo | Invoice #: 123" in inv_lines
+    assert "Website design | $300.00" in inv_lines
+    assert "Hosting | $50.00" in inv_lines
+
+    # 60 nested wrapper tables around one item table: fast, exact rows, every text once
+    wrapped = item
+    for _ in range(60):
+        wrapped = f"<table><tr><td>{wrapped}</td></tr></table>"
+    t0 = time.monotonic()
+    parts_60, _ = parse(make_html(tmp_path / "deep60.html", f"<html><body>{wrapped}</body></html>"), "html")
+    elapsed = time.monotonic() - t0
+    assert elapsed < 2.0, f"60 nested tables took {elapsed:.2f}s"
+    assert_valid_parts(parts_60)
+    assert parts_60[0].text == parts_plain[0].text
+    assert parts_60[0].text.count("Widget") == 1
+
+    # Item row whose first cell holds a 1-column table stays one row with its amounts
+    one_col_html = (
+        "<html><body><table>"
+        "<tr><td><table><tr><td>Widget</td></tr><tr><td>Size M</td></tr></table></td><td>$10.00</td></tr>"
+        "</table></body></html>"
+    )
+    parts_1c, _ = parse(make_html(tmp_path / "onecol.html", one_col_html), "html")
+    assert_valid_parts(parts_1c)
+    assert parts_1c[0].text == "Widget\nSize M | $10.00"
+    assert [s.location for s in parts_1c[0].spans] == ["table 1, row 1, cell 1", "table 1, row 1, cell 2"]
+
+    # Outer table rowspan is still consumed by a layout row that holds a real table
+    rs_outer_html = (
+        "<html><body><table>"
+        '<tr><td rowspan="2">Side</td><td>Info</td></tr>'
+        "<tr><td><table><tr><td>K</td><td>V</td></tr></table></td></tr>"
+        "<tr><td>After</td><td>99</td></tr>"
+        "</table></body></html>"
+    )
+    parts_rs, _ = parse(make_html(tmp_path / "rs_outer.html", rs_outer_html), "html")
+    assert_valid_parts(parts_rs)
+    assert parts_rs[0].text.splitlines()[-1] == "After | 99"
+
+
+def test_audit_g2_13_docx_real_nested_tables_in_cells(tmp_path):
+    """Audit item 13 (v_e9): DOCX outer rows holding a real nested table walk cells via _docx_iter_container."""
+    import docx
+
+    from deepseek_vision.quotes import verify_quote
+
+    d = docx.Document()
+    outer = d.add_table(2, 2)
+    outer.cell(0, 0).text = "Seller"
+    cell = outer.cell(0, 1)
+    cell.text = ""
+    rows = [["Item", "Qty", "Price", "Amount"], ["Widget", "", "1", "250"], ["Gadget", "2", "5", "10"]]
+    inner = cell.add_table(3, 4)
+    for r in range(3):
+        for c in range(4):
+            inner.cell(r, c).text = rows[r][c]
+    # Second row of outer table has only a 1-column nested table -> stays one row
+    outer.cell(1, 0).text = ""
+    one_col = outer.cell(1, 0).add_table(2, 1)
+    one_col.cell(0, 0).text = "Bolt"
+    one_col.cell(1, 0).text = "10mm"
+    outer.cell(1, 1).text = "$5.00"
+
+    p = tmp_path / "nested.docx"
+    d.save(p)
+    parts, _ = parse(p, "docx")
+    assert_valid_parts(parts)
+    lines = parts[0].text.splitlines()
+    assert "Widget |  | 1 | 250" in lines
+    assert "Gadget | 2 | 5 | 10" in lines
+    assert "Bolt 10mm | $5.00" in lines
+    by_loc = {s.location: parts[0].text[s.start : s.end] for s in parts[0].spans}
+    assert by_loc.get("table 1, row 1, cell 2, table 1, row 2, cell 4") == "250"
+    assert verify_quote("1 250", {1: parts[0].text})["status"] == "not_found"

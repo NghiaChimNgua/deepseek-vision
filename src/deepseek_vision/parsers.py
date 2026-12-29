@@ -846,10 +846,15 @@ def _last_nonempty_char(pieces: list[str]) -> str:
     return ""
 
 
-def _html_compute_pure_inline(root: object) -> tuple[set[object], set[object]]:
-    """Bottom-up O(N) pass: returns (pure_inline_contents, style_block_elements)."""
+def _html_compute_pure_inline(root: object) -> tuple[set[object], set[object], set[object]]:
+    """Bottom-up O(N) pass: returns (pure_inline_contents, style_block_elements, holds_real_table)."""
     pure_contents: set[object] = set()
     style_blocks: set[object] = set()
+    has_text: set[object] = set()
+    cell_text_count: dict[object, int] = {}
+    has_real_row: set[object] = set()
+    real_tables: set[object] = set()
+    holds_real_table: set[object] = set()
     # Iterative post-order: (el, visited, parent_kids_block)
     stack: list[tuple[object, bool, bool]] = [(root, False, False)]
     while stack:
@@ -864,19 +869,56 @@ def _html_compute_pure_inline(root: object) -> tuple[set[object], set[object]]:
             for child in el:
                 stack.append((child, False, kids_block))
         else:
+            tag = _html_tag(el)
             ok = True
+            el_has_text = bool(el.text and any(not ch.isspace() for ch in el.text))
+            el_cell_count = 0
+            el_has_real_row = False
+            el_holds_real = False
+            loose_cell_count = 0
             for child in el:
+                if child.tail and any(not ch.isspace() for ch in child.tail):
+                    el_has_text = True
                 if _html_skip_reason(child) is not None:
                     continue
                 ctag = _html_tag(child)
+                if child in has_text:
+                    el_has_text = True
+                if ctag == "table":
+                    if child in real_tables or child in holds_real_table:
+                        el_holds_real = True
+                else:
+                    if child in holds_real_table:
+                        el_holds_real = True
+                    if ctag in ("td", "th"):
+                        c_cnt = cell_text_count.get(child, 0)
+                        el_cell_count += c_cnt
+                        loose_cell_count += c_cnt
+                    else:
+                        el_cell_count += cell_text_count.get(child, 0)
+                        if child in has_real_row:
+                            el_has_real_row = True
                 if ctag in ("br", "img"):
                     continue
                 if ctag not in _HTML_INLINE_TAGS or child in style_blocks or child not in pure_contents:
                     ok = False
-                    break
             if ok:
                 pure_contents.add(el)
-    return pure_contents, style_blocks
+            if el_has_text:
+                has_text.add(el)
+            if tag in ("td", "th"):
+                cell_text_count[el] = 1 if el_has_text else 0
+            elif tag == "table":
+                cell_text_count[el] = 0
+                if el_has_real_row or loose_cell_count >= 2:
+                    real_tables.add(el)
+            else:
+                cell_text_count[el] = el_cell_count
+                if (tag == "tr" and el_cell_count >= 2) or (tag != "tr" and el_has_real_row):
+                    has_real_row.add(el)
+            if el_holds_real:
+                holds_real_table.add(el)
+    return pure_contents, style_blocks, holds_real_table
 
 
 def _needs_touch_space(left_ch: str, right_ch: str) -> bool:
@@ -1091,10 +1133,19 @@ def _html_extract_table(
     headings: list[tuple[int, str]],
     state: dict[str, int],
     style_blocks: set[object],
+    holds_real_table: set[object],
+    walk_container: Callable[[object], Iterable[Block]],
 ) -> Iterable[Block]:
-    """Extract one HTML table row by row, including irregular wrappers, stray content, colspan, and rowspan."""
-    state["table"] += 1
-    t_idx = state["table"]
+    """Extract one HTML table row by row, walking layout rows with real nested tables cell by cell."""
+    t_idx = 0
+
+    def ensure_table_idx() -> int:
+        nonlocal t_idx
+        if t_idx == 0:
+            state["table"] += 1
+            t_idx = state["table"]
+        return t_idx
+
     row_idx = 0
     active_rowspans: dict[int, int] = {}
 
@@ -1103,8 +1154,9 @@ def _html_extract_table(
         for stray in stray_texts:
             cleaned = _WS_RE.sub(" ", stray).strip()
             if cleaned:
+                tbl_no = ensure_table_idx()
                 state["block"] += 1
-                loc = _html_with_headings(headings, f"table {t_idx}, text block {state['block']}")
+                loc = _html_with_headings(headings, f"table {tbl_no}, text block {state['block']}")
                 yield Block(cleaned, [(0, len(cleaned), loc, {})], None)
         if not cells:
             if from_tr:
@@ -1119,11 +1171,13 @@ def _html_extract_table(
         items: list[tuple[str, str, dict[str, str]]] = []
         col_cursor = 0
         cell_idx = 0
+        is_layout_row = any(cell in holds_real_table for cell in cells)
 
         def consume_rowspans() -> None:
             nonlocal col_cursor
             while col_cursor in active_rowspans:
-                items.append(("", "", {}))
+                if not is_layout_row:
+                    items.append(("", "", {}))
                 rem = active_rowspans[col_cursor]
                 if rem > 0:
                     if rem <= 1:
@@ -1132,6 +1186,37 @@ def _html_extract_table(
                         active_rowspans[col_cursor] = rem - 1
                 col_cursor += 1
 
+        if is_layout_row:
+            for cell in cells:
+                consume_rowspans()
+                colspan = _html_parse_span_attr(cell.attrib.get("colspan"))
+                rowspan = _html_parse_rowspan_attr(cell.attrib.get("rowspan"))
+                if colspan > MAX_TABLE_COLSPAN or rowspan > MAX_TABLE_COLSPAN:
+                    state["huge_spans"] += 1
+                    if colspan > MAX_TABLE_COLSPAN:
+                        colspan = 1
+                    if rowspan > MAX_TABLE_COLSPAN:
+                        rowspan = 1
+                width = min(colspan, _MAX_COLSPAN_PAD)
+                height = min(rowspan, _MAX_COLSPAN_PAD) if rowspan > 0 else 0
+                if rowspan == 0:
+                    for offset in range(width):
+                        active_rowspans[col_cursor + offset] = -1
+                elif height > 1:
+                    for offset in range(width):
+                        cur = active_rowspans.get(col_cursor + offset, 0)
+                        if cur != -1:
+                            active_rowspans[col_cursor + offset] = max(cur, height - 1)
+                col_cursor += width
+                yield from walk_container(cell)
+            for col in list(active_rowspans):
+                if col >= col_cursor and active_rowspans[col] > 0:
+                    active_rowspans[col] -= 1
+                    if active_rowspans[col] <= 0:
+                        del active_rowspans[col]
+            return
+
+        tbl_no = ensure_table_idx()
         for cell in cells:
             consume_rowspans()
             cell_idx += 1
@@ -1146,7 +1231,7 @@ def _html_extract_table(
             width = min(colspan, _MAX_COLSPAN_PAD)
             height = min(rowspan, _MAX_COLSPAN_PAD) if rowspan > 0 else 0
             text = _html_collect_inline(cell, state, style_blocks=style_blocks)
-            loc = _html_with_headings(headings, f"table {t_idx}, row {row_idx}, cell {cell_idx}")
+            loc = _html_with_headings(headings, f"table {tbl_no}, row {row_idx}, cell {cell_idx}")
             items.append((text, loc, {}))
             if rowspan == 0:
                 for offset in range(width):
@@ -1241,8 +1326,9 @@ def _html_extract_table(
             txt = _WS_RE.sub(" ", str(payload)).strip()
             if txt:
                 yield from flush_loose()
+                tbl_no = ensure_table_idx()
                 state["block"] += 1
-                loc = _html_with_headings(headings, f"table {t_idx}, text block {state['block']}")
+                loc = _html_with_headings(headings, f"table {tbl_no}, text block {state['block']}")
                 yield Block(txt, [(0, len(txt), loc, {})], None)
             continue
 
@@ -1258,7 +1344,8 @@ def _html_extract_table(
             yield from flush_loose()
             cap = _html_collect_inline(node, state, style_blocks=style_blocks)
             if cap:
-                loc = _html_with_headings(headings, f"table {t_idx}, caption")
+                tbl_no = ensure_table_idx()
+                loc = _html_with_headings(headings, f"table {tbl_no}, caption")
                 yield Block(cap, [(0, len(cap), loc, {})], None)
         elif tag == "tr":
             yield from flush_loose()
@@ -1286,13 +1373,14 @@ def _html_extract_table(
                 stack.append(("text", node.text))
         elif tag == "table":
             yield from flush_loose()
-            yield from _html_extract_table(node, headings, state, style_blocks)
+            yield from _html_extract_table(node, headings, state, style_blocks, holds_real_table, walk_container)
         else:
             yield from flush_loose()
             txt = _html_collect_inline(node, state, style_blocks=style_blocks)
             if txt:
+                tbl_no = ensure_table_idx()
                 state["block"] += 1
-                loc = _html_with_headings(headings, f"table {t_idx}, text block {state['block']}")
+                loc = _html_with_headings(headings, f"table {tbl_no}, text block {state['block']}")
                 yield Block(txt, [(0, len(txt), loc, {})], None)
 
     yield from flush_loose()
@@ -1326,7 +1414,7 @@ def _parse_html(path: Path) -> tuple[list[PartTuple], list[str]]:
 
     # Walk the full parsed root (head is skipped by _HTML_SKIP_TAGS), so multiple bodies are all visited.
     root = doc
-    pure_inline_contents, style_blocks = _html_compute_pure_inline(root)
+    pure_inline_contents, style_blocks, holds_real_table = _html_compute_pure_inline(root)
 
     state: dict[str, int] = {
         "display_none": 0,
@@ -1350,7 +1438,7 @@ def _parse_html(path: Path) -> tuple[list[PartTuple], list[str]]:
     }
     headings: list[tuple[int, str]] = []
 
-    def iter_blocks() -> Iterable[Block]:
+    def iter_blocks_from(start_el: object) -> Iterable[Block]:
         inline_buf: list[str] = []
         last_buf_ch = ""
         prev_buf_inline: str | None = None
@@ -1380,7 +1468,7 @@ def _parse_html(path: Path) -> tuple[list[PartTuple], list[str]]:
             return Block(joined, [(0, len(joined), loc, {})], None)
 
         # Iterative traversal: ("enter", el) | ("flush", None) | ("tail", text)
-        stack: list[tuple[str, object]] = [("enter", root)]
+        stack: list[tuple[str, object]] = [("enter", start_el)]
         while stack:
             action, payload = stack.pop()
             if action == "tail":
@@ -1429,7 +1517,7 @@ def _parse_html(path: Path) -> tuple[list[PartTuple], list[str]]:
                 blk = flush_inline()
                 if blk is not None:
                     yield blk
-                yield from _html_extract_table(el, headings, state, style_blocks)
+                yield from _html_extract_table(el, headings, state, style_blocks, holds_real_table, iter_blocks_from)
                 continue
 
             is_pure_kids = el in pure_inline_contents
@@ -1492,7 +1580,7 @@ def _parse_html(path: Path) -> tuple[list[PartTuple], list[str]]:
     def label_html(_base: str | None, _split: int, _spans: list[SpanTuple], first: int, last: int) -> str:
         return f"block {first}" if first == last else f"blocks {first}-{last}"
 
-    parts = _assemble_parts(iter_blocks(), label_part=label_html, empty_label="html")
+    parts = _assemble_parts(iter_blocks_from(root), label_part=label_html, empty_label="html")
     if state["display_none"]:
         warnings.append(f"Skipped {state['display_none']} element(s) with inline display:none.")
     if state["images"]:
@@ -1974,6 +2062,62 @@ def _docx_extract_cell_text(
     return " ".join(parts)
 
 
+def _docx_compute_real_table_holders(root: etree._Element) -> set[etree._Element]:
+    """Bottom-up O(N) pass: return DOCX elements that contain a real nested table (>=2 text cells in a row)."""
+    tbl_tag = _wtag("tbl")
+    tr_tag = _wtag("tr")
+    tc_tag = _wtag("tc")
+    t_tag = _wtag("t")
+    mt_tag = f"{{{_M_NS}}}t"
+    skip_tags = {_wtag("del"), _wtag("moveFrom")}
+
+    has_text: set[etree._Element] = set()
+    real_rows: set[etree._Element] = set()
+    real_tables: set[etree._Element] = set()
+    holds_real: set[etree._Element] = set()
+
+    stack: list[tuple[etree._Element, bool]] = [(root, False)]
+    while stack:
+        el, visited = stack.pop()
+        if not visited:
+            if el.tag in skip_tags:
+                continue
+            stack.append((el, True))
+            for ch in _docx_iter_unwrapped(el):
+                if ch.tag not in skip_tags:
+                    stack.append((ch, False))
+        else:
+            tag = el.tag
+            el_has_text = tag in (t_tag, mt_tag) and bool(el.text and any(not c.isspace() for c in el.text))
+            el_holds_real = False
+            row_text_cells = 0
+            tbl_has_real_row = False
+            for ch in _docx_iter_unwrapped(el):
+                if ch.tag in skip_tags:
+                    continue
+                if ch in has_text:
+                    el_has_text = True
+                if ch.tag == tbl_tag:
+                    if ch in real_tables or ch in holds_real:
+                        el_holds_real = True
+                else:
+                    if ch in holds_real:
+                        el_holds_real = True
+                if tag == tr_tag and ch.tag == tc_tag and ch in has_text:
+                    row_text_cells += 1
+                if tag == tbl_tag and ch.tag == tr_tag and ch in real_rows:
+                    tbl_has_real_row = True
+            if el_has_text:
+                has_text.add(el)
+            if tag == tr_tag and row_text_cells >= 2:
+                real_rows.add(el)
+            if tag == tbl_tag and tbl_has_real_row:
+                real_tables.add(el)
+            if el_holds_real:
+                holds_real.add(el)
+    return holds_real
+
+
 def _docx_iter_container(
     container: etree._Element,
     style_names: dict[str, str],
@@ -1982,6 +2126,7 @@ def _docx_iter_container(
     *,
     prefix: str = "",
     single_label: str | None = None,
+    real_table_holders: set[etree._Element] | None = None,
 ) -> Iterable[Block]:
     """Yield paragraphs, headings, and table rows from a DOCX XML container in exact document order."""
     p_tag = _wtag("p")
@@ -1989,6 +2134,9 @@ def _docx_iter_container(
     tr_tag = _wtag("tr")
     tc_tag = _wtag("tc")
     alt_tag = _wtag("altChunk")
+
+    if real_table_holders is None:
+        real_table_holders = _docx_compute_real_table_holders(container)
 
     para_num = 0
     table_num = 0
@@ -2018,6 +2166,18 @@ def _docx_iter_container(
                 if tr.tag != tr_tag:
                     continue
                 row_num += 1
+                tcs = [tc for tc in _docx_iter_unwrapped(tr) if tc.tag == tc_tag]
+                if any(tc in real_table_holders for tc in tcs):
+                    for cell_num, tc in enumerate(tcs, start=1):
+                        yield from _docx_iter_container(
+                            tc,
+                            style_names,
+                            numbered_styles,
+                            counters,
+                            prefix=f"{prefix}table {table_num}, row {row_num}, cell {cell_num}, ",
+                            real_table_holders=real_table_holders,
+                        )
+                    continue
                 items: list[tuple[str, str, dict[str, str]]] = []
                 gbefore = _docx_row_grid_before(tr)
                 if gbefore > MAX_TABLE_COLSPAN:
@@ -2025,11 +2185,7 @@ def _docx_iter_container(
                 elif 1 <= gbefore <= _MAX_COLSPAN_PAD:
                     for _ in range(gbefore):
                         items.append(("", "", {}))
-                cell_num = 0
-                for tc in _docx_iter_unwrapped(tr):
-                    if tc.tag != tc_tag:
-                        continue
-                    cell_num += 1
+                for cell_num, tc in enumerate(tcs, start=1):
                     gspan = _docx_cell_grid_span(tc)
                     if gspan > MAX_TABLE_COLSPAN:
                         counters["huge_spans"] += 1
