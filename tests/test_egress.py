@@ -1,12 +1,14 @@
 """The egress proxy is the crawler's network boundary. Names are resolved by an injected resolver: no DNS, no internet."""
 
 import asyncio
+import socket
+import struct
 
 import pytest
 from site_fixture import loopback  # noqa: F401  (a fixture)
 
 from deepseek_vision import egress
-from deepseek_vision.egress import EgressProxy, Refused, _reset, is_public, parse_private_hosts
+from deepseek_vision.egress import EgressProxy, Refused, is_public, parse_private_hosts
 
 pytestmark = [pytest.mark.anyio, pytest.mark.usefixtures("loopback")]
 
@@ -244,16 +246,28 @@ async def test_an_answer_that_breaks_off_is_not_passed_off_as_complete():
         writer.write(b"HTTP/1.1 200 OK\r\n\r\nhalf")
         await writer.drain()
         await asyncio.sleep(0.1)
-        _reset(writer)
+        connection = writer.get_extra_info("socket")
+        connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))  # a TCP reset
+        writer.transport.abort()
 
     server = await asyncio.start_server(cut_off, "127.0.0.1", 0)
     host = f"127.0.0.1:{server.sockets[0].getsockname()[1]}"
     async with server, EgressProxy(private_hosts=parse_private_hosts(host)) as proxy:
         reader, writer = await asyncio.open_connection("127.0.0.1", proxy.port)
         writer.write(f"GET http://{host}/ HTTP/1.1\r\n\r\n".encode())
-        with pytest.raises(ConnectionResetError):
-            await reader.read()
+        assert (await reader.read()).endswith(b"\r\n\r\n4\r\nhalf\r\n")  # without the last chunk
         writer.close()
+
+
+async def test_an_answer_without_a_length_is_sent_in_chunks():
+    async with Upstream(b"HTTP/1.0 200 OK\r\nX-Kept: 1\r\n\r\nwhole") as upstream:
+        host = f"127.0.0.1:{upstream.port}"
+        async with EgressProxy(private_hosts=parse_private_hosts(host)) as proxy:
+            received = await exchange(proxy, f"GET http://{host}/ HTTP/1.1\r\n\r\n".encode())
+            assert received.startswith(b"HTTP/1.1 200 OK\r\nX-Kept: 1\r\nTransfer-Encoding: chunked\r\n")
+            assert received.endswith(b"\r\n\r\n5\r\nwhole\r\n0\r\n\r\n")
+            received = await exchange(proxy, f"HEAD http://{host}/ HTTP/1.1\r\n\r\n".encode())
+            assert b"Transfer-Encoding" not in received
 
 
 @pytest.mark.parametrize("answer", [b"", b"SSH-2.0-x\r\n\r\n", b"HTTP/1.1 101 Switching\r\n\r\n"])
@@ -273,9 +287,9 @@ async def test_the_byte_budget_ends_transfers(tunnel):
             line = f"CONNECT {host} HTTP/1.1\r\n\r\nping" if tunnel else f"GET http://{host}/ HTTP/1.1\r\n\r\n"
             reader, writer = await asyncio.open_connection("127.0.0.1", proxy.port, limit=10**7)
             writer.write(line.encode())
-            with pytest.raises(ConnectionResetError):
-                await reader.read()
+            received = await reader.read()
             writer.close()
+            assert len(received) < 1_100_000 and not received.endswith(b"\r\n0\r\n\r\n")
             assert proxy.exhausted
             # Nothing more is fetched afterwards.
             assert (await exchange(proxy, line.encode())).startswith(b"HTTP/1.1 403 ")

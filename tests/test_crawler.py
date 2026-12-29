@@ -5,6 +5,7 @@ import json
 import os
 import signal
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -176,6 +177,11 @@ def test_parallel_pages_are_limited(site, run):
     assert 2 <= site.most_active <= 3
 
 
+def test_the_start_page_is_not_repeated(site, run):
+    site.pages["/"] = html(links("/", "/#top", site.url, "/b"))
+    assert sorted(statuses(run("", max_depth=2))) == ["", "/b"]
+
+
 # Scope
 
 
@@ -324,6 +330,15 @@ def test_documents_are_limited_to_max_pages(site, run):
 def test_oversized_answers(run, path, limit):
     (item,) = run(path)["items"]
     assert item["error"] == f"It is larger than {limit} MB."
+
+
+def test_the_whole_crawl_is_limited(site, run):
+    site.pages["/"] = html(links(*(f"/heavy{number}.pdf" for number in range(6))))
+    result = run(download_documents=True)
+    sizes = [item["size"] for item in result["items"] if item["status"] == "ready"]
+    assert set(sizes) == {45 * 2**20} and 2 <= len(sizes) <= 4  # nothing cut off is passed off as complete
+    assert any(item["error"] for item in result["items"])
+    assert "The crawl reached its limit of 200 MB." in result["warnings"]
 
 
 def test_empty_page_and_endless_redirects(run):
@@ -506,9 +521,32 @@ def test_nothing_survives_the_server(site, work, tmp_path, render_js):
     assert bool(browsers(work)) is render_js
     server.send_signal(signal.SIGKILL)
     server.wait()
-    wait_until(lambda: not left_over(work), 8)
-    (folder,) = work.iterdir()  # only the temporary folder stays
-    subprocess.run(["rm", "-rf", str(folder)], check=True)
+    wait_until(lambda: not left_over(work) and not list(work.iterdir()), 8)
+
+
+@pytest.fixture
+def tls_site(loopback, monkeypatch, tmp_path):  # noqa: F811
+    """The site with a certificate that nobody trusts."""
+    subprocess.run(
+        ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-subj", "/CN=localhost",
+         "-keyout", tmp_path / "key", "-out", tmp_path / "cert"], check=True, capture_output=True,
+    )  # fmt: skip
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(tmp_path / "cert", tmp_path / "key")
+    with Site() as site:
+        site.socket = context.wrap_socket(site.socket, server_side=True)
+        monkeypatch.setenv(crawler.PRIVATE_HOSTS_ENV_VAR, f"localhost:{site.port}")
+        yield site
+
+
+@pytest.mark.parametrize("render_js", [False, True])
+def test_untrusted_certificates_are_refused(tls_site, work, tmp_path, render_js):
+    if render_js:
+        needs_a_browser()
+    url = f"https://localhost:{tls_site.port}/"
+    (item,) = asyncio.run(crawler.crawl(url, tmp_path, render_js=render_js))["items"]
+    assert item["error"] == "The site's certificate is not valid."
+    assert tls_site.requests == []
 
 
 # With a browser

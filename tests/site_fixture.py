@@ -148,7 +148,7 @@ class _Handler(BaseHTTPRequestHandler):
         if self.path.startswith("/slow"):
             time.sleep(20 if self.path == "/slow" else 0.3)
             return self.send(200, {}, html("<p>Slow</p>"))
-        if self.path in ("/big", "/bomb", "/big.pdf", "/bomb.pdf"):
+        if self.path in ("/big", "/bomb", "/big.pdf", "/bomb.pdf") or self.path.startswith("/heavy"):
             compress = "bomb" in self.path
             kind = "application/pdf" if self.path.endswith("pdf") else "text/html"
             self.send_response(200)
@@ -156,7 +156,8 @@ class _Handler(BaseHTTPRequestHandler):
             if compress:
                 self.send_header("Content-Encoding", "gzip")
             self.end_headers()
-            for block in zeros(60 << 20 if not compress else 300 << 20, compress):
+            size = 300 if compress else 45 if self.path.startswith("/heavy") else 60
+            for block in zeros(size << 20, compress):
                 self.wfile.write(block)
             return None
         page = site.pages.get(self.path, (404, {}, html("<h1>Not found</h1>")))

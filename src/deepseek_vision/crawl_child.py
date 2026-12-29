@@ -199,6 +199,7 @@ class Crawl:
                         crawl.count(len(chunk))
                         if len(body) > limit:
                             raise _Failure(f"It is larger than {limit >> 20} MB.", self.status)
+                    crawl.count(0)
                     self._body = bytes(body)
                 return self._body
 
@@ -231,8 +232,9 @@ class Crawl:
                 raise _Failure(reason)
 
     def count(self, size: int) -> None:
+        """Raise at the limit of the whole crawl. What the proxy cut off there can look complete."""
         self.retrieved += size
-        if self.retrieved > limits.MAX_CRAWL_BYTES:
+        if self.proxy.exhausted or self.retrieved > limits.MAX_CRAWL_BYTES:
             raise _Failure("The crawl reached its download limit.")
 
     async def page(self, strategy: AsyncCrawlerStrategy, url: str, config: CrawlerRunConfig) -> Any:
@@ -247,6 +249,7 @@ class Crawl:
                 data = response.html.removeprefix("\ufeff").encode("utf-8-sig", "replace")
                 if len(data) > limits.MAX_HTML_BYTES + 3:
                     raise _Failure(f"It is larger than {limits.MAX_HTML_BYTES >> 20} MB.")
+                self.count(0)
                 if not response.html.strip():
                     raise _Failure("The page is empty.")
             finally:
@@ -540,9 +543,7 @@ def _memory() -> int:
 _ending = threading.Lock()
 
 
-def _finish(answer: dict[str, Any] | None) -> None:
-    """Kill the browser, write the answer and end this process. Only the first call counts."""
-    _ending.acquire()
+def _kill_descendants() -> None:
     for _ in range(20):
         processes = _descendants()
         if not processes:
@@ -551,10 +552,15 @@ def _finish(answer: dict[str, Any] | None) -> None:
             with contextlib.suppress(psutil.Error):
                 process.kill()
         psutil.wait_procs(processes, timeout=1)
-    if answer is not None:
-        with os.fdopen(_STDOUT, "wb") as stdout:
-            stdout.write(json.dumps(answer).encode())
-    os._exit(0 if answer is not None else 1)
+
+
+def _finish(answer: dict[str, Any]) -> None:
+    """Kill the browser, write the answer and end this process. Only the first call counts."""
+    _ending.acquire()
+    _kill_descendants()
+    with os.fdopen(_STDOUT, "wb") as stdout:
+        stdout.write(json.dumps(answer).encode())
+    os._exit(0)
 
 
 def _watch(crawl: Crawl) -> None:
@@ -569,10 +575,13 @@ def _watch(crawl: Crawl) -> None:
         time.sleep(0.2)
 
 
-def _follow_parent() -> None:
-    """Standard input ends when the server ends, however that happens."""
+def _follow_parent(work: str) -> None:
+    """Standard input ends when the server ends, however that happens. Then nobody else cleans up."""
     sys.stdin.buffer.read()
-    _finish(None)
+    _ending.acquire()
+    _kill_descendants()
+    shutil.rmtree(work, ignore_errors=True)
+    os._exit(1)
 
 
 async def _main(request: dict[str, Any]) -> dict[str, Any]:
@@ -597,7 +606,7 @@ async def _main(request: dict[str, Any]) -> dict[str, Any]:
 
 if __name__ == "__main__":
     _request = json.loads(sys.stdin.buffer.readline())
-    threading.Thread(target=_follow_parent, daemon=True).start()
+    threading.Thread(target=_follow_parent, args=(_request["work"],), daemon=True).start()
     try:
         _answer = asyncio.run(_main(_request))
     except Exception:
