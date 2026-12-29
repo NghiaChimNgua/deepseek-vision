@@ -578,8 +578,27 @@ def test_accounting_brackets_may_stand_in_other_cells(loss: str) -> None:
 
 
 @pytest.mark.parametrize(
+    ("loss", "quotes"),
+    [
+        ("( | $ | 1,234 | )", ["$ | 1,234 | )", "$ | 1,234", "| $ | 1,234 | )", "| 1,234 | )", "| 1,234"]),
+        ("($ | 1,234 | )", ["$ | 1,234 | )", "$ | 1,234", "| 1,234 | )", "| 1,234"]),
+        ("(USD | 1,234 | )", ["USD | 1,234 | )", "USD | 1,234"]),
+        ("( | 1,234 | )", ["| 1,234 | )", "| 1,234"]),
+    ],
+)
+def test_a_quote_that_starts_between_bracket_and_amount_is_not_found(loss: str, quotes: list[str]) -> None:
+    page = f"Net loss | {loss}"
+    assert [quote for quote in quotes if verify_quote(quote, {1: page}, 1)["status"] != "not_found"] == []
+    assert verify_quote(loss, {1: page}, 1)["status"] == "verified"
+
+
+@pytest.mark.parametrize(
     ("page", "quote"),
     [
+        ("Cash | - | 1,234", "| 1,234"),
+        ("Cash | - | $ | 1,234", "$ | 1,234"),
+        ("Cash ($) | 1,234", "| 1,234"),
+        ("Cash | $ | 1,234", "$ | 1,234"),
         ("Cash | - | 1,234", "1,234"),  # a dash for "nothing"
         ("Cash | - | 1,234 | )", "1,234"),
         ("(a) | 1,234 | (b)", "1,234"),
