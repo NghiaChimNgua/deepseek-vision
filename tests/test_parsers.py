@@ -1572,6 +1572,16 @@ def test_csv_title_row_above_table_does_not_disqualify_semicolon_or_tab(tmp_path
     parts3, _ = parse(p3, "csv")
     assert parts3[0].text.splitlines() == ["name | note", "x | a;b", "y | c;d"]
 
+    # Short title row containing the delimiter ("Bericht;") + decimal commas must choose semicolon
+    p4 = make_csv(tmp_path / "bericht.csv", "Bericht;\nPos;2024;2023\na;1,5;2,5\nb;3,5;4,5\n")
+    parts4, _ = parse(p4, "csv")
+    assert parts4[0].text.splitlines() == ["Bericht", "Pos | 2024 | 2023", "a | 1,5 | 2,5", "b | 3,5 | 4,5"]
+
+    # Comma CSV with semicolon inside an unquoted label on one row must still choose comma
+    p5 = make_csv(tmp_path / "label_semi.csv", "Pos,2020,2021\nA; B,1.5,2.5\nRent,3,4\nTotal,5,6\n")
+    parts5, _ = parse(p5, "csv")
+    assert parts5[0].text.splitlines() == ["Pos | 2020 | 2021", "A; B | 1.5 | 2.5", "Rent | 3 | 4", "Total | 5 | 6"]
+
 
 def test_docx_math_structure_gridbefore_ptab_sym_ruby_fnref_and_multirun_sup(tmp_path):
     import docx

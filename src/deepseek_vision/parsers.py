@@ -454,39 +454,43 @@ _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 
 def _sniff_csv_delimiter(text: str) -> str:
-    """Pick the best delimiter among tab, semicolon, pipe, and comma."""
-    sample = text[:32_768]
-    sample_lines = [line for line in sample.splitlines() if line.strip()][:20]
+    """Pick the best delimiter among tab, semicolon, pipe, and comma using modal column count."""
+    sample = text[:65_536]
+    sample_lines = [line for line in sample.splitlines() if line.strip()][:50]
     if not sample_lines:
         return ","
 
+    sample_body = "\n".join(sample_lines)
     best_delim: str | None = None
-    best_score: tuple[int, int, int, int, int] = (-1, -1, -1, -1, -99)
+    best_score: tuple[int, int, int, int] = (-1, -1, -99, -1)
     for priority, delim in enumerate(_CSV_DELIMITERS):
-        counts: list[int] = []
+        col_counts: dict[int, int] = {}
         unbalanced_quotes = False
         try:
-            reader = csv.reader(io.StringIO("\n".join(sample_lines), newline=""), delimiter=delim)
+            reader = csv.reader(io.StringIO(sample_body, newline=""), delimiter=delim)
             for row in reader:
-                if row:
-                    counts.append(len(row))
-                    if any(cell.count('"') % 2 == 1 for cell in row):
-                        unbalanced_quotes = True
+                if not row:
+                    continue
+                if any(cell.count('"') % 2 == 1 for cell in row):
+                    unbalanced_quotes = True
+                n = len(row)
+                if n >= 2:
+                    col_counts[n] = col_counts.get(n, 0) + 1
         except csv.Error:
             continue
-        # Judge delimiters on multi-column rows so title/section lines above a table do not disqualify them.
-        multi = [c for c in counts if c >= 2]
-        if not multi:
+        if not col_counts:
             continue
+        # Most frequent column count > 1 (ties go to more columns); title/footer rows cost every candidate equally.
+        mode_cols, mode_rows = max(col_counts.items(), key=lambda kv: (kv[1], kv[0]))
         clean_quotes = 0 if unbalanced_quotes else 1
-        consistent = 1 if len(set(multi)) == 1 else 0
-        has_coverage = 1 if (len(multi) >= 2 or len(multi) == len(counts)) else 0
-        score = (clean_quotes and has_coverage and consistent, clean_quotes, len(multi), consistent, -priority)
+        # Prefer clean quotes, then most rows at modal count, then non-comma priority (for decimal/thousands commas),
+        # then more columns.
+        score = (clean_quotes, mode_rows, -priority, mode_cols)
         if score > best_score:
             best_score = score
             best_delim = delim
 
-    if best_delim is not None and best_score[0] == 1:
+    if best_delim is not None:
         return best_delim
 
     try:
@@ -496,7 +500,7 @@ def _sniff_csv_delimiter(text: str) -> str:
     except csv.Error:
         pass
 
-    return best_delim or ","
+    return ","
 
 
 def _extract_csv_headers(row: list[str]) -> dict[int, str]:
