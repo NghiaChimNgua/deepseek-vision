@@ -9,7 +9,6 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-import os
 import re
 import xml.etree.ElementTree as ET
 import zipfile
@@ -298,8 +297,6 @@ def make_sample_txt(path: Path) -> Path:
 @pytest.fixture
 def root(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
     monkeypatch.setenv("DEEPSEEK_VISION_ROOT", str(tmp_path))
-    if Path("/tmp/dvbrowsers").is_dir() and "PLAYWRIGHT_BROWSERS_PATH" not in os.environ:
-        monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", "/tmp/dvbrowsers")
     return tmp_path
 
 

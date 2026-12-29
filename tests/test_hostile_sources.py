@@ -11,7 +11,6 @@ import asyncio
 import gzip
 import http.server
 import json
-import os
 import ssl
 import subprocess
 import threading
@@ -163,8 +162,6 @@ def env_root(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> tuple[Path, Pat
     outside.mkdir()
     monkeypatch.setenv("DEEPSEEK_VISION_ROOT", str(root))
     monkeypatch.delenv("DEEPSEEK_VISION_PRIVATE_HOSTS", raising=False)
-    if Path("/tmp/dvbrowsers").is_dir() and "PLAYWRIGHT_BROWSERS_PATH" not in os.environ:
-        monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", "/tmp/dvbrowsers")
     return root, outside
 
 
