@@ -137,4 +137,4 @@ Returns one page as a PNG, at 72 to 400 dpi. Example: `{"path": "scan.pdf", "pag
 uv run pytest
 ```
 
-The automated tests use mocked responses, block network access and never call the DeepSeek API. Separately, all four modes were tried by hand against the live API (`deepseek-flash`, December 2026) with a few short synthetic PDFs, not with real-world documents. The finance instruction about stated units was added later and has not been tried live.
+The automated tests use mocked responses, block network access and never call the DeepSeek API. Separately, all four modes were tried by hand against the live API (`deepseek-flash`, December 2026) with a few short synthetic PDFs. One public document each was also tried in `finance` (Apple financial statements), `contract` (UN general conditions, 4 pages) and `general` (a Federal Reserve statement) mode, and every extracted value was correct; `trade_docs` was tried only with synthetic PDFs. The finance instruction about stated units worked in one live request. The newer one about periods in names has not been tried live.

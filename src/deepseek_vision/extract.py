@@ -24,7 +24,9 @@ MODE_FOCUS: dict[str, str] = {
     "Report every total as a calculation. "
     'For every page or table that states a unit or scale of its amounts (such as "in millions", "$000" or '
     '"triệu đồng"), report the complete unit statement, including its exceptions, as its own field, with that '
-    "statement as value and quote. Never convert amounts to another unit or scale.",
+    "statement as value and quote. Never convert amounts to another unit or scale. "
+    "When a page shows amounts for more than one period, date or column heading, include the one that the amount "
+    "belongs to in the name of every field and calculation.",
     "contract": "Focus on parties, effective and end dates, term, renewal, termination, payment terms, amounts, "
     "liability, governing law, and clauses that conflict with each other. "
     "Also go through every clause and report each obligation, restriction, exclusion and exception as its own field, "

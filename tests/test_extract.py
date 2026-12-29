@@ -439,7 +439,7 @@ async def test_prompt(run, mode):
 @pytest.mark.parametrize(
     ("mode", "digest"),
     [
-        ("finance", "d3862b8d3d025e5d"),
+        ("finance", "e873df7de43a3f55"),
         ("trade_docs", "cf4af6aee8be565c"),
         ("general", "6e4376130832392e"),
     ],
@@ -453,15 +453,22 @@ async def test_live_tested_prompts_change_only_on_purpose(run, mode, digest):
 
 
 @pytest.mark.anyio
-async def test_only_the_finance_prompt_asks_for_stated_units(run):
+async def test_only_the_finance_prompt_asks_for_stated_units_and_periods(run):
     for mode in extract.MODE_FOCUS:
         requests = []
         await run({"fields": []}, mode=mode, requests=requests)
         system = requests[0]["messages"][0]["content"]
-        for instruction in ("unit or scale", "as its own field", "including its exceptions", "Never convert"):
+        for instruction in (
+            "unit or scale",
+            "as its own field",
+            "including its exceptions",
+            "Never convert",
+            "period, date or column heading",
+        ):
             if mode == "finance":
                 assert instruction in system
         assert ("unit or scale" in system) is (mode == "finance")
+        assert ("column heading" in system) is (mode == "finance")
 
 
 @pytest.mark.anyio

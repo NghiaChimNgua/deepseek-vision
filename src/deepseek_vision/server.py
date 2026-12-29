@@ -70,8 +70,9 @@ async def extract_document(path: str, mode: extract.Mode = "general", pages: str
     the value is not written literally in its quote (reformatted dates or numbers and an added currency sign also
     trigger this; the warning does not count values that only add a currency). Values are as printed, never
     converted: finance mode reports a stated unit, such as "in millions", in its own field. Verified means the
-    words are on the page, not that their meaning, or a "not" or "except" just outside the quote, was kept. Field names and descriptions come from the model unchecked. Pages without text are listed in
-    pages_without_text; view those with the render tools.
+    words are on the page, not that their meaning, or a "not" or "except" just outside the quote, was kept. Field
+    names and descriptions come from the model unchecked. Pages without text are listed in pages_without_text;
+    view those with the render tools.
     Reads one PDF per call: to compare related documents, merge them into one PDF first.
 
     path: PDF path, absolute or relative to the document root.
