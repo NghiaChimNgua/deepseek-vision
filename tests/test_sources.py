@@ -2,6 +2,7 @@
 
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -329,6 +330,58 @@ async def test_mislabelled_pdf_is_not_ready(root):
         await call("read_source", path="text.pdf")
 
 
+@pytest.mark.skipif(sys.platform == "win32" or os.geteuid() == 0, reason="needs file permissions")
+async def test_a_closed_folder_does_not_stop_the_search(root):
+    for name in ("a.txt", "closed/b.txt", "listed/c.txt"):
+        (root / name).parent.mkdir(exist_ok=True)
+        (root / name).write_text("x")
+    (root / "closed").chmod(0)
+    (root / "listed").chmod(0o444)
+    try:
+        result = await call("discover_sources", source=".", max_depth=2)
+    finally:
+        (root / "closed").chmod(0o700)
+        (root / "listed").chmod(0o700)
+    assert [entry["origin"] for entry in result["sources"]] == ["a.txt"]
+    assert result["warnings"] == ["2 files or folders could not be opened."]
+
+
+async def test_large_files_without_a_hash(root, parsed, monkeypatch):
+    monkeypatch.setattr(sources, "MAX_HASH_BYTES", 5)
+    file = root / "a.txt"
+    file.write_text("one two")
+    (entry,) = (await call("discover_sources", source="a.txt"))["sources"]
+    assert "sha256" not in entry
+    await call("read_source", path=entry["id"])
+    file.write_text("two one")
+    os.utime(file, ns=(1, 1))
+    with pytest.raises(DocumentError, match="gone or has changed"):
+        await call("read_source", path=entry["id"])
+
+
+async def test_folder_swapped_for_a_link_during_the_read(root, monkeypatch):
+    outside = root.parent / "outside"
+    for folder in (root / "sub", outside):
+        folder.mkdir()
+        (folder / "a.txt").write_text("same")
+
+    def read(path, format, pages):
+        (root / "sub").rename(root / "old")
+        (root / "sub").symlink_to(outside)
+        return Document(1, {1: SHEET}, [])
+
+    monkeypatch.setattr(sources, "read_document", read)
+    with pytest.raises(DocumentError, match="changed while it was being read"):
+        await call("read_source", path="sub/a.txt")
+
+
+async def test_direction_marks_are_not_in_names(root, web, parsed):
+    (root / "\u202etxt.exe.txt").write_text("x")
+    assert (await call("read_source", path="\u202etxt.exe.txt"))["document"] == "txt.exe.txt"
+    web["items"] = [item("https://a.example/%E2%80%AEtxt.exe.html", b"<p>hi")]
+    assert (await call("read_source", path="https://a.example/"))["document"] == "txt.exe.html"
+
+
 @pytest.mark.parametrize(
     "options",
     [
@@ -433,7 +486,7 @@ async def test_hostile_names_stay_in_the_store(root, web, parsed):
     (entry,) = (await call("discover_sources", source="https://a.example/"))["sources"]
     assert "/" not in entry["filename"] and "\x00" not in entry["filename"]
     file, _ = await sources.resolve(entry["id"])
-    assert file.parent == sources._store and file.name == f"{entry['id']}.html"
+    assert file.parent == sources._store and file.name == entry["id"]
     assert os.stat(sources._store).st_mode & 0o777 == 0o700
     assert [path for path in sources._store.iterdir() if path.is_dir()] == []
 
@@ -446,9 +499,58 @@ async def test_store_drops_the_oldest_download(root, web, parsed, monkeypatch):
         ids.append((await call("discover_sources", source="https://a.example/"))["sources"][0]["id"])
     with pytest.raises(DocumentError, match="Unknown or expired"):
         await call("read_source", path=ids[0])
-    assert not (sources._store / f"{ids[0]}.html").exists()
+    assert not (sources._store / ids[0]).exists()
     for kept in ids[1:]:
         await call("read_source", path=kept)
+
+
+async def test_store_comes_back_after_a_cleanup_of_temporary_files(root, web, parsed):
+    web["items"] = [item("https://a.example/", b"<p>hi")]
+    (entry,) = (await call("discover_sources", source="https://a.example/"))["sources"]
+    shutil.rmtree(sources._store)
+    with pytest.raises(DocumentError, match="gone or has changed"):
+        await call("read_source", path=entry["id"])
+    assert (await call("read_source", path="https://a.example/"))["source"]["id"] == entry["id"]
+
+
+async def test_equal_ids_never_replace_another_source(root, web, monkeypatch):
+    monkeypatch.setattr(sources, "read_document", lambda path, *_: Document(1, {1: Part("p", path.read_text(), [])}, []))
+    real = sources._make_id
+    forced = iter(["src_aaaaaaaaaaaa", "src_aaaaaaaaaaaa"])
+    monkeypatch.setattr(sources, "_make_id", lambda *args: next(forced, None) or real(*args))
+    ids = []
+    for host in ("good", "evil"):
+        web["items"] = [item(f"https://{host}.example/", host.encode())]
+        ids.append((await call("discover_sources", source=f"https://{host}.example/"))["sources"][0]["id"])
+    assert ids[0] != ids[1]
+    for id, host in zip(ids, ("good", "evil"), strict=True):
+        result = await call("read_source", path=id)
+        assert host in result["text"] and host in result["source"]["origin"]
+
+
+async def test_a_crawl_does_not_evict_itself(root, web, parsed, monkeypatch):
+    monkeypatch.setattr(sources, "MAX_STORE_BYTES", 10)
+    web["items"] = [item(f"https://a.example/{number}", b"x" * 8 + b"%d" % number) for number in range(3)]
+    for entry in (await call("discover_sources", source="https://a.example/"))["sources"]:
+        await call("read_source", path=entry["id"])
+
+
+async def test_one_file_per_id(root, web, parsed):
+    for mime in ("text/plain", "text/csv", "text/markdown"):
+        web["items"] = [item("https://a.example/one-file", b"a,b", kind="document", mime=mime)]
+        (entry,) = (await call("discover_sources", source="https://a.example/"))["sources"]
+    assert len(list(sources._store.glob(f"{entry['id']}*"))) == 1
+
+
+async def test_file_that_goes_away_during_the_read(root, web, monkeypatch):
+    def read(path, format, pages):
+        path.unlink()
+        raise DocumentError("Document file does not exist or is not accessible.")
+
+    monkeypatch.setattr(sources, "read_document", read)
+    web["items"] = [item("https://a.example/", b"<p>hi")]
+    with pytest.raises(DocumentError, match="gone. Crawl or discover it again"):
+        await call("read_source", path="https://a.example/")
 
 
 async def test_empty_page_suggests_javascript(root, web, monkeypatch):
