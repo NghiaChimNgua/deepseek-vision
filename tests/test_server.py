@@ -11,7 +11,7 @@ from mcp import Client, StdioServerParameters
 from deepseek_vision import deepseek, extract, server
 from deepseek_vision.pdf import DocumentError
 
-TOOLS = {"extract_document", "render_contact_sheet", "render_page_zoom", "verify_quotes"}
+TOOLS = {"extract_document", "render_contact_sheet", "render_page_zoom", "verify_quotes", "discover_sources", "read_source"}
 PNG = b"\x89PNG fake"
 
 pytestmark = pytest.mark.anyio
@@ -34,7 +34,7 @@ def document(monkeypatch, tmp_path):
         monkeypatch.setattr(module, "extract_pages", lambda path, pages=None: (2, {1: "Total due 100 USD", 2: ""}))
 
 
-async def test_registers_exactly_four_described_tools():
+async def test_registers_exactly_six_described_tools():
     async with Client(server.mcp) as client:
         tools = {tool.name: tool for tool in (await client.list_tools()).tools}
     assert tools.keys() == TOOLS
