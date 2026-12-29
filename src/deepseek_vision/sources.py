@@ -364,7 +364,7 @@ def _keep(items: list[dict[str, Any]], folder: Path) -> list[Source]:
     for item in items:
         url, final_url = item["url"], item.get("final_url")
         kind = "web_page" if item["kind"] == "page" else "web_document"
-        name = _url_filename(final_url or url)
+        name = _url_filename(item.get("filename") or final_url or url)
         parent = ids.get(item.get("parent_url") or "")
         file = None
         if item["status"] == "ready":
