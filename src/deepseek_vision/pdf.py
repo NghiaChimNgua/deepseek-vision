@@ -10,11 +10,11 @@ import json
 import math
 import os
 import re
-import stat
 import subprocess
 import sys
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -76,7 +76,17 @@ class DocumentError(Exception):
 
 
 def resolve_document(path: str) -> Path:
-    """Resolve a PDF path against DEEPSEEK_VISION_ROOT with symlink containment.
+    """Resolve a PDF path against DEEPSEEK_VISION_ROOT with symlink containment."""
+    resolved = resolve_path(path)
+    if not resolved.is_file():
+        raise DocumentError("Document path must be a regular file.")
+    if resolved.suffix.lower() != ".pdf":
+        raise DocumentError("Document must have a .pdf suffix.")
+    return resolved
+
+
+def resolve_path(path: str) -> Path:
+    """Resolve the path of an existing file or folder of any kind inside DEEPSEEK_VISION_ROOT.
 
     Reads ``DEEPSEEK_VISION_ROOT`` at call time. Escapes via ``..``, absolute
     paths, or symlinks raise ``DocumentError`` with a uniform message that does
@@ -111,15 +121,9 @@ def resolve_document(path: str) -> Path:
         raise DocumentError(f"Document path must resolve inside {ROOT_ENV_VAR}.")
 
     try:
-        st = resolved.stat()
+        resolved.stat()
     except OSError as exc:
         raise DocumentError("Document file does not exist or is not accessible.") from exc
-
-    if not stat.S_ISREG(st.st_mode):
-        raise DocumentError("Document path must be a regular file.")
-
-    if resolved.suffix.lower() != ".pdf":
-        raise DocumentError("Document must have a .pdf suffix.")
 
     return resolved
 
@@ -230,12 +234,20 @@ def _bound_scale(
 
 def _run(operation: str, path: Path, *arguments: Any) -> tuple[Any, bytes]:
     """Run ``_<operation>`` in a child process and return its result, or raise ``DocumentError``."""
+    return run_child(_CHILD, "PDF", "Try fewer pages, a lower dpi or a smaller PDF.", operation, path, *arguments)
+
+
+def run_child(
+    command: list[str], kind: str, advice: str, operation: str, path: Path, *arguments: Any
+) -> tuple[Any, bytes]:
+    """Run one operation of ``child_main`` in a new process with the limits on time and memory."""
+    failed = f"The {kind} could not be processed."
     request = json.dumps([operation, MAX_SECONDS, MAX_MEMORY, str(path), *arguments])
     environment = {name: value for name, value in os.environ.items() if name != "DEEPSEEK_API_KEY"}
     with _PDFIUM_LOCK:
         try:
             child = subprocess.run(
-                [*_CHILD, request],
+                [*command, request],
                 stdin=subprocess.DEVNULL,  # never the MCP protocol stream
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,  # may quote the document
@@ -246,15 +258,15 @@ def _run(operation: str, path: Path, *arguments: Any) -> tuple[Any, bytes]:
         except subprocess.TimeoutExpired:
             status = _TIME_EXIT
         except OSError:
-            raise DocumentError(_FAILED) from None
+            raise DocumentError(failed) from None
 
-    advice = "and was stopped. Try fewer pages, a lower dpi or a smaller PDF."
+    advice = f"and was stopped. {advice}"
     if status == _TIME_EXIT:
-        raise DocumentError(f"The PDF took longer than {MAX_SECONDS} seconds to process {advice}")
+        raise DocumentError(f"The {kind} took longer than {MAX_SECONDS} seconds to process {advice}")
     if status == _MEMORY_EXIT:
-        raise DocumentError(f"The PDF needed more than {MAX_MEMORY / 2**30:g} GB of memory {advice}")
+        raise DocumentError(f"The {kind} needed more than {MAX_MEMORY / 2**30:g} GB of memory {advice}")
     if status != 0:
-        raise DocumentError(_FAILED)
+        raise DocumentError(failed)
     # The child read an untrusted file, so its answer is only parsed as JSON and checked, never unpickled.
     header, _, data = child.stdout.partition(b"\n")
     try:
@@ -263,7 +275,7 @@ def _run(operation: str, path: Path, *arguments: Any) -> tuple[Any, bytes]:
             raise DocumentError(str(answer["error"]))
         return answer["result"], data
     except (ValueError, LookupError, TypeError, RecursionError):
-        raise DocumentError(_FAILED) from None
+        raise DocumentError(failed) from None
 
 
 def _peak_memory() -> int:
@@ -290,10 +302,10 @@ def _watch(seconds: float, memory: int) -> None:
         time.sleep(0.02)
 
 
-def _child_main() -> None:
+def child_main(operations: dict[str, Callable[..., tuple[Any, bytes]]]) -> None:
+    """Answer the request of ``run_child`` on standard output, then end this process."""
     operation, seconds, memory, path, *arguments = json.loads(sys.argv[1])
     threading.Thread(target=_watch, args=(seconds, memory), daemon=True).start()
-    operations = {"extract_pages": _extract_pages, "contact_sheet": _contact_sheet, "page": _page}
     data = b""
     try:
         result, data = operations[operation](Path(path), *arguments)
@@ -503,4 +515,4 @@ def _page(path: Path, page: int, dpi: int) -> tuple[None, bytes]:
 
 
 if __name__ == "__main__":
-    _child_main()
+    child_main({"extract_pages": _extract_pages, "contact_sheet": _contact_sheet, "page": _page})
