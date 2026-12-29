@@ -1356,3 +1356,28 @@ async def test_endless_javascript_terminates_at_timeout_without_leaking(
         inv = structured_of(disc)
         assert not [s for s in inv["sources"] if s["status"] == "ready"], inv
         assert any("time limit" in w.lower() for w in inv["warnings"]), inv
+
+
+async def test_render_js_redirect_to_text_document_and_robots_pre_gate(
+    env_root: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+):
+    """Regression for Defect C2 (9916c08): render_js 302->text/plain becomes web_document; 302->robots never fetched."""
+    with site_fixture.Site() as site:
+        site.pages["/redir-to-txt"] = (302, {"Location": "/note.txt"}, b"")
+        site.pages["/note.txt"] = (200, {"Content-Type": "text/plain"}, b"PLAIN_TEXT_REDIRECT_BODY")
+        monkeypatch.setenv("DEEPSEEK_VISION_PRIVATE_HOSTS", site.host)
+
+        # C2: 302 -> text/plain under render_js=True must be classified as a txt web_document, not HTML page.
+        disc = await call("discover_sources", source=f"{site.url}/redir-to-txt", render_js=True, timeout=20)
+        assert not disc.is_error, text_of(disc)
+        inv = structured_of(disc)
+        ready = [s for s in inv["sources"] if s["status"] == "ready"]
+        assert len(ready) == 1 and ready[0]["type"] == "web_document" and ready[0]["format"] == "txt", inv
+
+        # Browser pre-request gate: 302 -> /secret/x (robots-disallowed) never sends GET /secret/x.
+        site.requests.clear()
+        rob = await call("discover_sources", source=f"{site.url}/to-secret", render_js=True, timeout=20)
+        assert not rob.is_error, text_of(rob)
+        rob_inv = structured_of(rob)
+        assert not [s for s in rob_inv["sources"] if s["status"] == "ready"], rob_inv
+        assert "/secret/x" not in site.paths(), f"Browser fetched robots-disallowed target: {site.paths()}"
