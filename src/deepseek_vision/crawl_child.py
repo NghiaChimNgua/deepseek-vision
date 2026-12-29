@@ -405,6 +405,7 @@ class Browser(AsyncPlaywrightCrawlerStrategy):
         self.set_hook("before_goto", self.gate)
         self.set_hook("before_retrieve_html", self.settle)
         self.refusals: dict[str, Exception] = {}  # by the address of the page
+        self.final_urls: dict[str, str] = {}  # the same; a script can change what the browser itself reports
         self.checks: set[asyncio.Task] = set()
 
     async def gate(self, page: Any, url: str, **_: Any) -> None:
@@ -428,6 +429,7 @@ class Browser(AsyncPlaywrightCrawlerStrategy):
                     if mime_type not in _HTML_TYPES:
                         raise _IsDocument(mime_type)
                     has_page = True
+                    self.final_urls[url] = event["request"]["url"]
             except Exception as error:
                 reason = "Aborted"  # this keeps the page that is shown, such as one that starts a download
                 if not (has_page and isinstance(error, _IsDocument)):
@@ -443,6 +445,13 @@ class Browser(AsyncPlaywrightCrawlerStrategy):
             task.add_done_callback(self.checks.discard)
             task.add_done_callback(lambda done: done.cancelled() or done.exception())  # the page may be closed by now
 
+        def navigated(frame: Any) -> None:
+            if frame == page.main_frame and frame.url.startswith("blob:"):  # made by a script; not paused
+                self.refusals.setdefault(url, _Failure("It redirects to an address that is not supported."))
+
+        page.on("framenavigated", navigated)
+        await cdp.send("Network.enable")
+        await cdp.send("Network.setBypassServiceWorker", {"bypass": True})  # it could answer in place of the site
         cdp.on("Fetch.requestPaused", paused)
         stages = ("Request", "Response")
         await cdp.send(
@@ -467,6 +476,7 @@ class Browser(AsyncPlaywrightCrawlerStrategy):
             raise
         if refusal := self.refusals.pop(url, None):
             raise refusal
+        response.redirected_url = self.final_urls.pop(url, response.redirected_url)
         if response.redirected_url != url:
             await self.job.allow(response.redirected_url)
         status = response.redirected_status_code or response.status_code
