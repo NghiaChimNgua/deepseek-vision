@@ -5,6 +5,7 @@ import re
 import unicodedata
 from bisect import bisect_left
 from decimal import Context, Decimal, localcontext
+from functools import lru_cache
 from itertools import islice
 from math import prod
 from typing import Any, Literal, NamedTuple
@@ -252,9 +253,12 @@ def _check(items: dict[str, list], texts: dict[int, str], result: dict[str, Any]
             # "$2" names the "$2", not the "2", in "Qty 2 | $2".
             same = {place: number for place, number in candidates.items() if number.currency == claimed.currency}
             places |= same or candidates
+        if located:
+            places = {place: _as_shown(number, located, *place) for place, number in places.items()}
         if _mixed(list(places.values())):
             return output, None, set()
-        return output, max(places.values(), key=lambda number: number.currency or ""), set(places)
+        best = max(places.values(), key=lambda number: number.currency or "")
+        return output, best._replace(places=max(number.places for number in places.values())), set(places)
 
     not_in_quote = 0
     for field in items["fields"]:
@@ -401,6 +405,11 @@ _ANY_CURRENCY = re.compile(
     r"|rupees?|pesos?|francs?|baht|ringgit|rm|rs|kr|zł|kč))(?![^\W\d_])"
 )
 
+# In a number format: "text", \\x, _x and *x (a gap), [$€-407] (a currency and a language), and [Red], [>100] or [h].
+_FORMAT_TEXT = re.compile(r'"([^"]*)"|\\(.)|[_*].|\[\$([^\]-]*)[^\]]*\]|\[[^\]]*\]')
+_FORMAT_DECIMALS = re.compile(r"\.([0#?]+)(,*)")  # each comma at the end hides three digits
+_FORMAT_DIGITS = re.compile(r"[0#?](?:[0#?., ]*[0#?])?")
+
 
 def parse_number(text: str) -> Number | None:
     """The single number in a short text, or None if there is not exactly one unambiguous number."""
@@ -506,6 +515,25 @@ def _recompute(operation: str, values: list[Number], stated: Number) -> tuple[st
         tolerance = _half_unit(stated)
         difference = abs(computed - stated.value)
         return f"{computed:f}", difference <= tolerance, difference <= tolerance + slack
+
+
+def _as_shown(number: Number, document: Document, page: int, start: int) -> Number:
+    """The number with the decimals and the currency that the number format of its cell shows."""
+    for place in locate(document, {"page": page, "start": start, "end": start + 1}):
+        places, currency = _read_format(place.get("number_format", ""))
+        number = number._replace(places=max(number.places, places), currency=number.currency or currency)
+    return number
+
+
+@lru_cache(maxsize=256)  # a short quote can fit very many cells
+def _read_format(code: str) -> tuple[int, str | None]:
+    """The decimals, two more for each %, and the currency in the part of a number format for positive numbers."""
+    digits = _FORMAT_TEXT.sub("", code).partition(";")[0]
+    decimals = _FORMAT_DECIMALS.search(digits)
+    places = len(decimals[1]) - 3 * len(decimals[2]) if decimals else 0
+    printed = _FORMAT_TEXT.sub(lambda text: text[1] or text[2] or text[3] or " ", code).partition(";")[0]
+    example = parse_number(_FORMAT_DIGITS.sub("0", printed))
+    return places + 2 * digits.count("%"), example.currency if example else None
 
 
 def _half_unit(number: Number) -> Decimal:

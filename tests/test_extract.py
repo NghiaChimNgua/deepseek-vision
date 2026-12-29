@@ -3,12 +3,14 @@ import json
 import logging
 from decimal import Decimal
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx2
 import pytest
 
 from deepseek_vision import extract
 from deepseek_vision.deepseek import DeepSeekError
+from deepseek_vision.documents import Document, Part, Span
 from deepseek_vision.extract import extract_document, find_numbers, parse_number
 from deepseek_vision.pdf import DocumentError
 
@@ -503,3 +505,67 @@ async def test_nothing_sensitive_is_logged(run, caplog, capsys):
     output = caplog.text + "".join(capsys.readouterr())
     for secret in ("SECRETKEY", "Widgets", "1,250.50"):
         assert secret not in output
+
+
+# --- cells with a number format ------------------------------------------------
+
+
+@pytest.fixture
+def run_cells(monkeypatch):
+    """Run one calculation on hand-made cells of (text, number format); the last cell is the stated result."""
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-test-SECRETKEY")
+    monkeypatch.setenv("DEEPSEEK_MODEL", "test-model")
+
+    async def _run(operation, *cells):
+        text, spans, cited = "", [], []
+        for row, (value, code) in enumerate(cells, 1):
+            text += f"Row{row} | "
+            spans.append(Span(len(text), len(text) + len(value), f"B{row}", {"number_format": code} if code else {}))
+            text += f"{value}\n"
+            cited.append(cite(value, f"Row{row} | {value}"))
+        document = Document(1, {1: Part("sheet", text, spans)}, [])
+        source = SimpleNamespace(filename="a.xlsx", format="xlsx", provenance=dict)
+
+        async def open_document(*_):
+            return source, document
+
+        monkeypatch.setattr(extract, "open_document", open_document)
+        answer = json.dumps(calculation(operation, cited[:-1], cited[-1]))
+        reply = {"choices": [{"message": {"content": answer}, "finish_reason": "stop"}]}
+        transport = httpx2.MockTransport(lambda request: httpx2.Response(200, json=reply))
+        (checked,) = (await extract_document("a.xlsx", transport=transport))["calculations"]
+        return checked["status"]
+
+    return _run
+
+
+DOLLARS = '"$"#,##0.00'
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("operation", "cells", "status"),
+    [
+        ("sum", [("0.35", "0%"), ("0.25", "0%"), ("1", "0%")], "mismatch"),
+        ("sum", [("0.045", "0.00%"), ("0.075", "0.00%"), ("0.1", "0.00%")], "mismatch"),
+        ("sum", [("10", DOLLARS), ("240.3", DOLLARS), ("1", DOLLARS), ("251", DOLLARS)], "mismatch"),
+        ("product", [("3", None), ("3.5", DOLLARS), ("10", DOLLARS)], "mismatch"),
+        ("sum", [("10", None), ("240.7", None), ("251", '[Red][>100]0.00" kg; net";General')], "mismatch"),
+        # Totals made with ROUND()
+        ("product", [("3", None), ("1.1155", "0.00"), ("3.35", "0.00")], "match"),
+        ("sum", [("10.4", "#,##0"), ("20.4", "#,##0"), ("31", "#,##0")], "match"),
+        ("sum", [("10.4", None), ("20.4", None), ("31", None)], "match"),
+        ("sum", [("10.4", None), ("20.4", None), ("31", '0"."00;0.00')], "match"),  # the point is only text
+        ("sum", [("1200.4", None), ("1300.4", None), ("2501", '0.0,"K"')], "match"),  # shows thousands
+        # Right totals in accounting formats
+        ("sum", [("10", '_($* #,##0.00_)'), ("240.3", '_($* #,##0.00_)'), ("250.3", '_($* #,##0.00_)')], "match"),
+        ("sum", [("0.35", "0%"), ("0.65", "0%"), ("1", "0%")], "match"),
+        # A currency that only the format shows
+        ("sum", [("100", DOLLARS), ("200", "#,##0.00 [$EUR]"), ("300", DOLLARS)], "unverifiable"),
+        ("sum", [("100", "[$€-407]#,##0"), ("200", "$#,##0"), ("300", "0")], "unverifiable"),
+        ("sum", [("100", "_-* #,##0.00 [$€-407]_-"), ("200", "[$EUR] 0"), ("300", '0.00\\ "€"')], "match"),
+        ("sum", [("100", "[$-409]0.00"), ("200", "[$€-407] 0"), ("300", "[$-409]0")], "match"),  # -409 is a language
+    ],
+)  # fmt: skip
+async def test_a_total_is_judged_as_its_cell_shows_it(run_cells, operation, cells, status):
+    assert await run_cells(operation, *cells) == status
