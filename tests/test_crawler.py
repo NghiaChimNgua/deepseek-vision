@@ -365,6 +365,17 @@ def test_documents_are_limited_to_max_pages(site, run):
     assert "Only the first 1 documents were retrieved (max_pages)." in result["warnings"]
 
 
+def test_dropped_links_to_documents_are_reported(site, run):
+    warning = "Only the first 1,000 linked documents are listed."
+    first = [f"/r{number}.pdf" for number in range(1000)]
+    site.pages["/"] = html(links(*first, "/r1.pdf"))
+    site.pages["/more"] = html(links(*first, "/last.pdf"))
+    result = run()
+    assert len(result["items"]) == 1001 and warning not in result["warnings"]
+    result = run("/more")
+    assert len(result["items"]) == 1001 and result["warnings"].count(warning) == 1
+
+
 # Limits
 
 

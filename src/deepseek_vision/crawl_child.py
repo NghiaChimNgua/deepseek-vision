@@ -102,6 +102,7 @@ class Crawl:
         self.parents: dict[str, tuple[str | None, int]] = {self.start: (None, 0)}
         self.saved_pages: set[str] = set()
         self.other_files: set[str] = set()
+        self.unlisted = False
         self.retrieved = 0
         self.robots = RobotsParser()
         self.robots_locks: dict[str, asyncio.Lock] = {}
@@ -121,6 +122,8 @@ class Crawl:
             warnings.append(f"{stopped} What was finished until then is included.")
         if not items:
             items.append(self.item(self.start, "page", status="failed", error=stopped or limits._FAILED))
+        if self.unlisted:
+            warnings.append(f"Only the first {MAX_LISTED_DOCUMENTS:,} linked documents are listed.")
         if self.other_files:
             warnings.append(f"{len(self.other_files)} links to files of unsupported types are not listed.")
         if self.request["max_depth"] and len(self.pages) >= self.request["max_pages"]:
@@ -306,7 +309,8 @@ class Crawl:
                 continue
             if self.request["formats"] and format not in self.request["formats"]:
                 continue
-            if len(self.documents) >= MAX_LISTED_DOCUMENTS:
+            if url not in self.documents and len(self.documents) >= MAX_LISTED_DOCUMENTS:
+                self.unlisted = True
                 return
             self.parents.setdefault(url, (page, depth))
             self.documents.setdefault(url, self.document_item(url))
