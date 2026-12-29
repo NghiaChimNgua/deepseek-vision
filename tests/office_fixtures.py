@@ -254,3 +254,108 @@ def make_macro_zip(src: Path, dst: Path) -> Path:
             zout.writestr(item, zin.read(item.filename))
         zout.writestr("word/vbaProject.bin", b"FAKE_VBA_MACRO")
     return dst
+
+
+def make_xlsx_rich(path: Path) -> Path:
+    """Create an XLSX with float-noise numbers, dates, cached & uncached formulas, hidden items, and an image."""
+    import datetime as dt
+
+    import openpyxl
+    from openpyxl.drawing.image import Image as XlImage
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Q1"
+    ws["A1"] = "Item"
+    ws["B1"] = "Amount"
+    ws["C1"] = "Date"
+    ws["D1"] = "Note"
+
+    ws["A2"] = UNICODE_VIETNAMESE
+    ws["B2"] = 0.1 + 0.2  # 0.30000000000000004
+    ws["C2"] = dt.date(2026, 3, 15)
+    ws["D2"] = UNICODE_COMBINING
+
+    ws["A3"] = "Subtotal"
+    ws["B3"] = 1250.5
+    ws["B3"].number_format = "$#,##0.00"
+    ws["C3"] = dt.datetime(2026, 3, 15, 14, 30, 0)
+    ws["D3"] = UNICODE_EMOJI
+    ws.row_dimensions[3].hidden = True
+
+    ws["A4"] = "Cached Total"
+    ws["B4"] = "=SUM(B2:B3)"
+    ws["B4"].number_format = "$#,##0.00"
+    ws["C4"] = "=B3*2"
+    ws.column_dimensions["D"].hidden = True
+
+    ws.add_image(XlImage(io.BytesIO(make_tiny_png_bytes())), "E1")
+
+    ws_hidden = wb.create_sheet("HiddenSheet")
+    ws_hidden.sheet_state = "hidden"
+    ws_hidden["A1"] = "Secret Adjustment"
+    ws_hidden["B1"] = -50
+
+    wb.create_sheet("EmptySheet")
+
+    raw_buf = io.BytesIO()
+    wb.save(raw_buf)
+    raw_buf.seek(0)
+
+    # Inject a cached value for B4 (<f>SUM(B2:B3)</f><v>1250.8</v>) while leaving C4 uncached.
+    with zipfile.ZipFile(raw_buf, "r") as zin, zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+        for item in zin.infolist():
+            data = zin.read(item.filename)
+            if item.filename == "xl/worksheets/sheet1.xml":
+                data = data.replace(
+                    b"<f>SUM(B2:B3)</f><v/>",
+                    b"<f>SUM(B2:B3)</f><v>1250.8</v>",
+                ).replace(
+                    b"<f>SUM(B2:B3)</f><v></v>",
+                    b"<f>SUM(B2:B3)</f><v>1250.8</v>",
+                )
+            zout.writestr(item, data)
+    return path
+
+
+def make_xlsx_sparse_million_rows(path: Path) -> Path:
+    """Create an XLSX whose sheet claims A1:XFD1048576 and holds only 3 rows (1, 2, and 1,048,576)."""
+    import openpyxl
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Sparse"
+    ws["A1"] = "RowOne"
+    ws["B1"] = 10
+    ws["A2"] = "RowTwo"
+    ws["B2"] = 20
+    raw_buf = io.BytesIO()
+    wb.save(raw_buf)
+    raw_buf.seek(0)
+
+    with zipfile.ZipFile(raw_buf, "r") as zin, zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+        for item in zin.infolist():
+            data = zin.read(item.filename)
+            if item.filename == "xl/worksheets/sheet1.xml":
+                data = data.replace(
+                    b'<dimension ref="A1:B2"/>',
+                    b'<dimension ref="A1:XFD1048576"/>',
+                ).replace(
+                    b"</sheetData>",
+                    b'<row r="1048576"><c r="A1048576" t="inlineStr"><is><t>RowLast</t></is></c>'
+                    b'<c r="B1048576" t="n"><v>30</v></c></row></sheetData>',
+                )
+            zout.writestr(item, data)
+    return path
+
+
+def make_xlsx_rows(path: Path, sheet_name: str, row_count: int, col_count: int = 3) -> Path:
+    """Create a write_only XLSX with row_count * col_count cells cleanly and quickly."""
+    import openpyxl
+
+    wb = openpyxl.Workbook(write_only=True)
+    ws = wb.create_sheet(title=sheet_name)
+    for r in range(1, row_count + 1):
+        ws.append([f"R{r}C{c}_item_value" if c == 1 else r * c for c in range(1, col_count + 1)])
+    wb.save(path)
+    return path

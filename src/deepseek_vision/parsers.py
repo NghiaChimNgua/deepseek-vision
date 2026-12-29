@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import csv
+import datetime as dt
 import io
+import math
 import os
 import re
 import stat
 import zipfile
 from collections.abc import Callable, Iterable
+from decimal import Decimal
 from pathlib import Path
 from typing import NamedTuple
 
@@ -1181,12 +1184,268 @@ def _parse_docx(path: Path) -> tuple[list[PartTuple], list[str]]:
     return parts, warnings
 
 
+_XDR_NS = "http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing"
+
+
+def _compress_int_ranges(nums: list[int]) -> str:
+    """Format sorted integers compactly, e.g. [2, 3, 4, 7] -> '2-4, 7'."""
+    if not nums:
+        return ""
+    ranges: list[str] = []
+    start = prev = nums[0]
+    for n in nums[1:]:
+        if n == prev + 1:
+            prev = n
+        else:
+            ranges.append(str(start) if start == prev else f"{start}-{prev}")
+            start = prev = n
+    ranges.append(str(start) if start == prev else f"{start}-{prev}")
+    return ", ".join(ranges)
+
+
+def _format_xlsx_value(value: object) -> str:
+    """Format a raw XLSX cell value cleanly without float noise, with dates as ISO 8601."""
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return "TRUE" if value else "FALSE"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        if math.isnan(value) or math.isinf(value):
+            return str(value)
+        if value == 0.0:
+            return "0"
+        sig = f"{value:.15g}"
+        if 1e-6 <= abs(value) < 1e15:
+            dec = Decimal(sig).normalize()
+            rendered = format(dec, "f")
+            return "0" if rendered == "-0" else rendered
+        return sig
+    if isinstance(value, dt.datetime):
+        if value.hour == 0 and value.minute == 0 and value.second == 0 and value.microsecond == 0:
+            return value.date().isoformat()
+        return value.isoformat()
+    if isinstance(value, (dt.date, dt.time)):
+        return value.isoformat()
+    if isinstance(value, dt.timedelta):
+        return str(value)
+    return str(value).replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _xlsx_count_images(path: Path) -> int:
+    """Count embedded pictures across xl/drawings/*.xml safely without loading media bytes."""
+    pic_tag = f"{{{_XDR_NS}}}pic"
+    count = 0
+    try:
+        with zipfile.ZipFile(path, "r") as zf:
+            drawing_names = [
+                n for n in zf.namelist() if n.lower().startswith("xl/drawings/") and n.lower().endswith(".xml")
+            ]
+            for name in drawing_names:
+                try:
+                    root = etree.fromstring(zf.read(name), parser=_SAFE_XML_PARSER)
+                except Exception:
+                    continue
+                count += len(root.findall(f".//{pic_tag}"))
+    except Exception:
+        pass
+    return count
+
+
+def _xlsx_number_format(wb: object, style_id: int) -> str:
+    """Resolve an openpyxl style index to its number format string."""
+    from openpyxl.styles.numbers import BUILTIN_FORMATS, BUILTIN_FORMATS_MAX_SIZE
+
+    cell_styles = getattr(wb, "_cell_styles", ())
+    if not (0 <= style_id < len(cell_styles)):
+        return "General"
+    nfid = cell_styles[style_id].numFmtId
+    if nfid < BUILTIN_FORMATS_MAX_SIZE:
+        return BUILTIN_FORMATS.get(nfid, "General")
+    custom = getattr(wb, "_number_formats", ())
+    idx = nfid - BUILTIN_FORMATS_MAX_SIZE
+    return custom[idx] if 0 <= idx < len(custom) else "General"
+
+
+def _parse_xlsx(path: Path) -> tuple[list[PartTuple], list[str]]:
+    """Parse an XLSX workbook sheet-by-sheet in streaming read-only mode."""
+    import openpyxl
+    from openpyxl.utils import get_column_letter
+    from openpyxl.worksheet._reader import FORMULA_TAG, WorkSheetParser
+    from openpyxl.worksheet.formula import ArrayFormula, DataTableFormula
+
+    _validate_ooxml_zip(path, "xlsx")
+    warnings: list[str] = []
+    image_count = _xlsx_count_images(path)
+
+    class _DualSheetParser(WorkSheetParser):
+        """Read cached values AND formulas in a single streaming pass without padding empty rows."""
+
+        def parse_cell(self, element: etree._Element) -> dict[str, object]:
+            cell = super().parse_cell(element)
+            if element.find(FORMULA_TAG) is not None:
+                cell["formula"] = self.parse_formula(element)
+            return cell
+
+    try:
+        wb = openpyxl.load_workbook(path, read_only=True, data_only=True, keep_links=False)
+    except Exception:
+        raise DocumentError("The xlsx file is corrupt or could not be opened.") from None
+
+    all_parts: list[PartTuple] = []
+    total_chars = 0
+    try:
+        for sheet_name in wb.sheetnames:
+            ws = wb[sheet_name]
+            if not hasattr(ws, "_get_source"):
+                warnings.append(f'Skipped non-worksheet tab "{sheet_name}".')
+                continue
+            if ws.sheet_state != "visible":
+                warnings.append(f'Sheet "{sheet_name}" is hidden ({ws.sheet_state}); its contents were included.')
+
+            sheet_row_nums: list[int] = []
+            non_empty_cells = 0
+            uncached_formulas = 0
+            hidden_rows: list[int] = []
+            hidden_col_ranges: list[str] = []
+
+            def iter_sheet_blocks() -> Iterable[Block]:
+                nonlocal non_empty_cells, uncached_formulas
+                with ws._get_source() as src:
+                    parser = _DualSheetParser(
+                        src,
+                        ws._shared_strings,
+                        data_only=True,
+                        epoch=wb.epoch,
+                        date_formats=wb._date_formats,
+                        timedelta_formats=wb._timedelta_formats,
+                    )
+                    for row_idx, raw_cells in parser.parse():
+                        items: list[tuple[str, str, dict[str, str]]] = []
+                        for cell in raw_cells:
+                            val = cell.get("value")
+                            raw_formula = cell.get("formula")
+                            if val is None and raw_formula is None:
+                                continue
+
+                            non_empty_cells += 1
+                            if non_empty_cells > MAX_SHEET_CELLS:
+                                raise DocumentError(
+                                    f'Sheet "{sheet_name}" holds more than {MAX_SHEET_CELLS:,} non-empty cells, '
+                                    "which is the limit for one sheet."
+                                )
+
+                            detail: dict[str, str] = {}
+                            formula_str: str | None = None
+                            if raw_formula is not None:
+                                if isinstance(raw_formula, ArrayFormula):
+                                    formula_str = raw_formula.text or "="
+                                elif isinstance(raw_formula, DataTableFormula):
+                                    formula_str = "=TABLE()"
+                                else:
+                                    formula_str = str(raw_formula)
+                                if not formula_str.startswith("="):
+                                    formula_str = "=" + formula_str
+                                detail["formula"] = formula_str
+
+                            style_id = int(cell.get("style_id") or 0)
+                            num_fmt = _xlsx_number_format(wb, style_id)
+                            if num_fmt and num_fmt.lower() != "general":
+                                detail["number_format"] = num_fmt
+
+                            if val is None and formula_str is not None:
+                                cell_text = formula_str
+                                uncached_formulas += 1
+                            else:
+                                cell_text = _format_xlsx_value(val)
+                                if not cell_text:
+                                    continue
+
+                            col_idx = int(cell["column"])
+                            coord = f"{get_column_letter(col_idx)}{row_idx}"
+                            items.append((cell_text, coord, detail))
+
+                        block = _join_cells(items)
+                        if block.text:
+                            sheet_row_nums.append(row_idx)
+                            yield block
+
+                    # Collect hidden rows and columns discovered by the streaming parser
+                    for r_key, attrs in parser.row_dimensions.items():
+                        if str(attrs.get("hidden", "")).lower() in ("1", "true"):
+                            try:
+                                hidden_rows.append(int(r_key))
+                            except ValueError:
+                                pass
+                    for attrs in parser.column_dimensions.values():
+                        if str(attrs.get("hidden", "")).lower() in ("1", "true"):
+                            try:
+                                c_min = int(attrs["min"])
+                                c_max = int(attrs.get("max", c_min))
+                                start_l = get_column_letter(c_min)
+                                end_l = get_column_letter(min(c_max, 16_384))
+                                hidden_col_ranges.append(start_l if start_l == end_l else f"{start_l}:{end_l}")
+                            except (KeyError, ValueError):
+                                pass
+
+            def label_sheet(_base: str | None, _split: int, _spans: list[SpanTuple], first: int, last: int) -> str:
+                r1 = sheet_row_nums[first - 1]
+                r2 = sheet_row_nums[last - 1]
+                return f'sheet "{sheet_name}", rows {r1}-{r2}' if r1 != r2 else f'sheet "{sheet_name}", row {r1}'
+
+            sheet_parts = _assemble_parts(
+                iter_sheet_blocks(),
+                label_part=label_sheet,
+                empty_label=f'sheet "{sheet_name}"',
+            )
+            if len(sheet_parts) == 1:
+                only = sheet_parts[0]
+                sheet_parts = [PartTuple(f'sheet "{sheet_name}"', only.text, only.spans)]
+
+            for part in sheet_parts:
+                total_chars += len(part.text)
+                if total_chars > MAX_TEXT_CHARS:
+                    raise DocumentError(
+                        f"The document holds more than {MAX_TEXT_CHARS:,} characters of text, which is the limit."
+                    )
+            all_parts.extend(sheet_parts)
+
+            if uncached_formulas:
+                warnings.append(
+                    f'Sheet "{sheet_name}" has {uncached_formulas} formula cell(s) without cached values; '
+                    "formula text shown instead."
+                )
+            if hidden_rows:
+                hidden_rows.sort()
+                warnings.append(
+                    f'Sheet "{sheet_name}" has hidden row(s): {_compress_int_ranges(hidden_rows)}; '
+                    "their contents were included."
+                )
+            if hidden_col_ranges:
+                warnings.append(
+                    f'Sheet "{sheet_name}" has hidden column(s): {", ".join(hidden_col_ranges)}; '
+                    "their contents were included."
+                )
+    except DocumentError:
+        raise
+    except Exception:
+        raise DocumentError("The xlsx file is corrupt or could not be parsed.") from None
+    finally:
+        wb.close()
+
+    if image_count:
+        warnings.append(f"Skipped {image_count} image(s); images are not read (no OCR).")
+    return all_parts or [PartTuple("workbook", "", [])], warnings
+
+
 _PARSERS: dict[str, Callable[[Path], tuple[list[PartTuple], list[str]]]] = {
     "txt": lambda path: _parse_lines(path, "txt"),
     "md": lambda path: _parse_lines(path, "md"),
     "csv": _parse_csv,
     "html": _parse_html,
     "docx": _parse_docx,
+    "xlsx": _parse_xlsx,
 }
 
 

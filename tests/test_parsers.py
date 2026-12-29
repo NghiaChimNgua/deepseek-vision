@@ -24,6 +24,9 @@ from office_fixtures import (
     make_too_many_members_zip,
     make_truncated_copy,
     make_txt,
+    make_xlsx_rich,
+    make_xlsx_rows,
+    make_xlsx_sparse_million_rows,
     make_zip_bomb,
 )
 
@@ -511,3 +514,114 @@ def test_docx_hostile_inputs(tmp_path):
     disguised_macro = make_macro_zip(valid, tmp_path / "disguised.docx")
     with pytest.raises(DocumentError, match="Macro"):
         parse(disguised_macro, "docx")
+
+
+def test_xlsx_values_formulas_dates_hidden_images_and_unicode_spans(tmp_path):
+    p = make_xlsx_rich(tmp_path / "rich.xlsx")
+    parts, warnings = parse(p, "xlsx")
+    assert len(parts) == 3  # Q1, HiddenSheet, EmptySheet
+    assert_valid_parts(parts)
+
+    q1, hidden_part, empty_part = parts
+    assert q1.label == 'sheet "Q1"'
+    assert hidden_part.label == 'sheet "HiddenSheet"'
+    assert empty_part.label == 'sheet "EmptySheet"'
+    assert empty_part.text == ""
+    assert empty_part.spans == []
+
+    # Cell references must not be injected into part.text
+    for ref in ("A1", "B2", "B4", "C4"):
+        assert ref not in q1.text
+
+    by_loc = {s.location: (q1.text[s.start : s.end], s.detail) for s in q1.spans}
+    assert by_loc["A2"] == (UNICODE_VIETNAMESE, {})
+    assert by_loc["B2"] == ("0.3", {})  # no float noise from 0.1 + 0.2
+    assert by_loc["C2"][0] == "2026-03-15"
+    assert by_loc["D2"] == (UNICODE_COMBINING, {})
+    assert by_loc["B3"] == ("1250.5", {"number_format": "$#,##0.00"})
+    assert by_loc["C3"][0] == "2026-03-15T14:30:00"
+    assert by_loc["D3"] == (UNICODE_EMOJI, {})
+
+    # Cached formula shows cached value + detail formula & number_format
+    assert by_loc["B4"] == ("1250.8", {"formula": "=SUM(B2:B3)", "number_format": "$#,##0.00"})
+    # Uncached formula shows formula text itself + warning
+    assert by_loc["C4"] == ("=B3*2", {"formula": "=B3*2"})
+
+    # Hidden sheet included
+    h_loc = {s.location: hidden_part.text[s.start : s.end] for s in hidden_part.spans}
+    assert h_loc["A1"] == "Secret Adjustment"
+    assert h_loc["B1"] == "-50"
+
+    # Warnings name hidden sheet, hidden row, hidden column, uncached formula, and image
+    joined = " | ".join(warnings)
+    assert "HiddenSheet" in joined
+    assert "row" in joined.lower() and "3" in joined
+    assert "column" in joined.lower() and "D" in joined
+    assert "cached" in joined.lower() or "formula" in joined.lower()
+    assert "image" in joined.lower() and "1" in joined
+
+
+def test_xlsx_long_sheet_splits_with_row_ranges_in_label(tmp_path):
+    p = make_xlsx_rows(tmp_path / "long.xlsx", "Ledger", row_count=800, col_count=4)
+    parts, warnings = parse(p, "xlsx")
+    assert warnings == []
+    assert len(parts) >= 2
+    assert_valid_parts(parts)
+    assert parts[0].label.startswith('sheet "Ledger", rows 1-')
+    assert parts[-1].label.endswith("-800")
+
+
+def test_xlsx_hostile_sparse_limits_encrypted_legacy_macro_and_xml(tmp_path, monkeypatch):
+    # Sheet claiming 1,048,576 rows (dimension + row 1,048,576) but holding only 3 rows
+    sparse = make_xlsx_sparse_million_rows(tmp_path / "sparse.xlsx")
+    parts, warnings = parse(sparse, "xlsx")
+    assert warnings == []
+    assert len(parts) == 1
+    assert_valid_parts(parts)
+    by_loc = {s.location: parts[0].text[s.start : s.end] for s in parts[0].spans}
+    assert by_loc == {
+        "A1": "RowOne",
+        "B1": "10",
+        "A2": "RowTwo",
+        "B2": "20",
+        "A1048576": "RowLast",
+        "B1048576": "30",
+    }
+
+    # Per-sheet non-empty cell limit
+    small = make_xlsx_rows(tmp_path / "cells.xlsx", "Data", row_count=20, col_count=3)  # 60 cells
+    monkeypatch.setattr(parsers, "MAX_SHEET_CELLS", 50)
+    with pytest.raises(DocumentError, match="non-empty cells"):
+        parse(small, "xlsx")
+    monkeypatch.undo()
+
+    # Encrypted workbook
+    enc = make_encrypted_ooxml(tmp_path / "enc.xlsx")
+    with pytest.raises(DocumentError, match="encrypted|password"):
+        parse(enc, "xlsx")
+
+    # Legacy .xls
+    legacy = make_ole2_legacy(tmp_path / "old.xls", "xls")
+    with pytest.raises(DocumentError, match="Legacy"):
+        parse(legacy, "xlsx")
+
+    # Macro-enabled .xlsm
+    xlsm = tmp_path / "macro.xlsm"
+    xlsm.write_bytes(small.read_bytes())
+    with pytest.raises(DocumentError, match="Macro"):
+        parse(xlsm, "xlsx")
+
+    # Mislabelled DOCX passed as xlsx
+    mis = make_docx_rich(tmp_path / "actually_docx.xlsx")
+    with pytest.raises(DocumentError, match="does not match"):
+        parse(mis, "xlsx")
+
+    # Truncated xlsx
+    trunc = make_truncated_copy(small, tmp_path / "trunc.xlsx")
+    with pytest.raises(DocumentError, match="corrupt|truncated"):
+        parse(trunc, "xlsx")
+
+    # XXE in sheet XML
+    xxe = inject_xml_in_zip(small, tmp_path / "xxe.xlsx", "xl/worksheets/sheet1.xml", XXE_XML)
+    with pytest.raises(DocumentError, match="DTD|entity"):
+        parse(xxe, "xlsx")
