@@ -243,3 +243,7 @@ uv run --all-extras pytest
 ```
 
 The automated tests use mocked responses and websites on `127.0.0.1`; they never use the public internet and never call the DeepSeek API. Separately, all four modes were tried by hand against the live API (`deepseek-flash`, December 2026) with a few short synthetic PDFs. One public document each was also tried in `finance` (Apple financial statements), `contract` (UN general conditions, 4 pages) and `general` (a Federal Reserve statement) mode, and every extracted value was correct; `trade_docs` was tried only with synthetic PDFs. The finance instructions about stated units and about periods in names both worked in a live request on the Apple statements.
+
+With the live DeepSeek API, only PDFs were tried. For the other formats and web pages, including the sentence that tells DeepSeek what a "page" is there, extraction was tested only with mocked answers.
+
+Crawling was also tried by hand on public sites on 30 December 2026: reading and quoting a PDF from irs.gov, iana.org at depth 1, finding 119 linked PDFs on one federalreserve.gov page, and rendering one JavaScript page. Private and cloud metadata addresses were refused.
