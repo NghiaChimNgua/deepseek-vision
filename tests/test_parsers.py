@@ -1653,3 +1653,48 @@ def test_docx_math_structure_gridbefore_ptab_sym_ruby_fnref_and_multirun_sup(tmp
     assert "1,000^12" in full and "1,000^1^2" not in full
     assert " | 3 | 4" in full
     assert any("symbol" in w.lower() for w in warnings)
+
+
+def test_xlsx_literal_17_digit_int_and_docx_linear_time_superscripts(tmp_path):
+    import time
+    import zipfile
+
+    import docx
+    import openpyxl
+
+    # Literal <v>12345678901234567</v> in XLSX XML preserves every digit verbatim
+    p_raw = tmp_path / "raw_int.xlsx"
+    wb = openpyxl.Workbook()
+    wb.active["A1"] = 1
+    wb.save(p_raw)
+    p_big = tmp_path / "big_int.xlsx"
+    with zipfile.ZipFile(p_raw) as zin, zipfile.ZipFile(p_big, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+        for item in zin.infolist():
+            data = zin.read(item.filename)
+            if item.filename == "xl/worksheets/sheet1.xml":
+                data = data.replace(b"<v>1</v>", b"<v>12345678901234567</v>")
+            zout.writestr(item, data)
+    parts, _ = parse(p_big, "xlsx")
+    assert_valid_parts(parts)
+    assert parts[0].text == "12345678901234567"
+
+    # Linear time on 20,000 superscript runs in one DOCX paragraph
+    p_doc = tmp_path / "many_sup.docx"
+    d = docx.Document()
+    d.save(p_doc)
+    w_ns = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+    sup_runs = (
+        '<w:r><w:t>1</w:t></w:r>'
+        '<w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>2</w:t></w:r>'
+    ) * 20_000
+    doc_xml = f'<w:document xmlns:w="{w_ns}"><w:body><w:p>{sup_runs}</w:p></w:body></w:document>'.encode()
+    p_many = tmp_path / "many_sup2.docx"
+    with zipfile.ZipFile(p_doc) as zin, zipfile.ZipFile(p_many, "w", compression=zipfile.ZIP_STORED) as zout:
+        for item in zin.infolist():
+            zout.writestr(item.filename, doc_xml if item.filename == "word/document.xml" else zin.read(item.filename))
+    t0 = time.process_time()
+    parts, _ = parse(p_many, "docx")
+    elapsed = time.process_time() - t0
+    assert_valid_parts(parts)
+    assert elapsed < 2.0
+    assert parts[0].text.startswith("1^21^2")
