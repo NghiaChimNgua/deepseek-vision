@@ -216,9 +216,13 @@ Files over a limit are refused with an error, not truncated. The exceptions say 
 - Not read, with a warning: comments in Word files and workbooks, charts in workbooks, SmartArt, symbols from a symbol font, hidden Word text, HTML elements hidden with `display:none`, and automatic list and clause numbers in Word files. Hidden sheets and slides and struck-through text are read, also with a warning.
 - Other parts of Word equations, such as roots and matrices, are only separated by spaces, so their structure is lost.
 - A table row deleted with tracked changes in Word can still be read as text; accept or reject the changes first.
+- Style sheets are not read, so text that a page hides with a CSS class counts as text. A number split over custom elements or inline boxes (`1,` and `250`) is read as two parts, so a quote of one part can be `verified`.
+- A workbook with text in a number cell, or a broken reference to its text table, is refused as corrupt.
 - The delimiter of a CSV file is guessed. A comma file without a header whose only column holds decimal commas (`1,5`) is read as two columns.
 - Not supported: old Office files (`.doc`, `.xls`, `.ppt`), files with macros, password-protected files, archives, e-mail, and pages behind a login.
 - Crawling: no company proxy. A link to a document that redirects to another host needs that host in `allowed_domains`. Failed pages count towards `max_pages`. `<meta>` refresh is followed only with `render_js`. `Crawl-delay` in `robots.txt` is ignored. Crawl4AI drops `ref` and `utm_*` parameters, and parameters without a value, from links.
+- With `render_js`, embedded frames and what a page loads are checked by the network filter only, not against `allowed_domains` or `robots.txt`.
+- Several crawl calls sent at once that together keep more than 500 MB can remove each other's downloads. You then get `Unknown or expired source ID`, never another file.
 - A file whose name or MIME type contradicts its content is refused.
 - A verified quote proves that the words are on the page. It does not prove that DeepSeek understood them, found everything, or kept a governing "not" or "except" just outside the quote. Text that is invisible on the page also counts.
 - Field names and descriptions come from DeepSeek unchecked.
