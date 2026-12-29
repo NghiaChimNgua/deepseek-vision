@@ -1,6 +1,21 @@
 # deepseek-vision
 
-A small MCP server (stdio) that lets an AI host pull evidence out of PDFs cheaply. DeepSeek reads the text layer; the server then checks every quote and recalculates every total locally. The host can view scanned pages as images.
+An MCP server (stdio) that lets an AI host find, read and check documents cheaply. Give it a file, a folder or a URL. It finds the documents, turns each into numbered parts of text, and remembers where every piece came from. DeepSeek can then extract the facts; the server checks every quote and recalculates every total locally.
+
+```text
+path | folder | URL ─► find and identify ─► numbered parts of text ─► DeepSeek ─► quotes and totals checked locally
+                       (URL: Crawl4AI)      (PDF pages, slides, sheets, ...)       (page, cell, paragraph, source)
+```
+
+| Format | One "page" is | Locations of a quote |
+|---|---|---|
+| PDF | a page | page and character offsets |
+| DOCX | a run of paragraphs | paragraph, table cell, header, footnote |
+| XLSX | a worksheet, or a part of a long one | cell, with its formula and number format |
+| PPTX | a slide | shape, table cell, notes |
+| HTML, web page | a run of blocks | heading and element |
+| CSV, TSV | a run of rows | row and column |
+| Markdown, TXT | a run of lines | line |
 
 ## Install
 
@@ -9,16 +24,24 @@ Requires Python 3.11+ and [uv](https://docs.astral.sh/uv/).
 ```sh
 git clone https://github.com/NghiaChimNgua/deepseek-vision.git
 cd deepseek-vision
-uv sync
+uv sync                # local files
+uv sync --extra web    # local files and URLs (about 600 MB)
+```
+
+Only pages that need JavaScript also need a browser:
+
+```sh
+uv run playwright install chromium
 ```
 
 ## Configure
 
 | Environment variable | Needed for | Meaning |
 |---|---|---|
-| `DEEPSEEK_VISION_ROOT` | all tools | Only PDFs inside this folder can be opened |
+| `DEEPSEEK_VISION_ROOT` | local files | Only files inside this folder can be opened |
 | `DEEPSEEK_API_KEY` | `extract_document` | Your DeepSeek API key |
 | `DEEPSEEK_MODEL` | `extract_document` | A model name from [DeepSeek's model list](https://api-docs.deepseek.com/quick_start/pricing). There is no default |
+| `DEEPSEEK_VISION_PRIVATE_HOSTS` | optional | Private addresses that may be crawled, as exact `host:port` pairs, such as `127.0.0.1:8080`. Empty by default |
 
 **Claude Code**
 
@@ -52,11 +75,43 @@ If the host cannot find `uv`, use its full path. A long extraction can take up t
 
 ## Tools
 
-Paths are absolute or relative to the root. Pages start at 1 and are written like `"1-3,7"`; omit `pages` for all of them.
+`path` is a file path (absolute or relative to the root), an `http(s)` URL, or a source ID from `discover_sources`. Pages start at 1 and are written like `"1-3,7"`; omit `pages` for all of them. A URL is fetched again on every call, so use its source ID to work with one copy.
+
+### `discover_sources(source, max_depth=0, max_pages=10, ...)`
+
+Lists the documents of a website or folder and gives each an ID. It does not use DeepSeek.
+
+```json
+{"source": "https://example.com/reports/", "max_depth": 1, "download_documents": true, "formats": ["html", "pdf"]}
+```
+
+```json
+{
+  "schema_version": 1,
+  "sources": [
+    {"id": "src_5f0c2ab91d3e", "type": "web_page", "format": "html", "origin": "https://example.com/reports/", "status": "ready", "depth": 0, "...": "..."},
+    {"id": "src_a81be07c4f22", "type": "web_document", "format": "pdf", "origin": "https://example.com/reports/2026.pdf",
+     "parent_id": "src_5f0c2ab91d3e", "size": 48213, "sha256": "...", "retrieved_at": "2026-12-30T01:12:09+00:00", "status": "ready", "depth": 1}
+  ],
+  "summary": {"total": 2, "ready": 2, "discovered": 0, "failed": 0, "formats": {"html": 1, "pdf": 1}},
+  "warnings": []
+}
+```
+
+- `status`: `ready` (the ID can be used), `discovered` (a linked document that was not fetched) or `failed` (see `error`).
+- `max_depth` 0 to 5: how many links or subfolders deep. The default 0 reads one page, or one folder without subfolders.
+- `max_pages` 1 to 100: web pages, and as many linked documents; or files.
+- `include`, `exclude`: patterns for URLs or relative file paths, such as `["*/reports/*"]`.
+- `formats`: any of `pdf`, `docx`, `xlsx`, `pptx`, `html`, `csv`, `md`, `txt`.
+- For websites only: `allowed_domains` (default: the host of the URL), `download_documents`, `render_js` (run JavaScript in a browser), and `timeout` (1 to 300 seconds, default 60; what is finished by then is returned).
+
+### `read_source(path, pages=None)`
+
+Returns the text itself, up to 50,000 characters per call, without DeepSeek and without cost. `next_pages` says how to continue. The text is enclosed in an `untrusted-document-…` block, because a document can contain instructions meant for your AI host.
 
 ### `extract_document(path, mode="general", pages=None)`
 
-Modes: `finance`, `contract`, `trade_docs`, `general`. This is the only tool that calls DeepSeek.
+Extracts fields, calculations and discrepancies. Modes: `finance`, `contract`, `trade_docs`, `general`. This is the only tool that calls DeepSeek.
 
 ```json
 {"path": "invoice.pdf", "mode": "finance", "pages": "1-2"}
@@ -65,6 +120,7 @@ Modes: `finance`, `contract`, `trade_docs`, `general`. This is the only tool tha
 ```json
 {
   "document": "invoice.pdf", "mode": "finance", "page_count": 2,
+  "source": {"id": "src_0b7d...", "type": "local_file", "format": "pdf", "origin": "invoice.pdf", "sha256": "..."},
   "pages": [1, 2], "pages_without_text": [2],
   "fields": [{"name": "total", "value": "$1,350.50", "page": 1, "quote": "Total due $1,350.50",
               "quote_status": "verified", "value_in_quote": true}],
@@ -77,6 +133,7 @@ Modes: `finance`, `contract`, `trade_docs`, `general`. This is the only tool tha
 }
 ```
 
+- For formats other than PDF, `parts` names each numbered part, and each verified quote has `locations`, such as `{"page": 1, "location": "B4", "formula": "=SUM(B2:B3)"}`. A value that is printed in several places lists up to 20 of them.
 - `quote_status`: `verified`, `wrong_page` (see `found_on_pages`), `not_found` or `no_text`. Rely only on `verified` items.
 - `value_in_quote`: `false` means the value is not written literally in its quote, so check it. This includes a currency sign that the model added (`$ 24,972` from `24,972`), but the warning does not count a value if that is the only difference.
 - Values are as printed, not converted. In `finance` mode, DeepSeek is asked to report each stated unit, such as "in millions", in its own field; apply it to the amounts yourself.
@@ -85,11 +142,11 @@ Modes: `finance`, `contract`, `trade_docs`, `general`. This is the only tool tha
 
 ### `render_contact_sheet(path, pages=None)`
 
-Returns one PNG with up to 20 labelled page thumbnails. Example: `{"path": "scan.pdf", "pages": "1-12"}`.
+PDFs only. Returns one PNG with up to 20 labelled page thumbnails. Example: `{"path": "scan.pdf", "pages": "1-12"}`.
 
 ### `render_page_zoom(path, page, dpi=200)`
 
-Returns one page as a PNG, at 72 to 400 dpi. Example: `{"path": "scan.pdf", "page": 3, "dpi": 300}`.
+PDFs only. Returns one page as a PNG, at 72 to 400 dpi. Example: `{"path": "scan.pdf", "page": 3, "dpi": 300}`.
 
 ### `verify_quotes(path, quotes)`
 
@@ -99,23 +156,59 @@ Returns one page as a PNG, at 72 to 400 dpi. Example: `{"path": "scan.pdf", "pag
 
 ```json
 {
-  "document": "invoice.pdf", "page_count": 2, "pages_without_text": [2],
+  "document": "invoice.pdf", "source": {"...": "..."}, "page_count": 2, "pages_without_text": [2], "warnings": [],
   "results": [{"quote": "Total due $1,350.50", "status": "verified", "claimed_page": 1,
                "match_count": 1, "matches": [{"page": 1, "start": 45, "end": 64}]}]
 }
 ```
 
+## Examples
+
+- **Website with reports:** `discover_sources` with `max_depth: 1` and `download_documents: true`, then `extract_document` on the ID of each PDF, then `verify_quotes` on what you want to cite.
+- **Workbook:** `extract_document` with `{"path": "q1.xlsx", "mode": "finance"}`. Each amount comes with its cell, and totals are recalculated.
+- **Folder:** `discover_sources` with `{"source": ".", "max_depth": 2}`, then `read_source` on the interesting IDs.
+
 ## Privacy
 
-`extract_document` sends the text of the selected pages to DeepSeek. Do not use it on documents you may not share with them. The other tools run locally, but their results go to your AI host. The server does not log keys or document text. It keeps the text of recently checked pages in memory until it exits.
+`extract_document` sends the text of the selected pages to DeepSeek, an external API. Do not use it on documents you may not share with them. The other tools do not use DeepSeek, but their results go to your AI host, and a URL is of course requested from its website. The server does not log keys or document text. It keeps the text of recently checked pages in memory until it exits. Downloads are kept in a private temporary folder and removed when the server exits; a killed or crashed server can leave the folder behind.
+
+## Web security
+
+Web pages are untrusted. Crawling runs in a separate process that does not get your API key or other environment variables, and every request, including redirects and what a page loads in the browser, goes through one filter:
+
+- Only `http` and `https`, on ports 80, 443, 8080 and 8443, and only to public addresses. Localhost, private networks and names that resolve to them are refused. The filter connects to the address it checked, so a name cannot change in between. `DEEPSEEK_VISION_PRIVATE_HOSTS` makes exceptions.
+- No logins, cookies or URLs with a password. The user agent is `deepseek-vision/0.2`, and `robots.txt` is respected. There is no attempt to get past bot protection.
+- The browser runs only for `render_js`, always with its sandbox; if the sandbox cannot start, you get an error.
+- Links to other hosts are not followed unless you name them in `allowed_domains`.
+
+These controls are tested against local fixtures. They do not protect against an unknown security hole in Chromium, Crawl4AI or a parser library, and no filter can stop text in a page from trying to give your AI host instructions.
+
+## Limits
+
+| What | Limit |
+|---|---|
+| One crawl | depth 5, 100 pages and 100 documents, 300 s, 200 MB of downloads, 2 GB of memory with the browser, 3 pages at once; one crawl at a time |
+| One download | 50 MB; an HTML page 10 MB |
+| Downloads kept | 500 MB; then the oldest are removed |
+| Folder search | depth 5, 100 files listed, 10,000 entries looked at |
+| File hash (`sha256`) | files up to 200 MB; larger ones have no hash |
+| Reading a file | 20 s and 1 GB of memory, in a separate process; one file at a time |
+| Text | 200,000 characters per page or part, 20 million per document |
+| Other formats than PDF | 50 MB per file, 500,000 cells or paragraphs per call; Office files 5,000 members and 300 MB unpacked; 200,000 cells per worksheet; 500 slides |
+| `read_source` | 50,000 characters per call |
+| `extract_document` | 200,000 characters per request |
+
+Files over a limit are refused with an error, not truncated. The exceptions say so in `warnings`: a crawl returns what it finished, and `read_source` shortens a single page of more than 50,000 characters.
 
 ## Limitations
 
-- No OCR. Scanned pages have no text to extract or verify; use the render tools.
+- No OCR. Scanned PDF pages have no text to extract or verify; use the render tools. Images in other formats are not read; a warning gives their number.
+- Not supported: old Office files (`.doc`, `.xls`, `.ppt`), files with macros, password-protected files, archives, e-mail, and pages behind a login.
+- A file whose name or MIME type contradicts its content is refused.
 - A verified quote proves that the words are on the page. It does not prove that DeepSeek understood them, found everything, or kept a governing "not" or "except" just outside the quote. Text that is invisible on the page also counts.
 - Field names and descriptions come from DeepSeek unchecked.
-- Each call reads one PDF. To compare related documents, such as an invoice and its packing list, merge them into one PDF first.
-- A quote cannot cross a page break. `verify_quotes` accepts at most 200 quotes per call and 2,000 characters per quote, and returns at most 20 matches per quote (with `match_count` giving the total).
+- Each call reads one document. To compare related documents, such as an invoice and its packing list, extract each one, or merge them into one PDF first.
+- A quote cannot cross a page break, or the end of a numbered part. `verify_quotes` accepts at most 200 quotes per call and 2,000 characters per quote, and returns at most 20 matches per quote (with `match_count` giving the total).
 - Two-column pages can be read in mixed order, which breaks quotes that span lines. Check them with `render_page_zoom`.
 - A quote that leaves out a leading or trailing minus sign or accounting brackets of its amount is usually `not_found` (quote `($500.00)`, not `$500.00`). Deliberate exceptions are bracketed rates (`(8%)`), plain counts before a lowercase word (`thirty (30) days`), ranges (`10 - 100`), and list bullets (`- 500 units`).
 - Each PDF is read and rendered in a separate process that is stopped with an error after 20 seconds or 1 GB of memory. On Windows, only the time limit applies. Calls wait for each other, so parallel calls on slow files take longer. The limits do not protect against an unknown security hole in PDFium.
@@ -135,7 +228,9 @@ Returns one page as a PNG, at 72 to 400 dpi. Example: `{"path": "scan.pdf", "pag
 ## Tests
 
 ```sh
+uv sync --all-extras
+uv run playwright install chromium
 uv run pytest
 ```
 
-The automated tests use mocked responses, block network access and never call the DeepSeek API. Separately, all four modes were tried by hand against the live API (`deepseek-flash`, December 2026) with a few short synthetic PDFs. One public document each was also tried in `finance` (Apple financial statements), `contract` (UN general conditions, 4 pages) and `general` (a Federal Reserve statement) mode, and every extracted value was correct; `trade_docs` was tried only with synthetic PDFs. The finance instructions about stated units and about periods in names both worked in a live request on the Apple statements.
+The automated tests use mocked responses and websites on `127.0.0.1`; they never use the public internet and never call the DeepSeek API. Separately, all four modes were tried by hand against the live API (`deepseek-flash`, December 2026) with a few short synthetic PDFs. One public document each was also tried in `finance` (Apple financial statements), `contract` (UN general conditions, 4 pages) and `general` (a Federal Reserve statement) mode, and every extracted value was correct; `trade_docs` was tried only with synthetic PDFs. The finance instructions about stated units and about periods in names both worked in a live request on the Apple statements.
