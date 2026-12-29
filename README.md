@@ -78,7 +78,8 @@ Modes: `finance`, `contract`, `trade_docs`, `general`. This is the only tool tha
 ```
 
 - `quote_status`: `verified`, `wrong_page` (see `found_on_pages`), `not_found` or `no_text`. Rely only on `verified` items.
-- `value_in_quote`: `false` means the value is not written literally in its quote, so check it.
+- `value_in_quote`: `false` means the value is not written literally in its quote, so check it. This includes a currency sign that the model added (`$ 24,972` from `24,972`), but the warning does not count a value if that is the only difference.
+- Values are as printed, not converted. In `finance` mode, DeepSeek is asked to report each stated unit, such as "in millions", in its own field; apply it to the amounts yourself.
 - Calculation `status`: `match`, `mismatch`, or `unverifiable` when a number is missing from its verified quote or its format is ambiguous.
 - Discrepancy `source`: `computed` was found by local arithmetic; `model` is DeepSeek's suggestion.
 
@@ -136,4 +137,4 @@ Returns one page as a PNG, at 72 to 400 dpi. Example: `{"path": "scan.pdf", "pag
 uv run pytest
 ```
 
-The automated tests use mocked responses, block network access and never call the DeepSeek API. Separately, all four modes were tried by hand against the live API (`deepseek-flash`, December 2026) with a few short synthetic PDFs, not with real-world documents.
+The automated tests use mocked responses, block network access and never call the DeepSeek API. Separately, all four modes were tried by hand against the live API (`deepseek-flash`, December 2026) with a few short synthetic PDFs, not with real-world documents. The finance instruction about stated units was added later and has not been tried live.
