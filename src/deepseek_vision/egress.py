@@ -16,6 +16,7 @@ from collections.abc import Awaitable, Callable
 PORTS = frozenset({80, 443, 8080, 8443})
 MAX_HEAD_BYTES = 65_536
 CONNECT_SECONDS = 10
+CLOSE_SECONDS = 30
 
 _NAT64 = ipaddress.ip_network("64:ff9b::/96")
 _GLOBAL_UNICAST = ipaddress.ip_network("2000::/3")
@@ -180,14 +181,12 @@ class EgressProxy:
         except Refused:
             _refuse(writer, b"403 Forbidden")
         except (OSError, asyncio.IncompleteReadError):
-            if started:
-                writer.transport.abort()
-            else:
+            if not started:
                 _refuse(writer, b"502 Bad Gateway")
         finally:
-            writer.close()
             if upstream is not None:
                 upstream[1].close()
+            await _hang_up(reader, writer)
 
     async def _answer(self, method: bytes, upstream: asyncio.StreamReader, writer: asyncio.StreamWriter) -> bool:
         """Pass on the head of the answer, marked as the last on this connection.
@@ -223,7 +222,6 @@ class EgressProxy:
     async def _forward(self, data: bytes, writer: asyncio.StreamWriter) -> None:
         self.transferred += len(data)
         if self.exhausted:
-            writer.transport.abort()
             raise ConnectionAbortedError
         writer.write(data)
         await writer.drain()
@@ -266,6 +264,21 @@ def _parse_request(head: bytes) -> tuple[bytes, str, bytes, list[bytes], int]:
 def _refuse(writer: asyncio.StreamWriter, status: bytes) -> None:
     if not writer.is_closing():
         writer.write(b"HTTP/1.1 " + status + b"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+
+
+async def _hang_up(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    """Send the end of the stream and let the client close first.
+
+    Closing with unread data makes the system send a TCP reset instead. macOS drops a reset that arrives while the
+    receive window of the client is full, and the client then waits forever.
+    """
+    try:
+        writer.write_eof()
+        await asyncio.wait_for(_discard(reader), CLOSE_SECONDS)
+    except (OSError, RuntimeError):  # it is gone already, or does not react
+        pass
+    finally:
+        writer.close()
 
 
 async def _discard(reader: asyncio.StreamReader) -> None:

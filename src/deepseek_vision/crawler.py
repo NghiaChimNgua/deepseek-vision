@@ -109,8 +109,8 @@ async def crawl(
         raise CrawlError(f"Unknown format {sorted(unknown)[0]!r}. Use some of: {', '.join(DOCUMENT_FORMATS)}.")
     if find_spec("crawl4ai") is None:
         raise CrawlError(
-            "Reading web addresses needs the optional 'web' extra. Install it with: pip install 'deepseek-vision[web]' "
-            "(and for render_js: playwright install chromium)."
+            "Reading web addresses needs the optional 'web' extra. Install it with: uv sync --extra web "
+            "(and for render_js: uv run playwright install chromium)."
         )
     while not _LOCK.acquire(blocking=False):
         await asyncio.sleep(0.05)

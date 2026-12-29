@@ -16,6 +16,7 @@ import sys
 import tempfile
 import threading
 import time
+from collections.abc import Awaitable, Callable
 from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.parse import unquote, urlsplit
@@ -25,7 +26,6 @@ import psutil
 from crawl4ai import AsyncWebCrawler, BrowserConfig, CacheMode, CrawlerRunConfig
 from crawl4ai.async_configs import HTTPCrawlerConfig, ProxyConfig
 from crawl4ai.async_crawler_strategy import (
-    AsyncCrawlerStrategy,
     AsyncHTTPCrawlerStrategy,
     AsyncPlaywrightCrawlerStrategy,
 )
@@ -62,9 +62,8 @@ _OTHER_FILE_RE = re.compile(
     re.IGNORECASE,
 )
 _BROWSER_ARGUMENTS = [
-    # WebRTC and QUIC use UDP, which would go past the proxy. The first spelling is the one of current versions.
+    # WebRTC and QUIC use UDP, which would go past the proxy.
     "--webrtc-ip-handling-policy=disable_non_proxied_udp",
-    "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
     "--disable-quic",
     # Nothing but the proxy itself is ever looked up by the browser.
     "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1",
@@ -239,11 +238,11 @@ class Crawl:
         if self.proxy.exhausted or self.retrieved > limits.MAX_CRAWL_BYTES:
             raise _Failure("The crawl reached its download limit.")
 
-    async def page(self, strategy: AsyncCrawlerStrategy, url: str, config: CrawlerRunConfig) -> Any:
-        """Retrieve a page with a Crawl4AI strategy, save it and list it."""
+    async def page(self, retrieve: Callable[..., Awaitable[Any]], url: str, config: CrawlerRunConfig) -> Any:
+        """Retrieve a page with ``crawl`` of a Crawl4AI strategy, save it and list it."""
         try:
             try:
-                response = await asyncio.wait_for(strategy.crawl(url, config=config), PAGE_SECONDS + 5)
+                response = await asyncio.wait_for(retrieve(url, config=config), PAGE_SECONDS + 5)
                 final_url = response.redirected_url or url
                 key = normalize_url_for_deep_crawl(final_url, final_url)
                 if key in self.saved_pages:
@@ -376,26 +375,11 @@ class Crawl:
             verbose=False,
         )
         browser_config = BrowserConfig(user_agent=limits.USER_AGENT, verbose=False)
-        async with AsyncWebCrawler(Recorder(self, pages), browser_config, base_directory=folder) as web:
+        retrieve = pages.crawl
+        pages.crawl = lambda url, config: self.page(retrieve, url, config)
+        async with AsyncWebCrawler(pages, browser_config, base_directory=folder) as web:
             await web.arun(self.start, config=config)
         await self.fetch_documents()
-
-
-class Recorder(AsyncCrawlerStrategy):
-    """Hands each page a Crawl4AI strategy retrieves to ``Crawl.page``."""
-
-    def __init__(self, crawl: Crawl, strategy: AsyncCrawlerStrategy) -> None:
-        self.job, self.strategy = crawl, strategy
-
-    async def __aenter__(self) -> "Recorder":
-        await self.strategy.__aenter__()
-        return self
-
-    async def __aexit__(self, *error: object) -> None:
-        await self.strategy.__aexit__(*error)
-
-    async def crawl(self, url: str, config: CrawlerRunConfig, **_: Any) -> Any:
-        return await self.job.page(self.strategy, url, config)
 
 
 class Browser(AsyncPlaywrightCrawlerStrategy):
@@ -597,7 +581,7 @@ async def _main(request: dict[str, Any]) -> dict[str, Any]:
             await crawl.run()
         except Exception as error:
             if request["render_js"] and "Executable doesn't exist" in str(error):
-                return {"error": "render_js needs a browser. Install it with: playwright install chromium"}
+                return {"error": "render_js needs a browser. Install it with: uv run playwright install chromium"}
             if request["render_js"] and not crawl.pages:
                 return {"error": "The browser could not be started with its sandbox. Try without render_js."}
             raise

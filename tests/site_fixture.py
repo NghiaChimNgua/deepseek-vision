@@ -2,6 +2,7 @@
 
 import gzip
 import io
+import signal
 import socket
 import threading
 import time
@@ -25,6 +26,24 @@ def loopback(no_key_and_no_network, monkeypatch):
             return (original if local else blocked)(sock, address)
 
         monkeypatch.setattr(socket.socket, name, call)
+
+
+@pytest.fixture(autouse=True)
+def hard_timeout(request):
+    """Fail a test that hangs. A module sets its own limit with HARD_TIMEOUT."""
+    seconds = request.module.HARD_TIMEOUT
+
+    def stop(*_):
+        pytest.fail(f"The test hung: stopped after {seconds} seconds.")
+
+    if hasattr(signal, "SIGALRM"):
+        previous = signal.signal(signal.SIGALRM, stop)
+        signal.setitimer(signal.ITIMER_REAL, seconds, 1)  # again each second, in case the clean-up hangs too
+        yield
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+    else:
+        yield
 
 
 def make_pdf_bytes(text):
