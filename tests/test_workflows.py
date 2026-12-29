@@ -21,6 +21,7 @@ from typing import Any
 import docx
 import fixtures
 import httpx2
+import office_fixtures
 import openpyxl
 import pytest
 from mcp import Client
@@ -900,14 +901,15 @@ def _build_format_case(fmt: str, root: Path) -> dict[str, Any]:
             "location_hint": None,
         }
     if fmt == "docx":
-        path = make_sample_docx(root / "sample.docx")
+        path = office_fixtures.make_docx_rich(root / "sample.docx")
         return {
             "path": path,
             "filename": "sample.docx",
             "page": 1,
-            "value": "$4,800.00",
-            "quote": "Enterprise Plan | $4,800.00",
-            "expected_in_read": "Meridian Quarterly Memo",
+            "value": "$1,250.00",
+            "quote": f"{office_fixtures.UNICODE_COMBINING} | $1,250.00",
+            "expected_in_read": "INSERTED_CLAUSE",
+            "unexpected_in_read": "DELETED_CLAUSE",
             "location_hint": "table",
         }
     if fmt == "xlsx":
@@ -922,14 +924,14 @@ def _build_format_case(fmt: str, root: Path) -> dict[str, Any]:
             "location_hint": "b5",
         }
     if fmt == "pptx":
-        path = make_sample_pptx(root / "sample.pptx")
+        path = office_fixtures.make_pptx_rich(root / "sample.pptx")
         return {
             "path": path,
             "filename": "sample.pptx",
             "page": 1,
-            "value": "$1,250,000",
-            "quote": "Annual Recurring Revenue reached $1,250,000 in Q1 2026.",
-            "expected_in_read": "exclude pilot discounts",
+            "value": "$9,900.00",
+            "quote": f"{office_fixtures.UNICODE_EMOJI} | $9,900.00",
+            "expected_in_read": "Presenter note: verify Q1 numbers",
             "location_hint": "slide",
         }
     if fmt == "html":
@@ -990,6 +992,8 @@ async def test_format_through_read_extract_and_verify(fmt: str, root: Path, mock
     assert not read_res.is_error, f"{fmt} read_source failed: {text_of(read_res)}"
     read_txt = text_of(read_res)
     assert case["expected_in_read"] in read_txt
+    if case.get("unexpected_in_read"):
+        assert case["unexpected_in_read"] not in read_txt
     assert case["value"] in read_txt
     assert has_untrusted_boundary(read_txt)
 

@@ -794,6 +794,37 @@ async def test_encrypted_ooxml_file_is_refused(env_root: tuple[Path, Path]):
     assert_tool_error(res, "encrypted OOXML .docx")
 
 
+async def test_truncated_and_billion_laughs_ooxml_are_handled_safely(env_root: tuple[Path, Path]):
+    """Truncated Office zips, Billion Laughs XML bombs, and sparse 1M-row XLSX files stay safe."""
+    root, _ = env_root
+    base_docx = office_fixtures.make_docx_rich(root / "base.docx")
+
+    # Truncated DOCX must return a clean DocumentError, never an unhandled Internal error.
+    trunc = office_fixtures.make_truncated_copy(base_docx, root / "trunc.docx", fraction=0.4)
+    res_trunc = await call("read_source", path=trunc.name)
+    assert_tool_error(res_trunc, "truncated .docx")
+
+    # Billion Laughs XML bomb inside DOCX must be refused or never expand.
+    laughs = office_fixtures.inject_xml_in_zip(
+        base_docx, root / "laughs.docx", "word/document.xml", office_fixtures.BILLION_LAUGHS_XML
+    )
+    res_laughs = await call("read_source", path=laughs.name)
+    msg_laughs = text_of(res_laughs)
+    assert "Unknown tool" not in msg_laughs and "Internal error" not in msg_laughs
+    assert "lollollollol" not in msg_laughs
+
+    # Embedded vbaProject.bin inside a .docx must never execute and should either warn or refuse cleanly.
+    vba_docx = office_fixtures.make_macro_zip(base_docx, root / "hidden_macro.docx")
+    res_vba = await call("read_source", path=vba_docx.name)
+    assert "Unknown tool" not in text_of(res_vba) and "Internal error" not in text_of(res_vba)
+
+    # Sparse XLSX claiming A1:XFD1048576 with only 3 populated rows parses quickly without OOM.
+    sparse = office_fixtures.make_xlsx_sparse_million_rows(root / "sparse.xlsx")
+    res_sparse = await call("read_source", path=sparse.name)
+    assert not res_sparse.is_error, text_of(res_sparse)
+    assert "RowLast" in text_of(res_sparse)
+
+
 async def test_xxe_external_entities_are_never_resolved(env_root: tuple[Path, Path]):
     """External XML entities in HTML or DOCX XML never read local files."""
     root, outside = env_root
