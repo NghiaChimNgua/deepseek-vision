@@ -7,13 +7,13 @@ from bisect import bisect_left
 from decimal import Context, Decimal, localcontext
 from itertools import islice
 from math import prod
-from typing import Annotated, Any, Literal, NamedTuple
+from typing import Any, Literal, NamedTuple
 
 import httpx2
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from .deepseek import DeepSeekError, complete_json
-from .documents import Document, locate
+from .documents import Document, locate, part_labels, verify
 from .pdf import DocumentError, extract_pages, resolve_document
 from .quotes import CURRENCY_CODES, verify_quote
 from .sources import open_document
@@ -22,7 +22,7 @@ Mode = Literal["finance", "contract", "trade_docs", "general"]
 
 MAX_INPUT_CHARS = 200_000
 # Every place that a repeated value is printed is listed, up to this number.
-MAX_LOCATIONS = 20
+MAX_LOCATIONS = 10
 
 MODE_FOCUS: dict[str, str] = {
     "finance": "Focus on parties, dates, currencies, line items, subtotals, taxes, totals and balances. "
@@ -74,10 +74,9 @@ When deductions are already printed as negatives, use "sum", not "difference".
 _PARTS_NOTE = ' A "page" here is one numbered part of the document, such as a worksheet, a slide or a run of paragraphs.'
 
 # Page text could close its own block and open a false one, so its "<" is shown as "‹" there. Quotes are changed back.
-_TAG = re.compile(r"<(?=\W{0,9}page)", re.IGNORECASE)
-_SHOWN_TAG = re.compile(r"‹(?=\W{0,9}page)", re.IGNORECASE)
-
-_PageText = Annotated[str, AfterValidator(lambda text: _SHOWN_TAG.sub("<", text))]
+# Without "<" in the gap, because a long row of "<" would take quadratic time.
+_TAG = re.compile(r"<(?=[^\w<]*page)", re.IGNORECASE)
+_SHOWN_TAG = re.compile(r"‹(?=[^\w‹]*page)", re.IGNORECASE)
 
 
 class _Model(BaseModel):
@@ -87,11 +86,11 @@ class _Model(BaseModel):
 
 class _Evidence(_Model):
     page: int
-    quote: _PageText
+    quote: str
 
 
 class _Value(_Evidence):
-    value: _PageText
+    value: str
 
 
 class _Field(_Value):
@@ -141,7 +140,7 @@ async def extract_document(
         "usage": None,
     }
     if source.format != "pdf":
-        result["parts"] = {str(page): part.label for page, part in document.parts.items()}
+        result["parts"] = part_labels(document, [])
         if missing:
             result["warnings"].append("Some parts of the document hold no text (see pages_without_text).")
     elif missing:
@@ -163,7 +162,11 @@ async def extract_document(
     result["model"], result["usage"] = completion.model, completion.usage
     items, dropped = _normalize(completion.content)
     result["warnings"] += dropped
-    await asyncio.to_thread(_check, items, texts, result, None if source.format == "pdf" else document)
+    if source.format == "pdf":
+        await asyncio.to_thread(_check, items, texts, result, None)
+    else:
+        cited = await asyncio.to_thread(_check, items, texts, result, document)
+        result["parts"] = part_labels(document, cited)
     return result
 
 
@@ -193,13 +196,23 @@ def _normalize(content: Any) -> tuple[dict[str, list], list[str]]:
     return items, warnings
 
 
-def _check(items: dict[str, list], texts: dict[int, str], result: dict[str, Any], located: Document | None) -> None:
+def _check(items: dict[str, list], texts: dict[int, str], result: dict[str, Any], located: Document | None) -> set[int]:
+    """Fill in ``result`` and return the pages that it cites."""
     statuses: list[str] = []
+    cited_pages: set[int] = set()
     numbers: dict[int, tuple[list, list[int]]] = {}  # page: its find_numbers result, and the start of each
 
     def cite(evidence: _Evidence) -> tuple[dict[str, Any], list[dict]]:
         """The item as output, and where its verified quote is on the claimed page."""
-        check = verify_quote(evidence.quote, texts, evidence.page)
+        written, original = evidence.quote, _SHOWN_TAG.sub("<", evidence.quote)
+        check = verify(original, texts, evidence.page, located)
+        if check["status"] != "verified" and written != original:
+            check = verify(written, texts, evidence.page, located)  # the document itself may print "‹page"
+        if check["status"] != "verified" or check["quote"] == original:
+            evidence.quote = original
+            if isinstance(evidence, _Value):
+                evidence.value = _SHOWN_TAG.sub("<", evidence.value)
+        cited_pages.add(evidence.page)
         statuses.append(check["status"])
         output = evidence.model_dump() | {"quote_status": check["status"]}
         if check["status"] == "wrong_page":
@@ -306,6 +319,7 @@ def _check(items: dict[str, list], texts: dict[int, str], result: dict[str, Any]
             f"{not_in_quote} of {len(result['fields'])} field values are not written literally in their quote. "
             "Check them against the quote (see value_in_quote); reformatted dates or numbers also trigger this."
         )
+    return cited_pages
 
 
 # --- numbers ----------------------------------------------------------------

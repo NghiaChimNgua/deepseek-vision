@@ -139,7 +139,7 @@ Extracts fields, calculations and discrepancies. Modes: `finance`, `contract`, `
 }
 ```
 
-- For formats other than PDF, `parts` names each numbered part, and each verified quote has `locations`, such as `{"page": 1, "location": "B4", "formula": "=SUM(B2:B3)"}`. A value that is printed in several places lists up to 20 of them.
+- For formats other than PDF, `parts` names the numbered parts (above 100 parts, only the cited ones), and each verified quote has `locations`, such as `{"page": 1, "location": "B4", "formula": "=SUM(B2:B3)"}`. A value that is printed in several places lists up to 10 of them.
 - `quote_status`: `verified`, `wrong_page` (see `found_on_pages`), `not_found` or `no_text`. Rely only on `verified` items.
 - `value_in_quote`: `false` means the value is not written literally in its quote, so check it. This includes a currency sign that the model added (`$ 24,972` from `24,972`), but the warning does not count a value if that is the only difference.
 - Values are as printed, not converted. In `finance` mode, DeepSeek is asked to report each stated unit, such as "in millions", in its own field; apply it to the amounts yourself.
@@ -204,6 +204,7 @@ These controls are tested against local fixtures. They do not protect against an
 | Text | 200,000 characters per page or part, 20 million per document |
 | Other formats than PDF | 50 MB per file, 500,000 cells or paragraphs per call; Office files 5,000 members and 300 MB unpacked; 200,000 cells per worksheet; 500 slides |
 | `read_source` | 50,000 characters per call |
+| Names, locations, formulas in results | 200 characters; longer ones end with `…`. At most 20 warnings from a document |
 | `extract_document` | 200,000 characters per request |
 
 Files over a limit are refused with an error, not truncated. The exceptions say so in `warnings`: a crawl returns what it finished, and `read_source` shortens a single page of more than 50,000 characters.
