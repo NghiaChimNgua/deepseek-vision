@@ -1532,7 +1532,10 @@ def _parse_pptx(path: Path) -> tuple[list[PartTuple], list[str]]:
                     continue
 
                 if shape.has_text_frame:
-                    paras = [p.text.replace("\r\n", "\n").replace("\r", "\n").strip() for p in shape.text_frame.paragraphs]
+                    paras = [
+                        p.text.replace("\r\n", "\n").replace("\r", "\n").strip()
+                        for p in shape.text_frame.paragraphs
+                    ]
                     paras = [p for p in paras if p]
                     if not paras:
                         continue
