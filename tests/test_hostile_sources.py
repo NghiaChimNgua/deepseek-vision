@@ -8,12 +8,9 @@ and link fanout, mislabelled/macro/XXE/oversized/bomb files, and API-key isolati
 from __future__ import annotations
 
 import asyncio
-import gzip
 import http.server
-import io
 import json
 import os
-import re
 import subprocess
 import threading
 import zipfile
@@ -27,6 +24,7 @@ import httpx2
 import office_fixtures
 import openpyxl
 import pytest
+import site_fixture
 from mcp import Client
 
 from deepseek_vision import deepseek, server
@@ -604,28 +602,24 @@ async def test_redirect_leaving_allowed_scope_does_not_keep_content(
     env_root: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
 ):
     """A crawled page that redirects outside allowed_domains is reported and its content is not kept."""
-    with static_routes(
-        {"/outside": (200, "text/html; charset=utf-8", b"<html><body>OUT_OF_SCOPE_CONTENT_551</body></html>", {})}
-    ) as other:
-        with static_routes(
-            {
-                "/": (
-                    200,
-                    "text/html; charset=utf-8",
-                    b'<html><body><h1>Home</h1><a href="/bounce">Bounce</a></body></html>',
-                    {},
-                ),
-                "/bounce": (302, "text/plain", b"", {"Location": other.url("/outside")}),
-            }
-        ) as site:
-            # Allow both ports in the egress proxy so the scope check itself (not SSRF) is exercised.
-            monkeypatch.setenv("DEEPSEEK_VISION_PRIVATE_HOSTS", f"{site.host_port},{other.host_port}")
+    with site_fixture.Site() as other, site_fixture.Site() as site:
+        other.robots = b"User-agent: *\nAllow: /\n"
+        other.pages = {"/outside": site_fixture.html("<p>OUT_OF_SCOPE_CONTENT_551</p>")}
+        site.robots = b"User-agent: *\nAllow: /\n"
+        site.pages = {
+            "/": site_fixture.html('<h1>Home</h1><a href="/bounce">Bounce</a>'),
+            "/bounce": (302, {"Location": f"http://localhost:{other.port}/outside"}, b""),
+        }
+        # Allow both hosts in the egress proxy so the scope check itself (not SSRF) is exercised.
+        monkeypatch.setenv("DEEPSEEK_VISION_PRIVATE_HOSTS", f"{site.host},localhost:{other.port}")
+        for render_js in (False, True):
             disc = await call(
                 "discover_sources",
-                source=site.url("/"),
+                source=f"{site.url}/",
                 max_depth=1,
                 max_pages=5,
-                allowed_domains=[site.host_port],
+                allowed_domains=["127.0.0.1"],
+                render_js=render_js,
             )
             assert not disc.is_error, text_of(disc)
             inv = structured_of(disc)
@@ -633,6 +627,37 @@ async def test_redirect_leaving_allowed_scope_does_not_keep_content(
             for src in ready:
                 read_res = await call("read_source", path=src["id"])
                 assert "OUT_OF_SCOPE_CONTENT_551" not in text_of(read_res)
+            failed = [s for s in inv["sources"] if s["status"] == "failed"]
+            assert any("/bounce" in s["origin"] for s in failed), inv
+
+
+async def test_robots_txt_and_content_disposition_traversal_are_enforced(
+    env_root: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+):
+    """site_fixture.Site robots.txt rules (incl. redirect to disallowed) and hostile Content-Disposition stay safe."""
+    with site_fixture.Site() as site:
+        monkeypatch.setenv("DEEPSEEK_VISION_PRIVATE_HOSTS", site.host)
+
+        # Robots-disallowed paths and redirects to disallowed paths must not be kept.
+        for blocked in ("/secret/x", "/only-us", "/to-secret"):
+            res = await call("read_source", path=f"{site.url}{blocked}")
+            assert_tool_error(res, f"robots-disallowed {blocked}")
+
+        # Hostile Content-Disposition: attachment; filename="../../Q1 report.pdf" must stay inside private store.
+        disc = await call(
+            "discover_sources",
+            source=f"{site.url}/download?id=7",
+            max_depth=0,
+            download_documents=True,
+        )
+        assert not disc.is_error, text_of(disc)
+        inv = structured_of(disc)
+        dl = [s for s in inv["sources"] if "/download?id=7" in s["origin"]]
+        assert len(dl) == 1 and dl[0]["status"] == "ready", inv
+        assert ".." not in dl[0]["filename"] and "/" not in dl[0]["filename"]
+        read_dl = await call("read_source", path=dl[0]["id"])
+        assert not read_dl.is_error, text_of(read_dl)
+        assert "Net revenue 1,250 USD" in text_of(read_dl)
 
 
 # --- 7. Crawl loops and very many links --------------------------------------
@@ -905,23 +930,12 @@ async def test_oversized_single_block_over_200k_chars_is_refused(env_root: tuple
 
 
 async def test_http_gzip_bomb_is_refused(env_root: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch):
-    """An HTTP gzip bomb expanding beyond the 10 MB HTML limit fails cleanly without exhausting memory."""
-    buf = io.BytesIO()
-    with gzip.GzipFile(fileobj=buf, mode="wb", compresslevel=6) as gz:
-        gz.write(b"<html><body>")
-        chunk = b"A" * (1024 * 1024)
-        for _ in range(15):
-            gz.write(chunk)
-        gz.write(b"</body></html>")
-    compressed = buf.getvalue()
-    assert len(compressed) < 200_000  # tiny on the wire, 15 MB decompressed
-
-    with static_routes(
-        {"/bomb": (200, "text/html; charset=utf-8", compressed, {"Content-Encoding": "gzip"})}
-    ) as site:
-        monkeypatch.setenv("DEEPSEEK_VISION_PRIVATE_HOSTS", site.host_port)
-        res = await call("read_source", path=site.url("/bomb"))
-        assert_tool_error(res, "15 MB HTTP gzip bomb")
+    """Streaming 300 MB HTTP gzip bombs (HTML and PDF from site_fixture.Site) fail cleanly without exhausting memory."""
+    with site_fixture.Site() as site:
+        monkeypatch.setenv("DEEPSEEK_VISION_PRIVATE_HOSTS", site.host)
+        for path in ("/bomb", "/bomb.pdf"):
+            res = await call("read_source", path=f"{site.url}{path}")
+            assert_tool_error(res, f"HTTP gzip bomb {path}")
 
 
 async def test_read_source_caps_output_at_50000_chars_with_continuation_hint(env_root: tuple[Path, Path]):

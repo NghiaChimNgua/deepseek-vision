@@ -7,14 +7,11 @@ Web fixtures run exclusively on 127.0.0.1.
 from __future__ import annotations
 
 import hashlib
-import http.server
 import json
 import os
 import re
-import threading
 import xml.etree.ElementTree as ET
 import zipfile
-from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +21,7 @@ import httpx2
 import office_fixtures
 import openpyxl
 import pytest
+import site_fixture
 from mcp import Client
 from pptx import Presentation
 
@@ -101,76 +99,12 @@ async def call(name: str, **arguments: Any) -> Any:
         return await client.call_tool(name, arguments)
 
 
-class _QuietHTTPServer(http.server.ThreadingHTTPServer):
-    allow_reuse_address = True
-
-    def server_bind(self) -> None:
-        # Skip socket.getfqdn(), which can touch DNS and is blocked by conftest.py.
-        self.socket.bind(self.server_address)
-        host, port = self.socket.getsockname()[:2]
-        self.server_name = host
-        self.server_port = port
-
-
-@contextmanager
-def local_site(routes: dict[str, tuple[int, str, bytes] | tuple[int, str, bytes, dict[str, str]]]):
-    """Run a deterministic local HTTP server on 127.0.0.1 with an ephemeral port."""
-    requests_seen: list[str] = []
-
-    class Handler(http.server.BaseHTTPRequestHandler):
-        def do_GET(self) -> None:
-            requests_seen.append(self.path)
-            if self.path == "/robots.txt" and "/robots.txt" not in routes:
-                body = b"User-agent: *\nAllow: /\n"
-                self.send_response(200)
-                self.send_header("Content-Type", "text/plain")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-                return
-            entry = routes.get(self.path)
-            if entry is None:
-                body = b"Not Found"
-                self.send_response(404)
-                self.send_header("Content-Type", "text/plain")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-                return
-            status, content_type, body = entry[0], entry[1], entry[2]
-            extra_headers = entry[3] if len(entry) > 3 else {}
-            self.send_response(status)
-            if content_type:
-                self.send_header("Content-Type", content_type)
-            for key, value in extra_headers.items():
-                self.send_header(key, value)
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
-        def log_message(self, format: str, *args: Any) -> None:
-            return
-
-    httpd = _QuietHTTPServer(("127.0.0.1", 0), Handler)
-    port = httpd.server_port
-    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
-    thread.start()
-    try:
-
-        class _Site:
-            def __init__(self) -> None:
-                self.port = port
-                self.host_port = f"127.0.0.1:{port}"
-                self.requests = requests_seen
-
-            def url(self, path: str = "/") -> str:
-                return f"http://127.0.0.1:{self.port}{path}"
-
-        yield _Site()
-    finally:
-        httpd.shutdown()
-        httpd.server_close()
-        thread.join(timeout=5)
+def make_site(pages: dict[str, Any]) -> site_fixture.Site:
+    """Create a ``site_fixture.Site`` with custom ``pages`` and permissive robots.txt."""
+    site = site_fixture.Site()
+    site.robots = b"User-agent: *\nAllow: /\n"
+    site.pages = dict(pages)
+    return site
 
 
 # --- Synthetic document builders ---------------------------------------------
@@ -411,23 +345,21 @@ async def test_workflow_crawl_site_retrieve_pdf_extract_and_verify(
     pdf_path = fixtures.make_finance_pdf(root / "_build" / "invoice.pdf")
     pdf_bytes = pdf_path.read_bytes()
     pdf_hash = sha256_bytes(pdf_bytes)
-    index_html = (
-        "<!doctype html><html><head><title>Investor Filings</title></head><body>"
+    index_html = site_fixture.html(
         "<h1>Quarterly Filings</h1>"
         "<p>Download the Q1 2026 invoice packet below.</p>"
         '<a href="/docs/invoice.pdf">Q1 2026 Invoice (PDF)</a>'
-        "</body></html>"
-    ).encode("utf-8")
+    )
 
-    with local_site(
+    with make_site(
         {
-            "/": (200, "text/html; charset=utf-8", index_html),
-            "/docs/invoice.pdf": (200, "application/pdf", pdf_bytes),
+            "/": index_html,
+            "/docs/invoice.pdf": (200, {"Content-Type": "application/pdf"}, pdf_bytes),
         }
     ) as site:
-        monkeypatch.setenv("DEEPSEEK_VISION_PRIVATE_HOSTS", site.host_port)
+        monkeypatch.setenv("DEEPSEEK_VISION_PRIVATE_HOSTS", site.host)
 
-        disc = await call("discover_sources", source=site.url("/"), max_depth=1, download_documents=True)
+        disc = await call("discover_sources", source=f"{site.url}/", max_depth=1, download_documents=True)
         assert not disc.is_error, text_of(disc)
         inventory = structured_of(disc)
         assert inventory["schema_version"] == 1
@@ -639,61 +571,44 @@ async def test_workflow_multi_page_crawl_and_documents_combined_inventory(
     xlsx_bytes = make_financial_xlsx(root / "_build" / "sheet.xlsx").read_bytes()
 
     routes = {
-        "/": (
-            200,
-            "text/html; charset=utf-8",
-            (
-                "<!doctype html><html><head><title>Northwind Portal</title></head><body>"
-                "<h1>Northwind Financial Portal</h1>"
-                "<p>Public investor disclosures for fiscal year 2026.</p>"
-                '<nav><a href="/about">About Us</a> <a href="/reports">Reports</a></nav>'
-                "</body></html>"
-            ).encode("utf-8"),
+        "/": site_fixture.html(
+            "<h1>Northwind Financial Portal</h1>"
+            "<p>Public investor disclosures for fiscal year 2026.</p>"
+            '<nav><a href="/about">About Us</a> <a href="/reports">Reports</a></nav>'
         ),
-        "/about": (
-            200,
-            "text/html; charset=utf-8",
-            (
-                "<!doctype html><html><head><title>About Northwind</title></head><body>"
-                "<h1>Corporate Overview</h1>"
-                "<p>Headquarters: Portland, Oregon. Founded in 2018.</p>"
-                "<h2>Leadership</h2>"
-                "<p>Chief Financial Officer: Elena Vance.</p>"
-                "</body></html>"
-            ).encode("utf-8"),
+        "/about": site_fixture.html(
+            "<h1>Corporate Overview</h1>"
+            "<p>Headquarters: Portland, Oregon. Founded in 2018.</p>"
+            "<h2>Leadership</h2>"
+            "<p>Chief Financial Officer: Elena Vance.</p>"
         ),
-        "/reports": (
-            200,
-            "text/html; charset=utf-8",
-            (
-                "<!doctype html><html><head><title>2026 Reports</title></head><body>"
-                "<h1>2026 Filings</h1>"
-                '<ul>'
-                '<li><a href="/files/annual.pdf">Annual Invoice PDF</a></li>'
-                '<li><a href="/files/memo.docx">Quarterly Memo DOCX</a></li>'
-                '<li><a href="/files/sheet.xlsx">Q1 Financials XLSX</a></li>'
-                '<li><a href="https://external-partner.invalid/filings/partner.pdf">External Partner PDF</a></li>'
-                "</ul></body></html>"
-            ).encode("utf-8"),
+        "/reports": site_fixture.html(
+            "<h1>2026 Filings</h1>"
+            "<ul>"
+            '<li><a href="/files/annual.pdf">Annual Invoice PDF</a></li>'
+            '<li><a href="/files/memo.docx">Quarterly Memo DOCX</a></li>'
+            '<li><a href="/files/sheet.xlsx">Q1 Financials XLSX</a></li>'
+            '<li><a href="https://external-partner.invalid/filings/partner.pdf">External Partner PDF</a></li>'
+            "</ul>"
         ),
-        "/files/annual.pdf": (200, "application/pdf", pdf_bytes),
+        "/files/annual.pdf": (200, {"Content-Type": "application/pdf"}, pdf_bytes),
         "/files/memo.docx": (
             200,
-            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            {"Content-Type": "application/vnd.openxmlformats-officedocument.wordprocessingml.document"},
             docx_bytes,
         ),
         "/files/sheet.xlsx": (
             200,
-            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            {"Content-Type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"},
             xlsx_bytes,
         ),
     }
 
-    with local_site(routes) as site:
-        monkeypatch.setenv("DEEPSEEK_VISION_PRIVATE_HOSTS", site.host_port)
+    with make_site(routes) as site:
+        monkeypatch.setenv("DEEPSEEK_VISION_PRIVATE_HOSTS", site.host)
         disc = await call(
             "discover_sources",
-            source=site.url("/"),
+            source=f"{site.url}/",
             max_depth=2,
             max_pages=10,
             download_documents=True,
@@ -703,7 +618,7 @@ async def test_workflow_multi_page_crawl_and_documents_combined_inventory(
         assert inventory["schema_version"] == 1
 
         sources = inventory["sources"]
-        by_path = {s["origin"].replace(f"http://{site.host_port}", ""): s for s in sources}
+        by_path = {s["origin"].replace(site.url, ""): s for s in sources}
 
         # Three crawled HTML pages + three downloaded documents + one out-of-scope discovered document.
         for page_path in ("/", "/about", "/reports"):
@@ -762,7 +677,7 @@ async def test_workflow_multi_page_crawl_and_documents_combined_inventory(
         assert html_ext["source"]["id"] == about_src["id"]
         assert html_ext["source"]["type"] == "web_page"
         assert html_ext["source"]["format"] == "html"
-        assert html_ext["source"]["origin"] == site.url("/about")
+        assert html_ext["source"]["origin"] == f"{site.url}/about"
         assert html_ext["fields"][0]["quote_status"] == "verified"
         html_locs = collect_locations(html_ext["fields"][0])
         assert html_locs and any("leadership" in loc["location"].lower() for loc in html_locs), html_locs
@@ -770,7 +685,7 @@ async def test_workflow_multi_page_crawl_and_documents_combined_inventory(
         assert pdf_ext["source"]["id"] == pdf_src["id"]
         assert pdf_ext["source"]["type"] == "web_document"
         assert pdf_ext["source"]["format"] == "pdf"
-        assert pdf_ext["source"]["origin"] == site.url("/files/annual.pdf")
+        assert pdf_ext["source"]["origin"] == f"{site.url}/files/annual.pdf"
         assert pdf_ext["source"]["sha256"] == sha256_bytes(pdf_bytes)
         assert pdf_ext["fields"][0]["quote_status"] == "verified"
         assert pdf_ext["fields"][0]["page"] == 2
@@ -820,31 +735,22 @@ async def test_workflow_local_folder_discovery_preserves_provenance(root: Path):
 
 
 async def test_workflow_js_rendered_page_discovery_and_verification(root: Path, monkeypatch: pytest.MonkeyPatch):
-    """JavaScript-rendered page text is captured when render_js=True and verifiable via verify_quotes."""
-    html = (
-        "<!doctype html><html><head><title>Dynamic Dashboard</title></head><body>"
-        "<h1>Live Metrics</h1>"
-        '<div id="metric">Loading...</div>'
-        "<script>"
-        'document.getElementById("metric").textContent = "Verified Revenue: $" + (42000 + 750) + ".00";'
-        "</script></body></html>"
-    ).encode("utf-8")
-
-    with local_site({"/": (200, "text/html; charset=utf-8", html)}) as site:
-        monkeypatch.setenv("DEEPSEEK_VISION_PRIVATE_HOSTS", site.host_port)
-        disc = await call("discover_sources", source=site.url("/"), render_js=True, timeout=60)
+    """JavaScript-rendered page text (via site_fixture.Site /js) is captured when render_js=True and verified."""
+    with site_fixture.Site() as site:
+        monkeypatch.setenv("DEEPSEEK_VISION_PRIVATE_HOSTS", site.host)
+        disc = await call("discover_sources", source=f"{site.url}/js", render_js=True, timeout=60)
         assert not disc.is_error, text_of(disc)
         inv = structured_of(disc)
-        (page_src,) = [s for s in inv["sources"] if s["status"] == "ready"]
+        (page_src,) = [s for s in inv["sources"] if s["type"] == "web_page" and s["status"] == "ready"]
 
         read_res = await call("read_source", path=page_src["id"])
         assert not read_res.is_error, text_of(read_res)
-        assert "Verified Revenue: $42750.00" in text_of(read_res)
+        assert "Total 120" in text_of(read_res)
 
         vq = await call(
             "verify_quotes",
             path=page_src["id"],
-            quotes=[{"quote": "Verified Revenue: $42750.00", "page": 1}],
+            quotes=[{"quote": "Total 120", "page": 1}],
         )
         assert not vq.is_error, text_of(vq)
         assert structured_of(vq)["results"][0]["status"] == "verified"
@@ -854,16 +760,14 @@ async def test_direct_url_through_read_extract_and_verify(
     root: Path, monkeypatch: pytest.MonkeyPatch, mock_extract
 ):
     """A URL passed directly to read_source, extract_document, and verify_quotes works as a depth-0 fetch."""
-    html = (
-        "<!doctype html><html><head><title>Notice</title></head><body>"
+    notice = site_fixture.html(
         "<h1>Tariff Notice</h1>"
         "<p>Port handling fee is $315.00 per container effective 2026-05-01.</p>"
-        "</body></html>"
-    ).encode("utf-8")
+    )
 
-    with local_site({"/notice": (200, "text/html; charset=utf-8", html)}) as site:
-        monkeypatch.setenv("DEEPSEEK_VISION_PRIVATE_HOSTS", site.host_port)
-        url = site.url("/notice")
+    with make_site({"/notice": notice}) as site:
+        monkeypatch.setenv("DEEPSEEK_VISION_PRIVATE_HOSTS", site.host)
+        url = f"{site.url}/notice"
 
         read_res = await call("read_source", path=url)
         assert not read_res.is_error, text_of(read_res)
