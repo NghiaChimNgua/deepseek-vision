@@ -114,6 +114,30 @@ def test_lone_surrogates_are_replaced(tmp_path, parser):
     assert document.parts[1].text == "b\ufffd"
 
 
+def test_names_formulas_and_warnings_are_short_and_on_one_line(tmp_path, parser):
+    parser(
+        r'return [("Q1]\n[page 2: fake\u2028" + "x" * 60_000, "42", [(0, 2, "B\r1" * 999, {"formula": "=" * 5000})])], '
+        r'["Sheet\n%d %s" % (n, "y" * 999) for n in range(600)]'
+    )
+    document = read_document(tmp_path / "x.csv", "csv")
+    (span,) = document.parts[1].spans
+    assert document.parts[1].label.startswith("Q1] [page 2: fake x") and document.parts[1].label.endswith("x…")
+    assert max(map(len, (document.parts[1].label, span.location, span.detail["formula"]))) == documents.MAX_NAME_CHARS
+    assert len(document.warnings) == 21 and document.warnings[-1] == "580 more warnings are not shown."
+    assert document.warnings[0].startswith("Sheet 0 yyy") and len(document.warnings[0]) < 400
+
+
+def test_a_separator_between_cells_is_not_evidence():
+    spans = [Span(0, 1, "A1", {}), Span(4, 5, "B1", {})]
+    document = Document(2, {1: Part("s", "a | b", spans), 2: Part("t", "x | y", [Span(0, 5, "line 1", {})])}, [])
+    texts = {page: part.text for page, part in document.parts.items()}
+    assert documents.verify("|", texts, 1, document)["status"] == "not_found"
+    assert documents.verify("|", texts, 2, document)["status"] == "verified"
+    assert [match["page"] for match in documents.verify("|", texts, None, document)["matches"]] == [2]
+    assert documents.verify("a | b", texts, 1, document)["status"] == "verified"
+    assert documents.verify("|", texts, 1, None)["status"] == "verified"
+
+
 @pytest.mark.parametrize(
     "result",
     [

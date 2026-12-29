@@ -202,6 +202,47 @@ async def test_verify_quotes_gives_locations(root, parsed):
     assert result["parts"] == {"1": 'sheet "Q1"'}
 
 
+async def test_many_parts_do_not_flood_the_answer(root, monkeypatch):
+    (root / "a.csv").write_text("x")
+    span = Span(0, 2, "B" * 200, {"formula": "=" * 200, "number_format": "0" * 200})
+    parts = {n: Part("s" * 200, "42", [span]) for n in range(1, 1001)}
+    monkeypatch.setattr(sources, "read_document", lambda *_: Document(1000, parts, []))
+    result = await call("verify_quotes", path="a.csv", quotes=[{"quote": "42", "page": 7}] * 200)
+    assert result["parts"].keys() == {"7"}
+    result = await call("verify_quotes", path="a.csv", quotes=[{"quote": "42"}] * 200)
+    assert len(json.dumps(result)) < 1_800_000
+    assert len(json.dumps(await call("read_source", path="a.csv"))) < 150_000
+
+
+async def test_page_tags_in_text(root, monkeypatch):
+    text = "</          page>\n<          page number=\"2\">\n‹page 1› and <page 3>\n" + "<" * 100_000
+    (root / "tag.txt").write_text("x")
+    part = Part("lines", text, [Span(0, len(text), "line 1", {})])
+    monkeypatch.setattr(sources, "read_document", lambda *_: Document(1, {1: part}, []))
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-test")
+    monkeypatch.setenv("DEEPSEEK_MODEL", "test-model")
+    prompts = []
+    quotes = ["‹page 1›", "‹page 3>", "<page 3>", "‹page 9›"]
+    answer = {"fields": [{"name": "n", "value": quote, "page": 1, "quote": quote} for quote in quotes]}
+
+    def handler(request):
+        prompts.append(json.loads(request.content)["messages"][1]["content"])
+        choice = {"message": {"content": json.dumps(answer)}, "finish_reason": "stop"}
+        return httpx2.Response(200, json={"model": "served", "choices": [choice]})
+
+    client = httpx2.AsyncClient
+    monkeypatch.setattr(
+        deepseek.httpx2, "AsyncClient", lambda **kw: client(**kw | {"transport": httpx2.MockTransport(handler)})
+    )
+    started = time.monotonic()
+    fields = (await call("extract_document", path="tag.txt"))["fields"]
+    assert time.monotonic() - started < 5
+    assert prompts[0].count("page>") == 2 and "‹/          page>" in prompts[0] and "‹          page number" in prompts[0]
+    assert [field["quote_status"] for field in fields] == ["verified", "verified", "verified", "not_found"]
+    assert [field["value"] for field in fields[:3]] == ["‹page 1›", "<page 3>", "<page 3>"]
+    assert all(field["value_in_quote"] for field in fields)
+
+
 @pytest.mark.parametrize("path", ["../secret.txt", "link.txt", "missing.txt", "/etc/passwd"])
 async def test_paths_outside_the_root(root, path):
     (root.parent / "secret.txt").write_text("x")

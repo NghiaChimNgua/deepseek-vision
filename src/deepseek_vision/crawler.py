@@ -6,6 +6,7 @@ This module needs only the standard library, so that the server starts without t
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import re
@@ -109,8 +110,8 @@ async def crawl(
         raise CrawlError(f"Unknown format {sorted(unknown)[0]!r}. Use some of: {', '.join(DOCUMENT_FORMATS)}.")
     if find_spec("crawl4ai") is None:
         raise CrawlError(
-            "Reading web addresses needs the optional 'web' extra. Install it with: uv sync --extra web "
-            "(and for render_js: uv run playwright install chromium)."
+            "Reading web addresses needs the optional 'web' extra. Install it in the project folder with: uv sync --extra web "
+            "(and for render_js: uv run --extra web playwright install chromium)."
         )
     while not _LOCK.acquire(blocking=False):
         await asyncio.sleep(0.05)
@@ -164,25 +165,32 @@ def _end(child: subprocess.Popen, work: str) -> None:
     """Kill the child and everything it started. The browser runs in a process group of its own."""
     import psutil  # comes with Crawl4AI
 
-    processes = []
+    # psutil raises SystemError on macOS for some processes that start or end just then.
+    unreadable = (psutil.Error, OSError, SystemError)
+
+    def kill(processes: list[psutil.Process]) -> None:
+        for process in processes:
+            with contextlib.suppress(*unreadable):
+                process.kill()
+
+    started = []
     if child.poll() is None:
-        try:
-            processes = psutil.Process(child.pid).children(recursive=True)
-        except psutil.Error:
-            pass
+        with contextlib.suppress(*unreadable):
+            started = psutil.Process(child.pid).children(recursive=True)
         child.kill()
-    # What a child that crashed left behind has no parent any more, but has our folder on its command line.
-    for process in psutil.process_iter(["cmdline"]):
-        if any(work in argument for argument in process.info["cmdline"] or ()):
-            processes.append(process)
-    for process in processes:
-        try:
-            process.kill()
-        except psutil.Error:
-            pass
+    kill(started)
     child.wait()
     child.stdin.close()
-    psutil.wait_procs(processes, timeout=5)
+    # What a child that crashed left behind has no parent any more, but has our folder on its command line.
+    orphans = []
+    for pid in psutil.pids():
+        with contextlib.suppress(*unreadable):
+            process = psutil.Process(pid)
+            if any(work in argument for argument in process.cmdline()):
+                orphans.append(process)
+    kill(orphans)
+    with contextlib.suppress(*unreadable):
+        psutil.wait_procs(started + orphans, timeout=5)
 
 
 def _checked_answer(data: bytes, out_dir: Path) -> dict[str, Any]:

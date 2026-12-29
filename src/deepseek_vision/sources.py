@@ -117,7 +117,7 @@ async def open_document(
     warnings = [*(source.warnings or []), *document.warnings]
     if source.type == "web_page" and not any(part.text for part in document.parts.values()):
         warnings.append(
-            "The page has no text. If it needs JavaScript, call discover_sources with render_js true and use that source ID."
+            "The page has no text. If it needs JavaScript, call discover_sources with render_js true and use that ID."
         )
     return source, document._replace(warnings=warnings)
 
