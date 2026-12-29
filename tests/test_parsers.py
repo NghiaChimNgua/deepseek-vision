@@ -1883,3 +1883,61 @@ def test_xlsx_richtext_superscripts_subscripts_and_stored_large_floats(tmp_path)
     assert by_loc["D1"] == "10_2"
     assert by_loc["A2"] == "1234567890123456.7"
     assert by_loc["B2"] == "1e400"
+
+
+def test_pptx_baseline_superscripts_subscripts_and_xy_chart(tmp_path):
+    from pptx import Presentation
+    from pptx.chart.data import XyChartData
+    from pptx.enum.chart import XL_CHART_TYPE
+    from pptx.util import Inches
+
+    prs = Presentation()
+    s = prs.slides.add_slide(prs.slide_layouts[6])
+
+    # S3 & S8: baseline="30000" superscript, trailing digit, and negative baseline subscript
+    tb = s.shapes.add_textbox(Inches(1), Inches(1), Inches(5), Inches(2))
+    p1 = tb.text_frame.paragraphs[0]
+    p1.add_run().text = "1,000"
+    r_sup = p1.add_run()
+    r_sup.text = "1"
+    r_sup._r.get_or_add_rPr().set("baseline", "30000")
+
+    p2 = tb.text_frame.add_paragraph()
+    p2.add_run().text = "10"
+    r_sup2 = p2.add_run()
+    r_sup2.text = "6"
+    r_sup2._r.get_or_add_rPr().set("baseline", "30000")
+    p2.add_run().text = "5"
+
+    p3 = tb.text_frame.add_paragraph()
+    p3.add_run().text = "10"
+    r_sub = p3.add_run()
+    r_sub.text = "2"
+    r_sub._r.get_or_add_rPr().set("baseline", "-25000")
+
+    p4 = tb.text_frame.add_paragraph()
+    p4.add_run().text = "H"
+    r_sub2 = p4.add_run()
+    r_sub2.text = "2"
+    r_sub2._r.get_or_add_rPr().set("baseline", "-25000")
+    p4.add_run().text = "O"
+
+    # S5: XY scatter chart with both X and Y values
+    xy = XyChartData()
+    ser = xy.add_series("Growth")
+    ser.add_data_point(2024, 150)
+    ser.add_data_point(2025, 225)
+    s.shapes.add_chart(XL_CHART_TYPE.XY_SCATTER, Inches(1), Inches(3.5), Inches(4), Inches(3), xy)
+
+    p = tmp_path / "s3_s5.pptx"
+    prs.save(p)
+    parts, _ = parse(p, "pptx")
+    assert_valid_parts(parts)
+    lines = parts[0].text.splitlines()
+    assert lines[0] == "1,000^1"
+    assert lines[1] == "10^6 5"
+    assert lines[2] == "10_2"
+    assert lines[3] == "H2O"
+    full = parts[0].text
+    assert "2024" in full and "2025" in full
+    assert "150" in full and "225" in full

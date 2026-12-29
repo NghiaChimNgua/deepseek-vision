@@ -2505,8 +2505,27 @@ def _pptx_clean_text(text: str) -> str:
     return text.replace("\r\n", "\n").replace("\r", "\n").replace("\x0b", "\n").strip()
 
 
+def _pptx_run_baseline_kind(run_el: etree._Element) -> str | None:
+    """Return 'sup' for positive DrawingML baseline, 'sub' for negative, else None."""
+    rpr = run_el.find(f"{{{_A_NS}}}rPr")
+    if rpr is None:
+        return None
+    raw = rpr.get("baseline")
+    if not raw:
+        return None
+    try:
+        val = int(raw)
+    except ValueError:
+        return None
+    if val > 0:
+        return "sup"
+    if val < 0:
+        return "sub"
+    return None
+
+
 def _pptx_extract_xml_paragraphs(el: etree._Element) -> list[str]:
-    """Extract paragraph texts from DrawingML <a:p> elements under el."""
+    """Extract paragraph texts from DrawingML <a:p> elements, marking superscripts/subscripts."""
     p_tag = f"{{{_A_NS}}}p"
     r_tag = f"{{{_A_NS}}}r"
     t_tag = f"{{{_A_NS}}}t"
@@ -2516,13 +2535,40 @@ def _pptx_extract_xml_paragraphs(el: etree._Element) -> list[str]:
     paras: list[str] = []
     for p_el in el.iter(p_tag):
         pieces: list[str] = []
+        last_ch = ""
+        prev_kind: str | None = None
         for child in p_el:
             if child.tag in (r_tag, fld_tag):
                 t_el = child.find(t_tag)
-                if t_el is not None and t_el.text:
-                    pieces.append(t_el.text)
+                if t_el is None or not t_el.text:
+                    continue
+                run_txt = t_el.text.replace("\x0b", "\n")
+                kind = _pptx_run_baseline_kind(child)
+                if (
+                    kind == "sup"
+                    and prev_kind != "sup"
+                    and last_ch.isdigit()
+                    and not run_txt[0].isspace()
+                    and not run_txt.startswith("^")
+                ):
+                    pieces.append("^")
+                elif (
+                    kind == "sub"
+                    and prev_kind != "sub"
+                    and last_ch.isdigit()
+                    and not run_txt[0].isspace()
+                    and not run_txt.startswith("_")
+                ):
+                    pieces.append("_")
+                elif kind is None and prev_kind in ("sup", "sub") and last_ch.isdigit() and run_txt[0].isdigit():
+                    pieces.append(" ")
+                pieces.append(run_txt)
+                last_ch = run_txt[-1]
+                prev_kind = kind
             elif child.tag == br_tag:
                 pieces.append("\n")
+                last_ch = "\n"
+                prev_kind = None
         txt = _pptx_clean_text("".join(pieces))
         if txt:
             paras.append(txt)
@@ -2537,8 +2583,38 @@ def _pptx_table_cell_text(tc_el: etree._Element) -> str:
     return " ".join(_pptx_extract_xml_paragraphs(tx_body))
 
 
+def _pptx_series_x_values(series: object) -> list[str]:
+    """Read X values from an XY/scatter/bubble chart series <c:xVal> element."""
+    ser_el = getattr(series, "_element", None)
+    if ser_el is None:
+        return []
+    xval = next((ch for ch in ser_el if isinstance(ch.tag, str) and ch.tag.rsplit("}", 1)[-1] == "xVal"), None)
+    if xval is None:
+        return []
+    pts: list[tuple[int, str]] = []
+    for pt in xval.iter():
+        if not (isinstance(pt.tag, str) and pt.tag.rsplit("}", 1)[-1] == "pt"):
+            continue
+        v_el = next((c for c in pt if isinstance(c.tag, str) and c.tag.rsplit("}", 1)[-1] == "v"), None)
+        if v_el is None or v_el.text is None:
+            continue
+        raw = v_el.text.strip()
+        try:
+            idx = int(pt.get("idx", str(len(pts))))
+        except ValueError:
+            idx = len(pts)
+        try:
+            num = int(raw) if ("." not in raw and "e" not in raw.lower()) else float(raw)
+            formatted = _format_xlsx_value(num, raw)
+        except ValueError:
+            formatted = raw
+        pts.append((idx, formatted))
+    pts.sort(key=lambda pair: pair[0])
+    return [val for _, val in pts]
+
+
 def _pptx_extract_chart_blocks(shape: object, loc_prefix: str) -> list[Block]:
-    """Extract title, categories, and series values from a python-pptx chart shape."""
+    """Extract title, categories, XY x-values, and series values from a python-pptx chart shape."""
     blocks: list[Block] = []
     try:
         chart = shape.chart
@@ -2547,14 +2623,14 @@ def _pptx_extract_chart_blocks(shape: object, loc_prefix: str) -> list[Block]:
 
     try:
         if chart.has_title and chart.chart_title.has_text_frame:
-            title = _pptx_clean_text(chart.chart_title.text_frame.text)
+            title = " ".join(_pptx_extract_xml_paragraphs(chart.chart_title.text_frame._txBody))
             if title:
                 blocks.append(Block(title, [(0, len(title), f"{loc_prefix}, title", {})], None))
     except Exception:
         pass
 
     try:
-        for p_idx, plot in enumerate(chart.plots, start=1):
+        for plot in chart.plots:
             cats: list[str] = []
             try:
                 cats = [_pptx_clean_text(str(c)) for c in plot.categories]
@@ -2569,16 +2645,27 @@ def _pptx_extract_chart_blocks(shape: object, loc_prefix: str) -> list[Block]:
                     blocks.append(blk)
             for s_idx, series in enumerate(plot.series, start=1):
                 s_name = _pptx_clean_text(str(series.name or "")) or f"Series {s_idx}"
+                x_vals = [] if any(cats) else _pptx_series_x_values(series)
+                if x_vals:
+                    x_items: list[tuple[str, str, dict[str, str]]] = [
+                        (f"{s_name} (x)", f"{loc_prefix}, series {s_idx} ({s_name}), x", {})
+                    ]
+                    for x_i, x_txt in enumerate(x_vals, start=1):
+                        x_items.append((x_txt, f"{loc_prefix}, series {s_idx} ({s_name}), x {x_i}", {}))
+                    x_blk = _join_cells(x_items)
+                    if x_blk.text:
+                        blocks.append(x_blk)
                 items: list[tuple[str, str, dict[str, str]]] = [
                     (s_name, f"{loc_prefix}, series {s_idx}", {})
                 ]
                 for v_idx, val in enumerate(series.values, start=1):
                     v_txt = _format_xlsx_value(val) if val is not None else ""
-                    v_loc = (
-                        f"{loc_prefix}, series {s_idx} ({s_name}), {cats[v_idx - 1]}"
-                        if v_idx - 1 < len(cats) and cats[v_idx - 1]
-                        else f"{loc_prefix}, series {s_idx} ({s_name}), value {v_idx}"
-                    )
+                    if v_idx - 1 < len(cats) and cats[v_idx - 1]:
+                        v_loc = f"{loc_prefix}, series {s_idx} ({s_name}), {cats[v_idx - 1]}"
+                    elif v_idx - 1 < len(x_vals) and x_vals[v_idx - 1]:
+                        v_loc = f"{loc_prefix}, series {s_idx} ({s_name}), x={x_vals[v_idx - 1]}"
+                    else:
+                        v_loc = f"{loc_prefix}, series {s_idx} ({s_name}), value {v_idx}"
                     items.append((v_txt, v_loc, {}))
                 blk = _join_cells(items)
                 if blk.text:
@@ -2718,8 +2805,7 @@ def _parse_pptx(path: Path) -> tuple[list[PartTuple], list[str]]:
                         image_count += blips
 
                     if getattr(shape, "has_text_frame", False):
-                        paras = [_pptx_clean_text(p.text) for p in shape.text_frame.paragraphs]
-                        paras = [p for p in paras if p]
+                        paras = _pptx_extract_xml_paragraphs(shape.text_frame._txBody)
                         if not paras:
                             continue
                         if shape == title_shape:
@@ -2769,10 +2855,8 @@ def _parse_pptx(path: Path) -> tuple[list[PartTuple], list[str]]:
             if slide.has_notes_slide:
                 notes_tf = slide.notes_slide.notes_text_frame
                 if notes_tf is not None:
-                    for p in notes_tf.paragraphs:
-                        n_txt = _pptx_clean_text(p.text)
-                        if n_txt:
-                            yield Block(n_txt, [(0, len(n_txt), "notes", {})], None)
+                    for n_txt in _pptx_extract_xml_paragraphs(notes_tf._txBody):
+                        yield Block(n_txt, [(0, len(n_txt), "notes", {})], None)
 
         def label_slide(_base: str | None, split: int, _spans: list[SpanTuple], _first: int, _last: int) -> str:
             return f"slide {slide_num} (part {split + 1})"
