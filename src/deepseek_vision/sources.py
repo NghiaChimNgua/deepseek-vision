@@ -9,6 +9,7 @@ import secrets
 import shutil
 import tempfile
 import threading
+import unicodedata
 from collections import Counter
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -51,6 +52,7 @@ _MIME_TYPES = {
 FORMATS = tuple(dict.fromkeys(_SUFFIXES.values()))
 _SUPPORTED = "Supported formats: " + ", ".join(FORMATS) + "."
 _ZIP_MAIN_PARTS = {b"word/document.xml": "docx", b"xl/workbook.xml": "xlsx", b"ppt/presentation.xml": "pptx"}
+_NUMBERED_MAIN_PART = re.compile(rb"word/document\d+\.xml")  # as Word for the web writes it
 # PDFium accepts these four bytes at any offset up to 1,024.
 _PDF_MARK_WINDOW = 1024 + 4
 _LEGACY = {".doc", ".xls", ".ppt"}
@@ -265,6 +267,13 @@ def _relative(file: Path) -> str:
         return file.name
 
 
+def _matches(name: str, patterns: list[str]) -> bool:
+    """Whether a relative path fits a pattern. With "/" before it, "*/reports/*" also finds a folder at the top."""
+    name = unicodedata.normalize("NFC", name)  # macOS may store accents apart from their letters
+    normalized = [unicodedata.normalize("NFC", pattern) for pattern in patterns]
+    return any(fnmatch(path, pattern) for path in (name, f"/{name}") for pattern in normalized)
+
+
 def _discover_local(
     path: str,
     max_depth: int,
@@ -309,9 +318,9 @@ def _discover_local(
                         closed += 1
                 continue
             name = _relative(entry)
-            if include and not any(fnmatch(name, pattern) for pattern in include):
+            if include and not _matches(name, include):
                 continue
-            if exclude and any(fnmatch(name, pattern) for pattern in exclude):
+            if exclude and _matches(name, exclude):
                 continue
             try:
                 file = resolve_path(str(entry))
@@ -527,6 +536,7 @@ def _detect(file: Path, name: str, mime_type: str | None = None) -> str:
         found = "pdf"
     elif head.startswith(b"PK\x03\x04"):
         # The list of members is at the end, after any Office file that is embedded in this one.
+        tail = _NUMBERED_MAIN_PART.sub(b"word/document.xml", tail)
         last = max(_ZIP_MAIN_PARTS, key=tail.rfind)
         found = _ZIP_MAIN_PARTS[last] if last in tail else None
     expected = named or declared

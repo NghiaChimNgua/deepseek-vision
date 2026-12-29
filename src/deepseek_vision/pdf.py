@@ -126,8 +126,9 @@ def resolve_path(path: str) -> Path:
     candidate = raw if raw.is_absolute() else (root_resolved / raw)
 
     try:
-        resolved = candidate.resolve(strict=False)
-    except (OSError, ValueError) as exc:
+        # As text first: following "<outside>/x/.." would tell whether x is a link.
+        resolved = Path(os.path.normpath(candidate)).resolve(strict=False)
+    except (OSError, ValueError, RuntimeError) as exc:  # RuntimeError: a link to itself, before Python 3.13
         raise DocumentError("Document path could not be resolved.") from exc
 
     # Check containment before existence, file type, or suffix to avoid an

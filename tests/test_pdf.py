@@ -185,6 +185,21 @@ def test_resolve_document_blocks_escapes_without_existence_oracle(
         assert "secret.pdf" not in str(exc_existing.value)
 
 
+def test_the_way_through_an_outside_folder_tells_nothing_about_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root, outside = tmp_path / "root", tmp_path / "outside"
+    make_finance_pdf(root / "a.pdf")
+    (tmp_path / "deep").mkdir()
+    (outside / "folder").mkdir(parents=True)
+    (outside / "link").symlink_to(tmp_path / "deep")
+    monkeypatch.setenv("DEEPSEEK_VISION_ROOT", str(root))
+    for name in ("missing", "folder", "link"):
+        assert resolve_document(f"{outside}/{name}/../../root/a.pdf") == (root / "a.pdf").resolve()
+        with pytest.raises(DocumentError, match="must resolve inside"):
+            resolve_document(f"{outside}/{name}/../../../root/a.pdf")
+
+
 def test_resolve_document_rejects_non_pdf_dir_and_bad_inputs(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
