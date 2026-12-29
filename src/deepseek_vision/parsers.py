@@ -2334,14 +2334,20 @@ def _parse_xlsx(path: Path) -> tuple[list[PartTuple], list[str]]:
             return cell
 
     try:
-        wb = openpyxl.load_workbook(path, read_only=True, data_only=True, keep_links=False)
-    except Exception:
-        raise DocumentError("The xlsx file is corrupt or could not be opened.") from None
+        xlsx_fh = open(path, "rb")
+    except OSError:
+        raise DocumentError("Document file could not be read.") from None
 
+    wb = None
     rich_shared_strings: list[str] | None = None
     all_parts: list[PartTuple] = []
     total_chars = 0
     try:
+        try:
+            wb = openpyxl.load_workbook(xlsx_fh, read_only=True, data_only=True, keep_links=False)
+        except Exception:
+            raise DocumentError("The xlsx file is corrupt or could not be opened.") from None
+
         for sheet_name in wb.sheetnames:
             ws = wb[sheet_name]
             if not hasattr(ws, "_get_source"):
@@ -2491,7 +2497,11 @@ def _parse_xlsx(path: Path) -> tuple[list[PartTuple], list[str]]:
     except Exception:
         raise DocumentError("The xlsx file is corrupt or could not be parsed.") from None
     finally:
-        wb.close()
+        try:
+            if wb is not None:
+                wb.close()
+        finally:
+            xlsx_fh.close()
 
     if skipped["images"]:
         warnings.append(f"Skipped {skipped['images']} image(s); images are not read (no OCR).")
