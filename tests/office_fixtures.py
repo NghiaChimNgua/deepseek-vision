@@ -117,3 +117,140 @@ def make_tiny_png_bytes() -> bytes:
     buf = io.BytesIO()
     Image.new("RGB", (1, 1), color=(255, 0, 0)).save(buf, format="PNG")
     return buf.getvalue()
+
+
+BILLION_LAUGHS_XML = b"""<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE lolz [
+  <!ENTITY lol "lol">
+  <!ENTITY lol2 "&lol;&lol;&lol;&lol;&lol;&lol;&lol;&lol;&lol;&lol;">
+  <!ENTITY lol3 "&lol2;&lol2;&lol2;&lol2;&lol2;&lol2;&lol2;&lol2;&lol2;&lol2;">
+  <!ENTITY lol4 "&lol3;&lol3;&lol3;&lol3;&lol3;&lol3;&lol3;&lol3;&lol3;&lol3;">
+]>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body><w:p><w:r><w:t>&lol4;</w:t></w:r></w:p></w:body>
+</w:document>
+"""
+
+XXE_XML = b"""<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE foo [
+  <!ENTITY xxe SYSTEM "file:///etc/passwd">
+]>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body><w:p><w:r><w:t>&xxe;</w:t></w:r></w:p></w:body>
+</w:document>
+"""
+
+
+def make_docx_rich(path: Path) -> Path:
+    """Create a DOCX with headings, tables in order, headers/footers, footnotes, tracked changes, and skipped items."""
+    import docx
+    from lxml import etree
+
+    w_ns = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+    wp_ns = "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
+    wps_ns = "http://schemas.microsoft.com/office/word/2010/wordprocessingShape"
+
+    doc = docx.Document()
+    sec = doc.sections[0]
+    sec.header.paragraphs[0].text = "Confidential Header"
+    sec.footer.paragraphs[0].text = "Footer Page Note"
+
+    doc.add_heading("Executive Summary", level=1)
+    doc.add_paragraph(UNICODE_VIETNAMESE)
+
+    table = doc.add_table(rows=2, cols=2)
+    table.cell(0, 0).text = "Item"
+    table.cell(0, 1).text = "Amount"
+    table.cell(1, 0).text = UNICODE_COMBINING
+    table.cell(1, 1).text = "$1,250.00"
+
+    doc.add_heading("Appendix", level=2)
+    doc.add_paragraph(UNICODE_EMOJI)
+
+    # Tracked insertion + tracked deletion in one paragraph
+    p_track = doc.add_paragraph("Keep ")
+    ins = etree.SubElement(p_track._p, f"{{{w_ns}}}ins", {f"{{{w_ns}}}id": "1"})
+    r_ins = etree.SubElement(ins, f"{{{w_ns}}}r")
+    t_ins = etree.SubElement(r_ins, f"{{{w_ns}}}t")
+    t_ins.text = "INSERTED_CLAUSE"
+    dele = etree.SubElement(p_track._p, f"{{{w_ns}}}del", {f"{{{w_ns}}}id": "2"})
+    r_del = etree.SubElement(dele, f"{{{w_ns}}}r")
+    t_del = etree.SubElement(r_del, f"{{{w_ns}}}delText")
+    t_del.text = "DELETED_CLAUSE"
+    r_end = etree.SubElement(p_track._p, f"{{{w_ns}}}r")
+    t_end = etree.SubElement(r_end, f"{{{w_ns}}}t")
+    t_end.text = " end."
+
+    # Embedded image (should be skipped with warning)
+    doc.add_picture(io.BytesIO(make_tiny_png_bytes()))
+
+    # Text box inside a paragraph (should be skipped with warning)
+    p_tb = doc.add_paragraph()
+    r_tb = etree.SubElement(p_tb._p, f"{{{w_ns}}}r")
+    drawing = etree.SubElement(r_tb, f"{{{w_ns}}}drawing")
+    inline = etree.SubElement(drawing, f"{{{wp_ns}}}inline")
+    txbx = etree.SubElement(inline, f"{{{wps_ns}}}txbx")
+    txbx_content = etree.SubElement(txbx, f"{{{w_ns}}}txbxContent")
+    tb_p = etree.SubElement(txbx_content, f"{{{w_ns}}}p")
+    tb_r = etree.SubElement(tb_p, f"{{{w_ns}}}r")
+    tb_t = etree.SubElement(tb_r, f"{{{w_ns}}}t")
+    tb_t.text = "TEXTBOX_SKIPPED"
+
+    # Comment reference
+    p_cm = doc.add_paragraph("Paragraph with comment.")
+    r_cm = etree.SubElement(p_cm._p, f"{{{w_ns}}}r")
+    etree.SubElement(r_cm, f"{{{w_ns}}}commentReference", {f"{{{w_ns}}}id": "0"})
+
+    raw_buf = io.BytesIO()
+    doc.save(raw_buf)
+    raw_buf.seek(0)
+
+    # Inject footnotes.xml, comments.xml, and relationships into the package
+    footnotes_xml = (
+        f'<?xml version="1.0" encoding="UTF-8"?>'
+        f'<w:footnotes xmlns:w="{w_ns}">'
+        f'<w:footnote w:type="separator" w:id="-1"><w:p><w:r><w:t>---</w:t></w:r></w:p></w:footnote>'
+        f'<w:footnote w:id="1"><w:p><w:r><w:t>Footnote explanation text</w:t></w:r></w:p></w:footnote>'
+        f"</w:footnotes>"
+    ).encode("utf-8")
+    comments_xml = (
+        f'<?xml version="1.0" encoding="UTF-8"?>'
+        f'<w:comments xmlns:w="{w_ns}">'
+        f'<w:comment w:id="0" w:author="Reviewer"><w:p><w:r><w:t>HIDDEN_COMMENT</w:t></w:r></w:p></w:comment>'
+        f"</w:comments>"
+    ).encode("utf-8")
+
+    with zipfile.ZipFile(raw_buf, "r") as zin, zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+        for item in zin.infolist():
+            data = zin.read(item.filename)
+            if item.filename == "word/_rels/document.xml.rels":
+                rel_extra = (
+                    b'<Relationship Id="rIdFootnotes" '
+                    b'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footnotes" '
+                    b'Target="footnotes.xml"/>'
+                    b'<Relationship Id="rIdComments" '
+                    b'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments" '
+                    b'Target="comments.xml"/>'
+                )
+                data = data.replace(b"</Relationships>", rel_extra + b"</Relationships>")
+            elif item.filename == "[Content_Types].xml":
+                ct_extra = (
+                    b'<Override PartName="/word/footnotes.xml" '
+                    b'ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.footnotes+xml"/>'
+                    b'<Override PartName="/word/comments.xml" '
+                    b'ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.comments+xml"/>'
+                )
+                data = data.replace(b"</Types>", ct_extra + b"</Types>")
+            zout.writestr(item, data)
+        zout.writestr("word/footnotes.xml", footnotes_xml)
+        zout.writestr("word/comments.xml", comments_xml)
+    return path
+
+
+def make_macro_zip(src: Path, dst: Path) -> Path:
+    """Copy a valid OOXML file and inject word/vbaProject.bin to simulate a macro-bearing document."""
+    with zipfile.ZipFile(src, "r") as zin, zipfile.ZipFile(dst, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+        for item in zin.infolist():
+            zout.writestr(item, zin.read(item.filename))
+        zout.writestr("word/vbaProject.bin", b"FAKE_VBA_MACRO")
+    return dst

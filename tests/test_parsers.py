@@ -4,17 +4,27 @@ from __future__ import annotations
 
 import pytest
 from office_fixtures import (
+    BILLION_LAUGHS_XML,
     UNICODE_COMBINING,
     UNICODE_EMOJI,
     UNICODE_SAMPLE,
     UNICODE_VIETNAMESE,
+    XXE_XML,
+    inject_xml_in_zip,
     make_csv,
+    make_docx_rich,
+    make_encrypted_ooxml,
     make_fake_pdf_bytes,
+    make_high_ratio_zip,
     make_html,
+    make_macro_zip,
     make_md,
     make_ole2_legacy,
     make_tiny_png_bytes,
+    make_too_many_members_zip,
+    make_truncated_copy,
     make_txt,
+    make_zip_bomb,
 )
 
 from deepseek_vision import parsers
@@ -402,3 +412,102 @@ def test_html_hostile_deep_nesting_huge_colspan_xxe_and_mislabelled(tmp_path):
     bad.write_bytes(make_fake_pdf_bytes())
     with pytest.raises(DocumentError, match="does not match"):
         parse(bad, "html")
+
+
+def test_docx_order_headers_footers_footnotes_tracked_changes_warnings_and_unicode(tmp_path):
+    p = make_docx_rich(tmp_path / "rich.docx")
+    parts, warnings = parse(p, "docx")
+    assert len(parts) == 1
+    assert_valid_parts(parts)
+    part = parts[0]
+    by_loc = {s.location: part.text[s.start : s.end] for s in part.spans}
+
+    # Document order preserved: Heading 1 -> Paragraph -> Table -> Heading 2 -> Paragraph
+    pos_h1 = part.text.index("Executive Summary")
+    pos_p1 = part.text.index(UNICODE_VIETNAMESE)
+    pos_tbl = part.text.index(UNICODE_COMBINING)
+    pos_h2 = part.text.index("Appendix")
+    pos_p2 = part.text.index(UNICODE_EMOJI)
+    assert pos_h1 < pos_p1 < pos_tbl < pos_h2 < pos_p2
+
+    # Heading, table, header, footer, footnote locations
+    assert any("heading 1" in loc and val == "Executive Summary" for loc, val in by_loc.items())
+    assert any("heading 2" in loc and val == "Appendix" for loc, val in by_loc.items())
+    assert by_loc["table 1, row 1, cell 1"] == "Item"
+    assert by_loc["table 1, row 2, cell 1"] == UNICODE_COMBINING
+    assert by_loc["table 1, row 2, cell 2"] == "$1,250.00"
+    assert any("header" in loc and val == "Confidential Header" for loc, val in by_loc.items())
+    assert any("footer" in loc and val == "Footer Page Note" for loc, val in by_loc.items())
+    assert any("footnote" in loc and val == "Footnote explanation text" for loc, val in by_loc.items())
+
+    # Tracked insertion included, deletion excluded
+    assert "Keep INSERTED_CLAUSE end." in part.text
+    assert "DELETED_CLAUSE" not in part.text
+
+    # Skipped items excluded and warned about
+    assert "TEXTBOX_SKIPPED" not in part.text
+    assert "HIDDEN_COMMENT" not in part.text
+    joined_warnings = " | ".join(warnings).lower()
+    assert "image" in joined_warnings and "1" in joined_warnings
+    assert "text box" in joined_warnings
+    assert "comment" in joined_warnings
+
+
+def test_docx_hostile_inputs(tmp_path):
+    valid = make_docx_rich(tmp_path / "valid.docx")
+
+    # Zip bomb (>300 MB uncompressed)
+    bomb = make_zip_bomb(tmp_path / "bomb.docx", uncompressed_mb=310, inner_name="word/document.xml")
+    with pytest.raises(DocumentError, match="uncompressed|limit|ratio"):
+        parse(bomb, "docx")
+
+    # High compression ratio
+    ratio = make_high_ratio_zip(tmp_path / "ratio.docx", size_mb=20, inner_name="word/document.xml")
+    with pytest.raises(DocumentError, match="ratio"):
+        parse(ratio, "docx")
+
+    # Too many members
+    many = make_too_many_members_zip(tmp_path / "many.docx", count=5005)
+    with pytest.raises(DocumentError, match="members"):
+        parse(many, "docx")
+
+    # Billion laughs entity expansion
+    bl = inject_xml_in_zip(valid, tmp_path / "laughs.docx", "word/document.xml", BILLION_LAUGHS_XML)
+    with pytest.raises(DocumentError, match="DTD|entity"):
+        parse(bl, "docx")
+
+    # External entity (XXE)
+    xxe = inject_xml_in_zip(valid, tmp_path / "xxe.docx", "word/document.xml", XXE_XML)
+    with pytest.raises(DocumentError, match="DTD|entity"):
+        parse(xxe, "docx")
+
+    # Truncated file
+    trunc = make_truncated_copy(valid, tmp_path / "trunc.docx")
+    with pytest.raises(DocumentError, match="corrupt|truncated"):
+        parse(trunc, "docx")
+
+    # Mislabelled PDF
+    fake = tmp_path / "fake.docx"
+    fake.write_bytes(make_fake_pdf_bytes())
+    with pytest.raises(DocumentError, match="does not match"):
+        parse(fake, "docx")
+
+    # Legacy .doc (OLE2)
+    legacy = make_ole2_legacy(tmp_path / "old.doc", "doc")
+    with pytest.raises(DocumentError, match="Legacy"):
+        parse(legacy, "docx")
+
+    # Encrypted OOXML
+    enc = make_encrypted_ooxml(tmp_path / "enc.docx")
+    with pytest.raises(DocumentError, match="encrypted|password"):
+        parse(enc, "docx")
+
+    # Macro-enabled by suffix and by embedded vbaProject.bin
+    docm = tmp_path / "macro.docm"
+    docm.write_bytes(valid.read_bytes())
+    with pytest.raises(DocumentError, match="Macro"):
+        parse(docm, "docx")
+
+    disguised_macro = make_macro_zip(valid, tmp_path / "disguised.docx")
+    with pytest.raises(DocumentError, match="Macro"):
+        parse(disguised_macro, "docx")

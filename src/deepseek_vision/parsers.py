@@ -12,7 +12,7 @@ from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import NamedTuple
 
-from lxml import html as lxml_html
+from lxml import etree, html as lxml_html
 
 from .pdf import DocumentError
 
@@ -882,11 +882,311 @@ def _parse_html(path: Path) -> tuple[list[PartTuple], list[str]]:
     return parts, warnings
 
 
+_SAFE_XML_PARSER = etree.XMLParser(
+    resolve_entities=False,
+    no_network=True,
+    load_dtd=False,
+    dtd_validation=False,
+    huge_tree=False,
+)
+_W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+_A_NS = "http://schemas.openxmlformats.org/drawingml/2006/main"
+_V_NS = "urn:schemas-microsoft-com:vml"
+_MC_NS = "http://schemas.openxmlformats.org/markup-compatibility/2006"
+_W_HEADING_RE = re.compile(r"^heading\s*([1-9])$", re.IGNORECASE)
+
+
+def _wtag(local: str) -> str:
+    return f"{{{_W_NS}}}{local}"
+
+
+def _docx_scan_drawing(el: etree._Element, counters: dict[str, int]) -> None:
+    """Count skipped images and text boxes inside a drawing/pict element without double-counting mc:Fallback."""
+    mc_alt = f"{{{_MC_NS}}}AlternateContent"
+    mc_choice = f"{{{_MC_NS}}}Choice"
+    mc_fallback = f"{{{_MC_NS}}}Fallback"
+    blip_tag = f"{{{_A_NS}}}blip"
+    imgdata_tag = f"{{{_V_NS}}}imagedata"
+    txbx_tag = _wtag("txbxContent")
+
+    stack: list[etree._Element] = [el]
+    while stack:
+        node = stack.pop()
+        tag = node.tag
+        if tag == mc_alt:
+            choice = node.find(mc_choice)
+            chosen = choice if choice is not None else node.find(mc_fallback)
+            if chosen is not None:
+                stack.append(chosen)
+            continue
+        if tag == txbx_tag:
+            counters["textboxes"] += 1
+            continue
+        if tag in (blip_tag, imgdata_tag):
+            counters["images"] += 1
+            continue
+        stack.extend(reversed(list(node)))
+
+
+def _docx_paragraph_text(p_el: etree._Element, counters: dict[str, int], *, inline_breaks: bool = False) -> str:
+    """Extract paragraph text including tracked insertions (w:ins), excluding deletions (w:del) and text boxes."""
+    pieces: list[str] = []
+    t_tag = _wtag("t")
+    tab_tag = _wtag("tab")
+    br_tag = _wtag("br")
+    cr_tag = _wtag("cr")
+    nbh_tag = _wtag("noBreakHyphen")
+    r_tag = _wtag("r")
+    drawing_tag = _wtag("drawing")
+    pict_tag = _wtag("pict")
+    comment_ref_tag = _wtag("commentReference")
+    mc_alt = f"{{{_MC_NS}}}AlternateContent"
+    mc_choice = f"{{{_MC_NS}}}Choice"
+    mc_fallback = f"{{{_MC_NS}}}Fallback"
+    descend_tags = {
+        r_tag,
+        _wtag("ins"),
+        _wtag("moveTo"),
+        _wtag("hyperlink"),
+        _wtag("smartTag"),
+        _wtag("fldSimple"),
+        _wtag("sdt"),
+        _wtag("sdtContent"),
+    }
+
+    stack: list[etree._Element] = list(reversed(list(p_el)))
+    while stack:
+        node = stack.pop()
+        tag = node.tag
+        if tag == t_tag:
+            if node.text:
+                pieces.append(node.text)
+        elif tag == tab_tag:
+            pieces.append("\t")
+        elif tag in (br_tag, cr_tag):
+            pieces.append(" " if inline_breaks else "\n")
+        elif tag == nbh_tag:
+            pieces.append("-")
+        elif tag in (drawing_tag, pict_tag):
+            _docx_scan_drawing(node, counters)
+        elif tag == comment_ref_tag:
+            counters["comments"] += 1
+        elif tag == mc_alt:
+            choice = node.find(mc_choice)
+            chosen = choice if choice is not None else node.find(mc_fallback)
+            if chosen is not None:
+                stack.extend(reversed(list(chosen)))
+        elif tag in descend_tags:
+            stack.extend(reversed(list(node)))
+
+    return "".join(pieces)
+
+
+def _docx_heading_level(p_el: etree._Element, style_names: dict[str, str]) -> int | None:
+    """Return 1-based heading level if paragraph uses a heading/title style or outlineLvl."""
+    ppr = p_el.find(_wtag("pPr"))
+    if ppr is None:
+        return None
+    pstyle = ppr.find(_wtag("pStyle"))
+    if pstyle is not None:
+        val = pstyle.get(_wtag("val"), "")
+        for candidate in (val, style_names.get(val, "")):
+            m = _W_HEADING_RE.match(candidate.strip())
+            if m:
+                return int(m.group(1))
+            if candidate.strip().lower() == "title":
+                return 1
+    outline = ppr.find(_wtag("outlineLvl"))
+    if outline is not None:
+        raw_lvl = outline.get(_wtag("val"))
+        if raw_lvl is not None and raw_lvl.isdigit():
+            lvl = int(raw_lvl)
+            if 0 <= lvl <= 8:
+                return lvl + 1
+    return None
+
+
+def _docx_extract_cell_text(tc_el: etree._Element, counters: dict[str, int]) -> str:
+    """Extract all paragraph text (and nested table cell text) from one w:tc element."""
+    parts: list[str] = []
+    p_tag = _wtag("p")
+    tbl_tag = _wtag("tbl")
+    tr_tag = _wtag("tr")
+    tc_tag = _wtag("tc")
+    sdt_tag = _wtag("sdt")
+    sdt_content_tag = _wtag("sdtContent")
+
+    stack: list[etree._Element] = list(reversed(list(tc_el)))
+    while stack:
+        node = stack.pop()
+        tag = node.tag
+        if tag == p_tag:
+            txt = _docx_paragraph_text(node, counters, inline_breaks=True).strip()
+            if txt:
+                parts.append(txt)
+        elif tag in (tbl_tag, tr_tag, tc_tag, sdt_tag, sdt_content_tag):
+            stack.extend(reversed(list(node)))
+    return " ".join(parts)
+
+
+def _docx_iter_container(
+    container: etree._Element,
+    style_names: dict[str, str],
+    counters: dict[str, int],
+    *,
+    prefix: str = "",
+    single_label: str | None = None,
+) -> Iterable[Block]:
+    """Yield paragraphs, headings, and table rows from a DOCX XML container in exact document order."""
+    p_tag = _wtag("p")
+    tbl_tag = _wtag("tbl")
+    tr_tag = _wtag("tr")
+    tc_tag = _wtag("tc")
+    sdt_tag = _wtag("sdt")
+    sdt_content_tag = _wtag("sdtContent")
+
+    para_num = 0
+    table_num = 0
+
+    def walk_children(parent: etree._Element) -> Iterable[etree._Element]:
+        for child in parent:
+            if child.tag == sdt_tag:
+                content = child.find(sdt_content_tag)
+                if content is not None:
+                    yield from walk_children(content)
+            else:
+                yield child
+
+    for child in walk_children(container):
+        if child.tag == p_tag:
+            txt = _docx_paragraph_text(child, counters).strip()
+            if not txt:
+                continue
+            para_num += 1
+            heading = _docx_heading_level(child, style_names)
+            if single_label is not None and para_num == 1 and heading is None:
+                loc = single_label
+            elif heading is not None:
+                loc = f"{prefix}heading {heading}, paragraph {para_num}"
+            else:
+                loc = f"{prefix}paragraph {para_num}"
+            yield Block(txt, [(0, len(txt), loc, {})], None)
+        elif child.tag == tbl_tag:
+            table_num += 1
+            row_num = 0
+            for tr in child.findall(tr_tag):
+                row_num += 1
+                items: list[tuple[str, str, dict[str, str]]] = []
+                for cell_num, tc in enumerate(tr.findall(tc_tag), start=1):
+                    cell_txt = _docx_extract_cell_text(tc, counters)
+                    if cell_txt:
+                        loc = f"{prefix}table {table_num}, row {row_num}, cell {cell_num}"
+                        items.append((cell_txt, loc, {}))
+                block = _join_cells(items)
+                if block.text:
+                    yield block
+
+
+def _parse_docx(path: Path) -> tuple[list[PartTuple], list[str]]:
+    """Parse a DOCX file in document order, including headers, footers, footnotes, and tracked insertions."""
+    import docx
+
+    _validate_ooxml_zip(path, "docx")
+    warnings: list[str] = []
+    try:
+        doc = docx.Document(str(path))
+    except Exception:
+        raise DocumentError("The docx file is corrupt or could not be opened.") from None
+
+    style_names: dict[str, str] = {}
+    try:
+        for st in doc.styles:
+            if st.style_id and st.name:
+                style_names[st.style_id] = st.name
+    except Exception:
+        pass
+
+    counters = {"images": 0, "textboxes": 0, "comments": 0}
+
+    def iter_blocks() -> Iterable[Block]:
+        # Headers (unique per section, skipping linked duplicates)
+        seen_parts: set[str] = set()
+        header_blocks: list[Block] = []
+        footer_blocks: list[Block] = []
+        for sec_idx, section in enumerate(doc.sections, start=1):
+            for kind, hf, target in (
+                ("header", section.header, header_blocks),
+                ("first-page header", section.first_page_header, header_blocks),
+                ("even-page header", section.even_page_header, header_blocks),
+                ("footer", section.footer, footer_blocks),
+                ("first-page footer", section.first_page_footer, footer_blocks),
+                ("even-page footer", section.even_page_footer, footer_blocks),
+            ):
+                if sec_idx > 1 and hf.is_linked_to_previous:
+                    continue
+                part_key = str(getattr(hf.part, "partname", ""))
+                if not part_key or part_key in seen_parts:
+                    continue
+                seen_parts.add(part_key)
+                target.extend(
+                    _docx_iter_container(
+                        hf._element, style_names, counters, prefix=f"{kind} (section {sec_idx}), "
+                    )
+                )
+
+        yield from header_blocks
+        yield from _docx_iter_container(doc.element.body, style_names, counters)
+        yield from footer_blocks
+
+        # Reachable footnotes and comments
+        for rel in doc.part.rels.values():
+            if rel.is_external:
+                continue
+            reltype = rel.reltype
+            if reltype.endswith("/footnotes"):
+                try:
+                    fn_root = etree.fromstring(rel.target_part.blob, parser=_SAFE_XML_PARSER)
+                except Exception:
+                    continue
+                for fn in fn_root.findall(_wtag("footnote")):
+                    fn_type = fn.get(_wtag("type"), "")
+                    fn_id = fn.get(_wtag("id"), "")
+                    if fn_type in ("separator", "continuationSeparator") or fn_id in ("-1", "0", ""):
+                        continue
+                    yield from _docx_iter_container(
+                        fn,
+                        style_names,
+                        counters,
+                        prefix=f"footnote {fn_id}, ",
+                        single_label=f"footnote {fn_id}",
+                    )
+            elif reltype.endswith("/comments"):
+                try:
+                    cm_root = etree.fromstring(rel.target_part.blob, parser=_SAFE_XML_PARSER)
+                    xml_comments = len(cm_root.findall(_wtag("comment")))
+                    counters["comments"] = max(counters["comments"], xml_comments)
+                except Exception:
+                    pass
+
+    def label_docx(_base: str | None, _split: int, _spans: list[SpanTuple], first: int, last: int) -> str:
+        return f"block {first}" if first == last else f"blocks {first}-{last}"
+
+    parts = _assemble_parts(iter_blocks(), label_part=label_docx, empty_label="document")
+    if counters["images"]:
+        warnings.append(f"Skipped {counters['images']} image(s); images are not read (no OCR).")
+    if counters["textboxes"]:
+        warnings.append(f"Skipped {counters['textboxes']} text box(es) in DOCX.")
+    if counters["comments"]:
+        warnings.append(f"Skipped {counters['comments']} comment(s) in DOCX.")
+    return parts, warnings
+
+
 _PARSERS: dict[str, Callable[[Path], tuple[list[PartTuple], list[str]]]] = {
     "txt": lambda path: _parse_lines(path, "txt"),
     "md": lambda path: _parse_lines(path, "md"),
     "csv": _parse_csv,
     "html": _parse_html,
+    "docx": _parse_docx,
 }
 
 
