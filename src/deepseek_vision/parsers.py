@@ -607,6 +607,7 @@ _DISPLAY_NONE_RE = re.compile(r"(?:^|;)\s*display\s*:\s*none(?:\s*!important)?\s
 _STYLE_DISPLAY_RE = re.compile(r"(?:^|;)\s*display\s*:\s*([a-z-]+)", re.IGNORECASE)
 _STYLE_FLOAT_RE = re.compile(r"(?:^|;)\s*float\s*:\s*(left|right|inline-start|inline-end)\b", re.IGNORECASE)
 _STYLE_POS_RE = re.compile(r"(?:^|;)\s*position\s*:\s*(absolute|fixed)\b", re.IGNORECASE)
+_STYLE_SUPER_RE = re.compile(r"(?:^|;)\s*vertical-align\s*:\s*super\b", re.IGNORECASE)
 _XML_DECL_RE = re.compile(r"^\s*<\?xml\b[^>]*\?>", re.IGNORECASE)
 _HTML_COMMENT_BYTES_RE = re.compile(rb"<!--.*?-->", re.DOTALL)
 _CLOSING_BODY_HTML_RE = re.compile(r"</(?:body|html)\s*>", re.IGNORECASE)
@@ -773,6 +774,13 @@ def _html_skip_reason(el: object) -> str | None:
     return None
 
 
+def _html_is_sup(el: object, tag: str | None) -> bool:
+    if tag == "sup":
+        return True
+    style = el.attrib.get("style")
+    return bool(style and _STYLE_SUPER_RE.search(style))
+
+
 def _html_style_layout(el: object) -> tuple[bool, bool]:
     """Return (is_block_by_style, children_are_blocks) from an element's inline style."""
     style = el.attrib.get("style")
@@ -879,6 +887,8 @@ def _html_collect_inline(
         phase, node, meta = stack.pop()
         if phase == 1:
             if node.tail:
+                if prev_closed_inline == "sup" and last_ch.isdigit() and node.tail[0].isdigit():
+                    emit(" ", clear_touch=True)
                 emit(node.tail, clear_touch=True)
             continue
         if phase == 2:
@@ -939,8 +949,9 @@ def _html_collect_inline(
             is_sb = (style_blocks is not None and node in style_blocks) or (
                 style_blocks is None and _html_style_layout(node)[0]
             )
-            if tag == "sup" and not is_sb:
-                need_caret = last_ch.isdigit()
+            is_sup_node = _html_is_sup(node, tag)
+            if is_sup_node and not is_sb:
+                need_caret = last_ch.isdigit() and prev_closed_inline != "sup"
                 slot = len(pieces)
                 pieces.append("")
                 prev_closed_inline = None
@@ -962,8 +973,13 @@ def _html_collect_inline(
                 prev_digit = False
                 if (
                     prev_closed_inline is not None
-                    and prev_closed_inline not in _HTML_OWN_RULE_INLINE
-                    and tag not in _HTML_OWN_RULE_INLINE
+                    and (
+                        prev_closed_inline == "sup"
+                        or (
+                            prev_closed_inline not in _HTML_OWN_RULE_INLINE
+                            and tag not in _HTML_OWN_RULE_INLINE
+                        )
+                    )
                 ):
                     touch_slot = len(pieces)
                     pieces.append("")
@@ -1294,6 +1310,8 @@ def _parse_html(path: Path) -> tuple[list[PartTuple], list[str]]:
             action, payload = stack.pop()
             if action == "tail":
                 if isinstance(payload, str) and payload:
+                    if prev_buf_inline == "sup" and last_buf_ch.isdigit() and payload[0].isdigit():
+                        append_inline(" ", closed_tag=None)
                     append_inline(payload, closed_tag=None)
                 continue
             if action == "flush":
@@ -1357,22 +1375,28 @@ def _parse_html(path: Path) -> tuple[list[PartTuple], list[str]]:
             # Only known phrasing elements without structural children or block/flex/float style stay inline.
             if tag in _HTML_INLINE_TAGS and not is_sb and is_pure_kids:
                 inline_text = _html_collect_inline(el, state, style_blocks=style_blocks, strip=False)
-                if tag == "sup" and inline_text and not inline_text[0].isspace() and not inline_text.startswith("^"):
-                    if last_buf_ch.isdigit():
+                is_sup_el = _html_is_sup(el, tag)
+                if is_sup_el and inline_text and not inline_text[0].isspace() and not inline_text.startswith("^"):
+                    if last_buf_ch.isdigit() and prev_buf_inline != "sup":
                         append_inline("^", closed_tag=None)
                 elif (
                     inline_text
                     and prev_buf_inline is not None
-                    and prev_buf_inline not in _HTML_OWN_RULE_INLINE
-                    and tag not in _HTML_OWN_RULE_INLINE
                     and not inline_text[0].isspace()
-                    and (last_buf_ch.isdigit() or inline_text[0].isdigit())
+                    and (
+                        (prev_buf_inline == "sup" and last_buf_ch.isdigit() and inline_text[0].isdigit())
+                        or (
+                            prev_buf_inline not in _HTML_OWN_RULE_INLINE
+                            and tag not in _HTML_OWN_RULE_INLINE
+                            and (last_buf_ch.isdigit() or inline_text[0].isdigit())
+                        )
+                    )
                 ):
                     append_inline(" ", closed_tag=None)
                 if tag in _HTML_STRIKE_TAGS and inline_text.strip():
                     state["strikethrough"] += 1
                 if inline_text:
-                    append_inline(inline_text, closed_tag=tag)
+                    append_inline(inline_text, closed_tag="sup" if is_sup_el else tag)
                 continue
 
             blk = flush_inline()

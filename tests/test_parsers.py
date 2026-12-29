@@ -1825,3 +1825,19 @@ def test_docx_equation_borders_grouping_parens_and_post_superscript_digits(tmp_p
     assert_valid_parts(parts)
     lines = parts[0].text.splitlines()
     assert lines == ["10 2/3 5", "10^6 5", "10 8 5", "10^6 5", "(a+b)/(c+d)", "(1 2/3)/4", "2^(n+1)"]
+
+
+def test_html_vertical_align_super_and_post_superscript_digits(tmp_path):
+    p = make_html(
+        tmp_path / "s7_s8.html",
+        "<html><body>"
+        '<p>10<span style="vertical-align:super">2</span></p>'
+        "<p>10<sup>6</sup>5</p>"
+        '<p>10<span style="vertical-align: super">6</span>5</p>'
+        "<p>10<sup>6</sup><span>5</span></p>"
+        "<p>10<sup>6</sup>.</p>"
+        "</body></html>",
+    )
+    parts, _ = parse(p, "html")
+    assert_valid_parts(parts)
+    assert parts[0].text.splitlines() == ["10^2", "10^6 5", "10^6 5", "10^6 5", "10^6."]
