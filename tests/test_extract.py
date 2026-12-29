@@ -571,5 +571,21 @@ async def test_a_total_is_judged_as_its_cell_shows_it(run_cells, operation, cell
     assert await run_cells(operation, *cells) == status
 
 
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("operation", "values", "total", "wrong"),
+    [
+        ("product", ["224", "349.018518518518"], "78180.1481481481", "78180.1581481481"),
+        ("product", ["13.7", "0.333333333333333"], "4.56666666666667", "4.57666666666667"),
+        ("sum", ["0.333333333333333", "0.333333333333333"], "0.666666666666667", "0.676666666666667"),
+        ("difference", ["1000.66666666667", "0.333333333333333"], "1000.33333333333", "1000.34333333333"),
+    ],
+)
+async def test_computed_values_are_stored_with_15_digits(run_cells, operation, values, total, wrong):
+    cells = [(value, None) for value in values]
+    assert await run_cells(operation, *cells, (total, None)) == "match"
+    assert await run_cells(operation, *cells, (wrong, None)) == "mismatch"
+
+
 def test_a_bracket_in_the_cell_before_leaves_the_sign_open():
     assert [number for _, _, number in find_numbers("Loss ( | 1,234 | ) or ( | $ | 5 | )")] == [None, None]

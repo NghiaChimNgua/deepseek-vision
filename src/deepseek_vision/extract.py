@@ -501,20 +501,28 @@ def _tidy(lines: list[str]) -> str:
 def _recompute(operation: str, values: list[Number], stated: Number) -> tuple[str, bool, bool]:
     """The result, whether it matches, and whether rounding of the printed values could explain a mismatch."""
     numbers = [number.value for number in values]
+
+    def spread(errors: list[Decimal]) -> Decimal:
+        """How far the result can be off if each value is off by its error."""
+        if operation != "product":
+            return sum(errors, Decimal(0))
+        largest = prod((abs(n) + error for n, error in zip(numbers, errors, strict=True)), start=Decimal(1))
+        return largest - abs(computed)
+
     with localcontext(Context(prec=1000)):
         halves = [_half_unit(number) for number in values]
         if operation == "product":
             computed = prod(numbers, start=Decimal(1))
             # Whole factors are usually exact counts.
             halves = [half if number.places else Decimal(0) for half, number in zip(halves, values, strict=True)]
-            largest = prod((abs(n) + half for n, half in zip(numbers, halves, strict=True)), start=Decimal(1))
-            slack = largest - abs(computed)
         else:
             rest = sum(numbers[1:], Decimal(0))
             computed = numbers[0] + (rest if operation == "sum" else -rest)
-            slack = sum(halves, Decimal(0))
+        slack = spread(halves)
+        # Excel stores 15 digits, so a computed value such as 1/3 is already rounded there.
+        stored = [Decimal(5).scaleb(n.value.adjusted() - 15) if n.places else Decimal(0) for n in values]
         # Half a unit in the last printed place, i.e. ordinary rounding.
-        tolerance = _half_unit(stated)
+        tolerance = _half_unit(stated) + spread(stored)
         difference = abs(computed - stated.value)
         return f"{computed:f}", difference <= tolerance, difference <= tolerance + slack
 
