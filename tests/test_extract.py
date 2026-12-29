@@ -512,17 +512,20 @@ async def test_nothing_sensitive_is_logged(run, caplog, capsys):
 
 @pytest.fixture
 def run_cells(monkeypatch):
-    """Run one calculation on hand-made cells of (text, number format); the last cell is the stated result."""
+    """Run one calculation on hand-made cells of (text, number format, value if the model writes another one).
+
+    The last cell is the stated result. Every cell is a field too.
+    """
     monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-test-SECRETKEY")
     monkeypatch.setenv("DEEPSEEK_MODEL", "test-model")
 
     async def _run(operation, *cells):
         text, spans, cited = "", [], []
-        for row, (value, code) in enumerate(cells, 1):
+        for row, (value, code, *claimed) in enumerate(cells, 1):
             text += f"Row{row} | "
             spans.append(Span(len(text), len(text) + len(value), f"B{row}", {"number_format": code} if code else {}))
             text += f"{value}\n"
-            cited.append(cite(value, f"Row{row} | {value}"))
+            cited.append(cite(claimed[0] if claimed else value, f"Row{row} | {value}"))
         document = Document(1, {1: Part("sheet", text, spans)}, [])
         source = SimpleNamespace(filename="a.xlsx", format="xlsx", provenance=dict)
 
@@ -530,21 +533,28 @@ def run_cells(monkeypatch):
             return source, document
 
         monkeypatch.setattr(extract, "open_document", open_document)
-        answer = json.dumps(calculation(operation, cited[:-1], cited[-1]))
+        fields = {"fields": [{"name": "cell"} | cell for cell in cited]}
+        answer = json.dumps(calculation(operation, cited[:-1], cited[-1]) | fields)
         reply = {"choices": [{"message": {"content": answer}, "finish_reason": "stop"}]}
         transport = httpx2.MockTransport(lambda request: httpx2.Response(200, json=reply))
-        (checked,) = (await extract_document("a.xlsx", transport=transport))["calculations"]
-        return checked["status"]
+        return await extract_document("a.xlsx", transport=transport)
 
     return _run
 
 
+def status(result):
+    (checked,) = result["calculations"]
+    return checked["status"]
+
+
 DOLLARS = '"$"#,##0.00'
+ACCOUNTING_USD = '_("$"* #,##0.00_);_("$"* \\(#,##0.00\\);_("$"* "-"??_);_(@_)'
+ACCOUNTING_EUR = '_-* #,##0.00\\ [$€-407]_-;-* #,##0.00\\ [$€-407]_-;_-* "-"??\\ [$€-407]_-;_-@_-'
 
 
 @pytest.mark.anyio
 @pytest.mark.parametrize(
-    ("operation", "cells", "status"),
+    ("operation", "cells", "expected"),
     [
         ("sum", [("0.35", "0%"), ("0.25", "0%"), ("1", "0%")], "mismatch"),
         ("sum", [("0.045", "0.00%"), ("0.075", "0.00%"), ("0.1", "0.00%")], "mismatch"),
@@ -564,11 +574,16 @@ DOLLARS = '"$"#,##0.00'
         ("sum", [("100", DOLLARS), ("200", "#,##0.00 [$EUR]"), ("300", DOLLARS)], "unverifiable"),
         ("sum", [("100", "[$€-407]#,##0"), ("200", "$#,##0"), ("300", "0")], "unverifiable"),
         ("sum", [("100", "_-* #,##0.00 [$€-407]_-"), ("200", "[$EUR] 0"), ("300", '0.00\\ "€"')], "match"),
+        ("sum", [("100", ACCOUNTING_USD), ("200", ACCOUNTING_EUR), ("300", ACCOUNTING_USD)], "unverifiable"),
+        ("sum", [("100", ACCOUNTING_USD), ("200", '"$"#,##0.00_);\\("$"#,##0.00\\)'), ("300", DOLLARS)], "match"),
+        ("sum", [("100", '"$"#,##0_);\\("$"#,##0\\)'), ("200", ACCOUNTING_EUR), ("300", None)], "unverifiable"),
+        ("sum", [("1000", '$#,##0.0,"K"'), ("2000", '[$€-407]#,##0.0,"K"'), ("3000", None)], "unverifiable"),
+        ("sum", [("40.4", "0.00E+00"), ("59.4", "0.00E+00"), ("100", "0.00E+00")], "match"),  # ROUND() again
         ("sum", [("100", "[$-409]0.00"), ("200", "[$€-407] 0"), ("300", "[$-409]0")], "match"),  # -409 is a language
     ],
 )  # fmt: skip
-async def test_a_total_is_judged_as_its_cell_shows_it(run_cells, operation, cells, status):
-    assert await run_cells(operation, *cells) == status
+async def test_a_total_is_judged_as_its_cell_shows_it(run_cells, operation, cells, expected):
+    assert status(await run_cells(operation, *cells)) == expected
 
 
 @pytest.mark.anyio
@@ -583,8 +598,36 @@ async def test_a_total_is_judged_as_its_cell_shows_it(run_cells, operation, cell
 )
 async def test_computed_values_are_stored_with_15_digits(run_cells, operation, values, total, wrong):
     cells = [(value, None) for value in values]
-    assert await run_cells(operation, *cells, (total, None)) == "match"
-    assert await run_cells(operation, *cells, (wrong, None)) == "mismatch"
+    assert status(await run_cells(operation, *cells, (total, None))) == "match"
+    assert status(await run_cells(operation, *cells, (wrong, None))) == "mismatch"
+
+
+@pytest.mark.anyio
+async def test_a_claimed_currency_is_compared_with_the_one_of_the_cell(run_cells):
+    amounts = [("100", "$100"), ("50", "$50"), ("150", "$150")]
+    result = await run_cells("sum", *((text, "[$€-407]#,##0.00", claimed) for text, claimed in amounts))
+    assert status(result) == "unverifiable"
+    assert any("3 of 3 field values are not written literally" in warning for warning in result["warnings"])
+    result = await run_cells("sum", *((text, DOLLARS, claimed) for text, claimed in amounts))
+    assert status(result) == "match" and result["warnings"] == []
+
+
+@pytest.mark.parametrize(
+    "row",
+    ["($ | 1,234 | )", "(USD | 1,234 | )", "($ |  | 1,234 | )", "($\n1,234\n)", "-$ | 1,234", "- USD | 1,234", "−€\n1,234"],
+)
+def test_a_sign_with_a_currency_in_the_cell_before_leaves_the_sign_open(row):
+    assert find_numbers(f"Net loss | {row}")[0][2] is None
+    assert find_numbers(row)[0][2] is None
+
+
+@pytest.mark.parametrize(
+    "row",
+    ["Cash - USD | 1,234", "Cash (USD) | 1,234", "Cash ($) | 1,234", "Fees | - | $ | 1,234", "Fees | $- | 1,234",
+     "(a) | 1,234", "Amount (USD)\n1,234"],
+)  # fmt: skip
+def test_a_dash_or_bracket_of_a_label_is_no_sign(row):
+    assert find_numbers(row)[0][2].value == 1234
 
 
 def test_a_bracket_in_the_cell_before_leaves_the_sign_open():

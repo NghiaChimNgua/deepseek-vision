@@ -256,7 +256,7 @@ def _check(items: dict[str, list], texts: dict[int, str], result: dict[str, Any]
             places |= same or candidates
         if located:
             places = {place: _as_shown(number, located, *place) for place, number in places.items()}
-        if _mixed(list(places.values())):
+        if _mixed([*places.values(), claimed]):
             return output, None, set()
         best = max(places.values(), key=lambda number: number.currency or "")
         return output, best._replace(places=max(number.places for number in places.values())), set(places)
@@ -355,6 +355,7 @@ _DASHES = str.maketrans("‐‑‒−﹣－–―", "------——")
 
 _CODES = "(?:" + "|".join(CURRENCY_CODES) + ")"
 _SIGNS = "$£¥฿\u20a0-\u20cf"
+_MARK = rf"(?:[A-Z]{{0,3}}[{_SIGNS}]|{_CODES})"
 _BEFORE = re.compile(
     rf"(?P<sign>[-+] ?)?(?P<currency>(?:[A-Z]{{0,3}}[{_SIGNS}]|\b{_CODES}) ?)?(?P<open>\( ?)?"
     rf"(?P<currency2>(?:[A-Z]{{0,3}}[{_SIGNS}]|\b{_CODES}) ?)?(?P<sign2>[-+] ?)?\Z"
@@ -372,7 +373,8 @@ _HARMLESS_BEFORE = re.compile(rf"(?:^|[:|=\"“]|\.\.|…|(?:[^\W_]|[:|=.…,;)\
 _SIGN_BEFORE = re.compile(
     r"(?:^|\W)(?:cr|dr|db|minus|negative|âm)\.?\s\Z"  # "CR 5"
     r"|(?:^|[\s(:|])[-—] ?[^\s\d]{1,4}\s\Z"  # "-Rs. 5": an unknown currency after a minus
-    rf"|\((?: ?\|(?: ?(?:[A-Z]{{0,3}}[{_SIGNS}]|{_CODES}))?)+ ?\Z"  # an accounting bracket in a cell before
+    rf"|\((?: ?{_MARK})?(?: ?[|\n](?: ?{_MARK})?)+ ?\Z"  # an accounting bracket in a cell before: "($ | 5 | )"
+    rf"|(?:^|[|\n]) ?[-—] ?{_MARK}(?: ?[|\n])+ ?\Z"  # "-$ | 5"
     r"|\d[.,'’]\n\Z",  # a number wrapped at its separator
     re.IGNORECASE,
 )
@@ -409,8 +411,8 @@ _ANY_CURRENCY = re.compile(
 
 # In a number format: "text", \\x, _x and *x (a gap), [$€-407] (a currency and a language), and [Red], [>100] or [h].
 _FORMAT_TEXT = re.compile(r'"([^"]*)"|\\(.)|[_*].|\[\$([^\]-]*)[^\]]*\]|\[[^\]]*\]')
-_FORMAT_DECIMALS = re.compile(r"\.([0#?]+)(,*)")  # each comma at the end hides three digits
-_FORMAT_DIGITS = re.compile(r"[0#?](?:[0#?., ]*[0#?])?")
+# Each comma at the end hides three digits; before an exponent ("0.00E+00") the decimals depend on the value.
+_FORMAT_DECIMALS = re.compile(r"\.([0#?]+)(,*)(?![0#?,Ee])")
 
 
 def parse_number(text: str) -> Number | None:
@@ -479,10 +481,7 @@ def _read(text: str, run: re.Match) -> Number | None:
     printed = {
         match[group].strip() for match in (before, after) for group in ("currency", "currency2") if match[group]
     }
-    for sign, codes in _SHARED_SIGNS.items():
-        if any(codes.fullmatch(name) for name in printed):
-            printed.discard(sign)  # "$5 AUD"
-    currencies = {_CURRENCY_NAMES.get(name, name) for name in printed}
+    currencies = _currencies(printed)
     if len(currencies) > 1:
         return None
 
@@ -490,6 +489,14 @@ def _read(text: str, run: re.Match) -> Number | None:
     if percent:
         value, places = value.scaleb(-2), places + 2
     return Number(-value if signs == ["-"] or bracketed else value, places, percent, next(iter(currencies), None))
+
+
+def _currencies(printed: set[str]) -> set[str]:
+    """The different currencies that these signs and codes name."""
+    for sign, codes in _SHARED_SIGNS.items():
+        if any(codes.fullmatch(name) for name in printed):
+            printed.discard(sign)  # "$5 AUD"
+    return {_CURRENCY_NAMES.get(name, name) for name in printed}
 
 
 def _tidy(lines: list[str]) -> str:
@@ -542,8 +549,8 @@ def _read_format(code: str) -> tuple[int, str | None]:
     decimals = _FORMAT_DECIMALS.search(digits)
     places = len(decimals[1]) - 3 * len(decimals[2]) if decimals else 0
     printed = _FORMAT_TEXT.sub(lambda text: text[1] or text[2] or text[3] or " ", code).partition(";")[0]
-    example = parse_number(_FORMAT_DIGITS.sub("0", printed))
-    return places + 2 * digits.count("%"), example.currency if example else None
+    currencies = _currencies(set(_ANY_CURRENCY.findall(printed)))
+    return places + 2 * digits.count("%"), currencies.pop() if len(currencies) == 1 else None
 
 
 def _half_unit(number: Number) -> Decimal:
