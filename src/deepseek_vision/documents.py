@@ -26,6 +26,7 @@ _FAILED = f"The {_KIND} could not be processed."
 _CHILD = [sys.executable, "-P", "-m", "deepseek_vision.documents"]
 _SURROGATE = re.compile("[\ud800-\udfff]")
 _CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]+")
+_DIRECTION = re.compile(r"[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]")
 
 
 class Span(NamedTuple):
@@ -128,10 +129,10 @@ def _parse(path: Path, format: str, pages: str | None) -> tuple[tuple[int, dict[
             )
         # Half an emoji is a valid str, but it cannot be sent to the host.
         spans = [
-            (start, end, _name(location), {name: _name(value) for name, value in detail.items()})
+            (start, end, short_name(location), {name: short_name(value) for name, value in detail.items()})
             for start, end, location, detail in spans
         ]
-        selected[number] = (_name(label), _clean(text), spans) if text.strip() else (_name(label), "", [])
+        selected[number] = (short_name(label), _clean(text), spans) if text.strip() else (short_name(label), "", [])
     if sum(len(text) for _, text, _ in selected.values()) > MAX_TEXT_CHARS:
         raise DocumentError(f"The document holds more than {MAX_TEXT_CHARS:,} characters of text, which is the limit.")
     if sum(len(spans) for _, _, spans in selected.values()) > MAX_SPANS:
@@ -139,15 +140,15 @@ def _parse(path: Path, format: str, pages: str | None) -> tuple[tuple[int, dict[
             f"The document has more than {MAX_SPANS:,} cells or paragraphs, which is the limit. "
             "Select fewer parts with the pages argument if the tool has one, or split the document."
         )
-    shown = [_name(warning, MAX_WARNING_CHARS) for warning in warnings[:MAX_WARNINGS]]
+    shown = [short_name(warning, MAX_WARNING_CHARS) for warning in warnings[:MAX_WARNINGS]]
     if len(warnings) > MAX_WARNINGS:
         shown.append(f"{len(warnings) - MAX_WARNINGS} more warnings are not shown.")
     return (len(parts), selected, shown), b""
 
 
-def _name(text: str, limit: int = MAX_NAME_CHARS) -> str:
-    """On one line, so that a name cannot look like the start of another page."""
-    text = _CONTROL.sub(" ", _clean(text[: limit + 1]))
+def short_name(text: str, limit: int = MAX_NAME_CHARS) -> str:
+    """On one line and without direction marks, so that a name cannot look like the start of a page or another name."""
+    text = _CONTROL.sub(" ", _DIRECTION.sub("", _clean(text[: limit + 1])))
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
