@@ -6,6 +6,7 @@ Web fixtures run exclusively on 127.0.0.1.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import os
@@ -25,7 +26,7 @@ import site_fixture
 from mcp import Client
 from pptx import Presentation
 
-from deepseek_vision import deepseek, server
+from deepseek_vision import deepseek, extract, server
 
 pytestmark = pytest.mark.anyio
 
@@ -953,3 +954,59 @@ async def test_new_tools_refuse_unknown_arguments(root: Path):
     bad_read = await call("read_source", path="a.txt", page="1")
     assert bad_read.is_error
     assert "Unknown argument" in text_of(bad_read)
+
+
+async def test_unicode_multicell_repeated_locations_and_concurrent_tools(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Verify location mapping under Unicode normalization, multi-cell spans, >20 repeats, and concurrent MCP calls."""
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Matrix"
+    ws["A1"] = "Cafe\u0301"
+    ws["B1"] = "\ufb01nance"
+    ws["C1"] = "\u200bTotal"
+    ws["D1"] = "pay\u00adment"
+    for r in range(2, 27):
+        ws[f"A{r}"] = "Row"
+        ws[f"B{r}"] = 100
+    wb.save(root / "matrix.xlsx")
+
+    vq = await call(
+        "verify_quotes",
+        path="matrix.xlsx",
+        quotes=[
+            {"quote": "Café | finance", "page": 1},
+            {"quote": "Total", "page": 1},
+            {"quote": "payment", "page": 1},
+            {"quote": "100", "page": 1},
+        ],
+    )
+    assert not vq.is_error, text_of(vq)
+    results = structured_of(vq)["results"]
+    assert [r["status"] for r in results] == ["verified", "verified", "verified", "verified"]
+    assert [loc["location"] for loc in collect_locations(results[0])] == ["A1", "B1"]
+    assert [loc["location"] for loc in collect_locations(results[1])] == ["C1"]
+    assert [loc["location"] for loc in collect_locations(results[2])] == ["D1"]
+    assert results[3]["match_count"] == 25
+    assert len(results[3]["matches"]) == 20
+    assert len(collect_locations(results[3])) == extract.MAX_LOCATIONS
+
+    # Concurrent MCP calls across local files and web discovery succeed without corrupting state.
+    fixtures.make_finance_pdf(root / "fin.pdf")
+    with site_fixture.Site() as site:
+        monkeypatch.setenv("DEEPSEEK_VISION_PRIVATE_HOSTS", site.host)
+        async with Client(server.mcp) as c1, Client(server.mcp) as c2:
+            r1, r2, r3, r4 = await asyncio.gather(
+                c1.call_tool(
+                    "discover_sources",
+                    {"source": f"{site.url}/", "max_depth": 0, "download_documents": True},
+                ),
+                c2.call_tool("read_source", {"path": "matrix.xlsx"}),
+                c1.call_tool(
+                    "verify_quotes",
+                    {"path": "fin.pdf", "quotes": [{"quote": "Subtotal: $21,000.00", "page": 1}]},
+                ),
+                c2.call_tool("render_page_zoom", {"path": "fin.pdf", "page": 1}),
+            )
+        assert not any(r.is_error for r in (r1, r2, r3, r4))
