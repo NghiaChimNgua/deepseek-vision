@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import csv
+import io
 import os
 import re
 import stat
@@ -419,9 +421,129 @@ def _parse_lines(path: Path, fmt: str) -> tuple[list[PartTuple], list[str]]:
     return parts, warnings
 
 
+_CSV_DELIMITERS = (",", ";", "\t", "|")
+_CSV_NUMERIC_RE = re.compile(r"^[+-]?(?:\d[\d,._ ]*|\.\d+)(?:%|e[+-]?\d+)?$", re.IGNORECASE)
+_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def _sniff_csv_delimiter(text: str) -> str:
+    """Pick the best delimiter among comma, semicolon, tab, and pipe."""
+    sample = text[:32_768]
+    sample_lines = [line for line in sample.splitlines() if line.strip()][:20]
+    if not sample_lines:
+        return ","
+
+    best_delim: str | None = None
+    best_score: tuple[int, int, int] = (0, 0, 0)
+    for priority, delim in enumerate(_CSV_DELIMITERS):
+        counts: list[int] = []
+        try:
+            reader = csv.reader(io.StringIO("\n".join(sample_lines), newline=""), delimiter=delim)
+            for row in reader:
+                if row:
+                    counts.append(len(row))
+        except csv.Error:
+            continue
+        if not counts or max(counts) < 2:
+            continue
+        consistent = 1 if len(set(counts)) == 1 else 0
+        min_cols = min(counts)
+        score = (consistent, min_cols, -priority)
+        if score > best_score:
+            best_score = score
+            best_delim = delim
+
+    if best_delim is not None and best_score[0] == 1:
+        return best_delim
+
+    try:
+        dialect = csv.Sniffer().sniff(sample, delimiters="".join(_CSV_DELIMITERS))
+        if dialect.delimiter in _CSV_DELIMITERS:
+            return dialect.delimiter
+    except csv.Error:
+        pass
+
+    return best_delim or ","
+
+
+def _extract_csv_headers(row: list[str]) -> dict[int, str]:
+    """Return 1-based column -> header label when row 1 looks like clean column headers."""
+    non_empty = [(idx, cell.strip()) for idx, cell in enumerate(row, start=1) if cell.strip()]
+    if not non_empty:
+        return {}
+    has_text_header = any(
+        len(val) <= 60 and not _CONTROL_RE.search(val) and not _CSV_NUMERIC_RE.fullmatch(val)
+        for _, val in non_empty
+    )
+    if not has_text_header:
+        return {}
+    headers: dict[int, str] = {}
+    for idx, val in non_empty:
+        if len(val) <= 60 and not _CONTROL_RE.search(val):
+            headers[idx] = val
+    return headers
+
+
+def _parse_csv(path: Path) -> tuple[list[PartTuple], list[str]]:
+    """Parse a CSV/TSV file with sniffed delimiter, encoding fallback, and row/column spans."""
+    warnings: list[str] = []
+    raw = _read_bytes(path)
+    text = _decode_text(raw, "csv", warnings)
+    if not text or not text.strip():
+        return [PartTuple("rows 0", "", [])], warnings
+
+    delimiter = _sniff_csv_delimiter(text)
+    prev_limit = csv.field_size_limit()
+    csv.field_size_limit(MAX_BLOCK_CHARS + 1024)
+    row_numbers: list[int] = []
+    try:
+        reader = csv.reader(io.StringIO(text, newline=""), delimiter=delimiter)
+        headers: dict[int, str] = {}
+
+        def iter_blocks() -> Iterable[Block]:
+            nonlocal headers
+            try:
+                for row_num, row in enumerate(reader, start=1):
+                    if row_num == 1:
+                        headers = _extract_csv_headers(row)
+                    items: list[tuple[str, str, dict[str, str]]] = []
+                    for col_num, raw_cell in enumerate(row, start=1):
+                        cell = raw_cell.replace("\r\n", "\n").replace("\r", "\n")
+                        if not cell:
+                            continue
+                        if len(cell) > MAX_BLOCK_CHARS:
+                            raise DocumentError(
+                                f"Row {row_num}, column {col_num} holds more than {MAX_BLOCK_CHARS:,} characters, "
+                                "which is the limit for one block."
+                            )
+                        loc = f"row {row_num}, column {col_num}"
+                        if row_num > 1 and col_num in headers:
+                            loc = f"{loc} ({headers[col_num]})"
+                        items.append((cell, loc, {}))
+                    block = _join_cells(items)
+                    if block.text:
+                        row_numbers.append(row_num)
+                        yield block
+            except csv.Error:
+                raise DocumentError(
+                    f"A CSV field is malformed or exceeds the {MAX_BLOCK_CHARS:,}-character block limit."
+                ) from None
+
+        def label_rows(_base: str | None, _split: int, _spans: list[SpanTuple], first: int, last: int) -> str:
+            r_first = row_numbers[first - 1]
+            r_last = row_numbers[last - 1]
+            return f"row {r_first}" if r_first == r_last else f"rows {r_first}-{r_last}"
+
+        parts = _assemble_parts(iter_blocks(), label_part=label_rows, empty_label="rows 0")
+    finally:
+        csv.field_size_limit(prev_limit)
+    return parts, warnings
+
+
 _PARSERS: dict[str, Callable[[Path], tuple[list[PartTuple], list[str]]]] = {
     "txt": lambda path: _parse_lines(path, "txt"),
     "md": lambda path: _parse_lines(path, "md"),
+    "csv": _parse_csv,
 }
 
 

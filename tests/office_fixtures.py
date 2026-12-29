@@ -25,6 +25,11 @@ def make_md(path: Path, text: str, encoding: str = "utf-8") -> Path:
     return path
 
 
+def make_csv(path: Path, text: str, encoding: str = "utf-8") -> Path:
+    path.write_bytes(text.encode(encoding))
+    return path
+
+
 def make_fake_pdf_bytes() -> bytes:
     return b"%PDF-1.7\n1 0 obj\n<< /Type /Catalog >>\nendobj\n%%EOF\n"
 
