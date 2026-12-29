@@ -4,17 +4,31 @@ from __future__ import annotations
 
 import pytest
 from office_fixtures import (
+    BILLION_LAUGHS_XML,
     UNICODE_COMBINING,
     UNICODE_EMOJI,
     UNICODE_SAMPLE,
     UNICODE_VIETNAMESE,
+    XXE_XML,
+    inject_xml_in_zip,
     make_csv,
+    make_docx_rich,
+    make_encrypted_ooxml,
     make_fake_pdf_bytes,
+    make_high_ratio_zip,
     make_html,
+    make_macro_zip,
     make_md,
     make_ole2_legacy,
+    make_pptx_rich,
     make_tiny_png_bytes,
+    make_too_many_members_zip,
+    make_truncated_copy,
     make_txt,
+    make_xlsx_rich,
+    make_xlsx_rows,
+    make_xlsx_sparse_million_rows,
+    make_zip_bomb,
 )
 
 from deepseek_vision import parsers
@@ -402,3 +416,295 @@ def test_html_hostile_deep_nesting_huge_colspan_xxe_and_mislabelled(tmp_path):
     bad.write_bytes(make_fake_pdf_bytes())
     with pytest.raises(DocumentError, match="does not match"):
         parse(bad, "html")
+
+
+def test_docx_order_headers_footers_footnotes_tracked_changes_warnings_and_unicode(tmp_path):
+    p = make_docx_rich(tmp_path / "rich.docx")
+    parts, warnings = parse(p, "docx")
+    assert len(parts) == 1
+    assert_valid_parts(parts)
+    part = parts[0]
+    by_loc = {s.location: part.text[s.start : s.end] for s in part.spans}
+
+    # Document order preserved: Heading 1 -> Paragraph -> Table -> Heading 2 -> Paragraph
+    pos_h1 = part.text.index("Executive Summary")
+    pos_p1 = part.text.index(UNICODE_VIETNAMESE)
+    pos_tbl = part.text.index(UNICODE_COMBINING)
+    pos_h2 = part.text.index("Appendix")
+    pos_p2 = part.text.index(UNICODE_EMOJI)
+    assert pos_h1 < pos_p1 < pos_tbl < pos_h2 < pos_p2
+
+    # Heading, table, header, footer, footnote locations
+    assert any("heading 1" in loc and val == "Executive Summary" for loc, val in by_loc.items())
+    assert any("heading 2" in loc and val == "Appendix" for loc, val in by_loc.items())
+    assert by_loc["table 1, row 1, cell 1"] == "Item"
+    assert by_loc["table 1, row 2, cell 1"] == UNICODE_COMBINING
+    assert by_loc["table 1, row 2, cell 2"] == "$1,250.00"
+    assert any("header" in loc and val == "Confidential Header" for loc, val in by_loc.items())
+    assert any("footer" in loc and val == "Footer Page Note" for loc, val in by_loc.items())
+    assert any("footnote" in loc and val == "Footnote explanation text" for loc, val in by_loc.items())
+
+    # Tracked insertion included, deletion excluded
+    assert "Keep INSERTED_CLAUSE end." in part.text
+    assert "DELETED_CLAUSE" not in part.text
+
+    # Skipped items excluded and warned about
+    assert "TEXTBOX_SKIPPED" not in part.text
+    assert "HIDDEN_COMMENT" not in part.text
+    joined_warnings = " | ".join(warnings).lower()
+    assert "image" in joined_warnings and "1" in joined_warnings
+    assert "text box" in joined_warnings
+    assert "comment" in joined_warnings
+
+
+def test_docx_hostile_inputs(tmp_path):
+    valid = make_docx_rich(tmp_path / "valid.docx")
+
+    # Zip bomb (>300 MB uncompressed)
+    bomb = make_zip_bomb(tmp_path / "bomb.docx", uncompressed_mb=310, inner_name="word/document.xml")
+    with pytest.raises(DocumentError, match="uncompressed|limit|ratio"):
+        parse(bomb, "docx")
+
+    # High compression ratio
+    ratio = make_high_ratio_zip(tmp_path / "ratio.docx", size_mb=20, inner_name="word/document.xml")
+    with pytest.raises(DocumentError, match="ratio"):
+        parse(ratio, "docx")
+
+    # Too many members
+    many = make_too_many_members_zip(tmp_path / "many.docx", count=5005)
+    with pytest.raises(DocumentError, match="members"):
+        parse(many, "docx")
+
+    # Billion laughs entity expansion
+    bl = inject_xml_in_zip(valid, tmp_path / "laughs.docx", "word/document.xml", BILLION_LAUGHS_XML)
+    with pytest.raises(DocumentError, match="DTD|entity"):
+        parse(bl, "docx")
+
+    # External entity (XXE)
+    xxe = inject_xml_in_zip(valid, tmp_path / "xxe.docx", "word/document.xml", XXE_XML)
+    with pytest.raises(DocumentError, match="DTD|entity"):
+        parse(xxe, "docx")
+
+    # Truncated file
+    trunc = make_truncated_copy(valid, tmp_path / "trunc.docx")
+    with pytest.raises(DocumentError, match="corrupt|truncated"):
+        parse(trunc, "docx")
+
+    # Mislabelled PDF
+    fake = tmp_path / "fake.docx"
+    fake.write_bytes(make_fake_pdf_bytes())
+    with pytest.raises(DocumentError, match="does not match"):
+        parse(fake, "docx")
+
+    # Legacy .doc (OLE2)
+    legacy = make_ole2_legacy(tmp_path / "old.doc", "doc")
+    with pytest.raises(DocumentError, match="Legacy"):
+        parse(legacy, "docx")
+
+    # Encrypted OOXML
+    enc = make_encrypted_ooxml(tmp_path / "enc.docx")
+    with pytest.raises(DocumentError, match="encrypted|password"):
+        parse(enc, "docx")
+
+    # Macro-enabled by suffix and by embedded vbaProject.bin
+    docm = tmp_path / "macro.docm"
+    docm.write_bytes(valid.read_bytes())
+    with pytest.raises(DocumentError, match="Macro"):
+        parse(docm, "docx")
+
+    disguised_macro = make_macro_zip(valid, tmp_path / "disguised.docx")
+    with pytest.raises(DocumentError, match="Macro"):
+        parse(disguised_macro, "docx")
+
+
+def test_xlsx_values_formulas_dates_hidden_images_and_unicode_spans(tmp_path):
+    p = make_xlsx_rich(tmp_path / "rich.xlsx")
+    parts, warnings = parse(p, "xlsx")
+    assert len(parts) == 3  # Q1, HiddenSheet, EmptySheet
+    assert_valid_parts(parts)
+
+    q1, hidden_part, empty_part = parts
+    assert q1.label == 'sheet "Q1"'
+    assert hidden_part.label == 'sheet "HiddenSheet"'
+    assert empty_part.label == 'sheet "EmptySheet"'
+    assert empty_part.text == ""
+    assert empty_part.spans == []
+
+    # Cell references must not be injected into part.text
+    for ref in ("A1", "B2", "B4", "C4"):
+        assert ref not in q1.text
+
+    by_loc = {s.location: (q1.text[s.start : s.end], s.detail) for s in q1.spans}
+    assert by_loc["A2"] == (UNICODE_VIETNAMESE, {})
+    assert by_loc["B2"] == ("0.3", {})  # no float noise from 0.1 + 0.2
+    assert by_loc["C2"][0] == "2026-03-15"
+    assert by_loc["D2"] == (UNICODE_COMBINING, {})
+    assert by_loc["B3"] == ("1250.5", {"number_format": "$#,##0.00"})
+    assert by_loc["C3"][0] == "2026-03-15T14:30:00"
+    assert by_loc["D3"] == (UNICODE_EMOJI, {})
+
+    # Cached formula shows cached value + detail formula & number_format
+    assert by_loc["B4"] == ("1250.8", {"formula": "=SUM(B2:B3)", "number_format": "$#,##0.00"})
+    # Uncached formula shows formula text itself + warning
+    assert by_loc["C4"] == ("=B3*2", {"formula": "=B3*2"})
+
+    # Hidden sheet included
+    h_loc = {s.location: hidden_part.text[s.start : s.end] for s in hidden_part.spans}
+    assert h_loc["A1"] == "Secret Adjustment"
+    assert h_loc["B1"] == "-50"
+
+    # Warnings name hidden sheet, hidden row, hidden column, uncached formula, and image
+    joined = " | ".join(warnings)
+    assert "HiddenSheet" in joined
+    assert "row" in joined.lower() and "3" in joined
+    assert "column" in joined.lower() and "D" in joined
+    assert "cached" in joined.lower() or "formula" in joined.lower()
+    assert "image" in joined.lower() and "1" in joined
+
+
+def test_xlsx_long_sheet_splits_with_row_ranges_in_label(tmp_path):
+    p = make_xlsx_rows(tmp_path / "long.xlsx", "Ledger", row_count=800, col_count=4)
+    parts, warnings = parse(p, "xlsx")
+    assert warnings == []
+    assert len(parts) >= 2
+    assert_valid_parts(parts)
+    assert parts[0].label.startswith('sheet "Ledger", rows 1-')
+    assert parts[-1].label.endswith("-800")
+
+
+def test_xlsx_hostile_sparse_limits_encrypted_legacy_macro_and_xml(tmp_path, monkeypatch):
+    # Sheet claiming 1,048,576 rows (dimension + row 1,048,576) but holding only 3 rows
+    sparse = make_xlsx_sparse_million_rows(tmp_path / "sparse.xlsx")
+    parts, warnings = parse(sparse, "xlsx")
+    assert warnings == []
+    assert len(parts) == 1
+    assert_valid_parts(parts)
+    by_loc = {s.location: parts[0].text[s.start : s.end] for s in parts[0].spans}
+    assert by_loc == {
+        "A1": "RowOne",
+        "B1": "10",
+        "A2": "RowTwo",
+        "B2": "20",
+        "A1048576": "RowLast",
+        "B1048576": "30",
+    }
+
+    # Per-sheet non-empty cell limit
+    small = make_xlsx_rows(tmp_path / "cells.xlsx", "Data", row_count=20, col_count=3)  # 60 cells
+    monkeypatch.setattr(parsers, "MAX_SHEET_CELLS", 50)
+    with pytest.raises(DocumentError, match="non-empty cells"):
+        parse(small, "xlsx")
+    monkeypatch.undo()
+
+    # Encrypted workbook
+    enc = make_encrypted_ooxml(tmp_path / "enc.xlsx")
+    with pytest.raises(DocumentError, match="encrypted|password"):
+        parse(enc, "xlsx")
+
+    # Legacy .xls
+    legacy = make_ole2_legacy(tmp_path / "old.xls", "xls")
+    with pytest.raises(DocumentError, match="Legacy"):
+        parse(legacy, "xlsx")
+
+    # Macro-enabled .xlsm
+    xlsm = tmp_path / "macro.xlsm"
+    xlsm.write_bytes(small.read_bytes())
+    with pytest.raises(DocumentError, match="Macro"):
+        parse(xlsm, "xlsx")
+
+    # Mislabelled DOCX passed as xlsx
+    mis = make_docx_rich(tmp_path / "actually_docx.xlsx")
+    with pytest.raises(DocumentError, match="does not match"):
+        parse(mis, "xlsx")
+
+    # Truncated xlsx
+    trunc = make_truncated_copy(small, tmp_path / "trunc.xlsx")
+    with pytest.raises(DocumentError, match="corrupt|truncated"):
+        parse(trunc, "xlsx")
+
+    # XXE in sheet XML
+    xxe = inject_xml_in_zip(small, tmp_path / "xxe.xlsx", "xl/worksheets/sheet1.xml", XXE_XML)
+    with pytest.raises(DocumentError, match="DTD|entity"):
+        parse(xxe, "xlsx")
+
+
+def test_pptx_slides_groups_tables_notes_images_and_unicode_spans(tmp_path):
+    p = make_pptx_rich(tmp_path / "deck.pptx")
+    parts, warnings = parse(p, "pptx")
+    assert len(parts) == 3
+    assert_valid_parts(parts)
+
+    s1, s2, s3 = parts
+    assert s1.label == "slide 1"
+    assert s2.label == "slide 2"
+    assert s2.text == ""
+    assert s2.spans == []
+    assert s3.label == "slide 3"
+
+    # Shape order on slide 1: title -> body -> group -> table -> notes
+    pos_title = s1.text.index("Quarterly Review")
+    pos_body = s1.text.index(UNICODE_VIETNAMESE)
+    pos_g1 = s1.text.index(f"Grouped A: {UNICODE_COMBINING}")
+    pos_g2 = s1.text.index("Grouped B: $500.00")
+    pos_tbl = s1.text.index(UNICODE_EMOJI)
+    pos_notes = s1.text.index("Presenter note: verify Q1 numbers")
+    assert pos_title < pos_body < pos_g1 < pos_g2 < pos_tbl < pos_notes
+
+    by_loc_1 = {s.location: s1.text[s.start : s.end] for s in s1.spans}
+    assert by_loc_1["title"] == "Quarterly Review"
+    assert by_loc_1["table 1, row 1, cell 1"] == "Metric"
+    assert by_loc_1["table 1, row 2, cell 1"] == UNICODE_EMOJI
+    assert by_loc_1["table 1, row 2, cell 2"] == "$9,900.00"
+    assert by_loc_1["notes"] == "Presenter note: verify Q1 numbers"
+
+    by_loc_3 = {s.location: s3.text[s.start : s.end] for s in s3.spans}
+    assert by_loc_3["title"] == "Closing"
+    assert by_loc_3["notes"] == "Thank the audience"
+
+    assert any("2" in w and "image" in w.lower() for w in warnings)
+
+
+def test_pptx_hostile_inputs(tmp_path, monkeypatch):
+    valid = make_pptx_rich(tmp_path / "valid.pptx")
+
+    # Slide count limit
+    monkeypatch.setattr(parsers, "MAX_SLIDES", 2)
+    with pytest.raises(DocumentError, match="slides"):
+        parse(valid, "pptx")
+    monkeypatch.undo()
+
+    # Zip bomb
+    bomb = make_zip_bomb(tmp_path / "bomb.pptx", uncompressed_mb=310, inner_name="ppt/presentation.xml")
+    with pytest.raises(DocumentError, match="uncompressed|limit|ratio"):
+        parse(bomb, "pptx")
+
+    # XXE in slide XML
+    xxe = inject_xml_in_zip(valid, tmp_path / "xxe.pptx", "ppt/slides/slide1.xml", XXE_XML)
+    with pytest.raises(DocumentError, match="DTD|entity"):
+        parse(xxe, "pptx")
+
+    # Truncated pptx
+    trunc = make_truncated_copy(valid, tmp_path / "trunc.pptx")
+    with pytest.raises(DocumentError, match="corrupt|truncated"):
+        parse(trunc, "pptx")
+
+    # Mislabelled xlsx as pptx
+    mis = make_xlsx_rows(tmp_path / "actually_xlsx.pptx", "Data", row_count=5, col_count=2)
+    with pytest.raises(DocumentError, match="does not match"):
+        parse(mis, "pptx")
+
+    # Legacy .ppt
+    legacy = make_ole2_legacy(tmp_path / "old.ppt", "ppt")
+    with pytest.raises(DocumentError, match="Legacy"):
+        parse(legacy, "pptx")
+
+    # Encrypted pptx
+    enc = make_encrypted_ooxml(tmp_path / "enc.pptx")
+    with pytest.raises(DocumentError, match="encrypted|password"):
+        parse(enc, "pptx")
+
+    # Macro-enabled .pptm
+    pptm = tmp_path / "macro.pptm"
+    pptm.write_bytes(valid.read_bytes())
+    with pytest.raises(DocumentError, match="Macro"):
+        parse(pptm, "pptx")
