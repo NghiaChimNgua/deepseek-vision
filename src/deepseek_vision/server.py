@@ -104,7 +104,7 @@ async def render_contact_sheet(path: str, pages: str | None = None) -> list[str 
     pages: pages to show, such as "1-3,7". Omit for all pages.
     """
     with _safe_errors():
-        png, shown = await asyncio.to_thread(pdf.render_contact_sheet, await _resolve_pdf(path), pages)
+        png, shown = await pdf.run_in_thread(pdf.render_contact_sheet, await _resolve_pdf(path), pages)
         return [f"Pages shown: {', '.join(map(str, shown))}", Image(data=png, format="png")]
 
 
@@ -117,7 +117,7 @@ async def render_page_zoom(path: str, page: int, dpi: int = 200) -> Image:
     dpi: resolution from 72 to 400.
     """
     with _safe_errors():
-        png = await asyncio.to_thread(pdf.render_page, await _resolve_pdf(path), page, dpi)
+        png = await pdf.run_in_thread(pdf.render_page, await _resolve_pdf(path), page, dpi)
         return Image(data=png, format="png")
 
 

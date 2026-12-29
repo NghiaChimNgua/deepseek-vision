@@ -15,7 +15,8 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
@@ -53,6 +54,7 @@ _GRACE_SECONDS = 5
 _REOPEN_PAGES = 20
 _TIME_EXIT, _MEMORY_EXIT = 71, 72
 _FAILED = "The PDF could not be processed."
+_STOPPED = "The call was cancelled."
 # -P keeps the working directory, which may hold downloaded files, off the child's import path.
 _CHILD = [sys.executable, "-P", "-m", "deepseek_vision.pdf"]
 
@@ -79,6 +81,9 @@ _HIDDEN = pdfium_c.FPDF_ANNOT_FLAG_HIDDEN | pdfium_c.FPDF_ANNOT_FLAG_NOVIEW
 
 # One child at a time, so that parallel calls cannot use several times the memory limit.
 _PDFIUM_LOCK = threading.Lock()
+# Set when the call that this thread works for is cancelled.
+_CANCELLED: ContextVar[threading.Event | None] = ContextVar("cancelled", default=None)
+_POLL_SECONDS = 0.1
 
 
 class DocumentError(Exception):
@@ -253,6 +258,46 @@ def _bound_scale(
     return max(scale, 1.0 / max(width_pts, height_pts))
 
 
+async def run_in_thread(function: Callable[..., Any], *arguments: Any) -> Any:
+    """``asyncio.to_thread``, except that cancelling the call also ends its child process or its wait for one."""
+    import asyncio  # only here, because it would delay the start of every child process
+
+    cancelled = threading.Event()
+    token = _CANCELLED.set(cancelled)
+    try:
+        return await asyncio.to_thread(function, *arguments)
+    finally:
+        cancelled.set()
+        _CANCELLED.reset(token)
+
+
+@contextlib.contextmanager
+def _turn(cancelled: threading.Event) -> Iterator[None]:
+    """Wait for the lock, and hold it."""
+    while not _PDFIUM_LOCK.acquire(timeout=_POLL_SECONDS):
+        if cancelled.is_set():
+            raise DocumentError(_STOPPED)
+    try:
+        if cancelled.is_set():
+            raise DocumentError(_STOPPED)
+        yield
+    finally:
+        _PDFIUM_LOCK.release()
+
+
+def _output(child: subprocess.Popen[bytes], seconds: float, cancelled: threading.Event) -> bytes:
+    """What the child writes until it ends."""
+    end = time.monotonic() + seconds
+    while True:
+        if cancelled.is_set():
+            raise DocumentError(_STOPPED)
+        try:
+            return child.communicate(timeout=min(_POLL_SECONDS, max(0, end - time.monotonic())))[0]
+        except subprocess.TimeoutExpired:
+            if time.monotonic() >= end:
+                raise
+
+
 def _run(operation: str, path: Path, *arguments: Any) -> tuple[Any, bytes]:
     """Run ``_<operation>`` in a child process and return its result, or raise ``DocumentError``."""
     return run_child(_CHILD, "PDF", "Try fewer pages, a lower dpi or a smaller PDF.", operation, path, *arguments)
@@ -265,16 +310,21 @@ def run_child(
     failed = f"The {kind} could not be processed."
     request = json.dumps([operation, MAX_SECONDS, MAX_MEMORY, str(path), *arguments])
     environment = {name: value for name, value in os.environ.items() if name != "DEEPSEEK_API_KEY"}
-    with _PDFIUM_LOCK:
+    cancelled = _CANCELLED.get() or threading.Event()
+    output = b""
+    with _turn(cancelled):
         try:
-            child = subprocess.run(
+            with subprocess.Popen(
                 [*command, request],
                 stdin=subprocess.DEVNULL,  # never the MCP protocol stream
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,  # may quote the document
                 env=environment,
-                timeout=MAX_SECONDS + _GRACE_SECONDS,
-            )
+            ) as child:
+                try:
+                    output = _output(child, MAX_SECONDS + _GRACE_SECONDS, cancelled)
+                finally:
+                    child.kill()  # does nothing if it has ended
             status = child.returncode
         except subprocess.TimeoutExpired:
             status = _TIME_EXIT
@@ -289,7 +339,7 @@ def run_child(
     if status != 0:
         raise DocumentError(failed)
     # The child read an untrusted file, so its answer is only parsed as JSON and checked, never unpickled.
-    header, _, data = child.stdout.partition(b"\n")
+    header, _, data = output.partition(b"\n")
     try:
         answer = json.loads(header)
         if "error" in answer:

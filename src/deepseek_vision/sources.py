@@ -19,7 +19,7 @@ from typing import Any, NamedTuple
 from urllib.parse import unquote, urlsplit
 
 from .documents import Document, pdf_document, read_document, short_name
-from .pdf import ROOT_ENV_VAR, DocumentError, extract_pages, resolve_document, resolve_path
+from .pdf import ROOT_ENV_VAR, DocumentError, extract_pages, resolve_document, resolve_path, run_in_thread
 
 SCHEMA_VERSION = 1
 MAX_DEPTH = 5
@@ -121,7 +121,7 @@ async def open_document(
             raise DocumentError("The document changed while it was being read. Try again.")
         return document
 
-    document = await asyncio.to_thread(read)
+    document = await run_in_thread(read)
     warnings = [*(source.warnings or []), *document.warnings]
     if source.type == "web_page" and not any(part.text for part in document.parts.values()):
         warnings.append(
