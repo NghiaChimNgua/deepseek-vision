@@ -63,7 +63,7 @@ async def test_unknown_argument_is_refused_before_anything_is_sent(sent, tool, a
 async def test_schemas_allow_no_other_arguments():
     async with Client(server.mcp) as client:
         schemas = {tool.name: tool.input_schema for tool in (await client.list_tools()).tools}
-    assert len(schemas) == 4
+    assert len(schemas) == 6
     assert all(schema["additionalProperties"] is False for schema in schemas.values())
     assert schemas["verify_quotes"]["$defs"]["Quote"]["additionalProperties"] is False
 
