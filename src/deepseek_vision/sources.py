@@ -5,6 +5,7 @@ import atexit
 import hashlib
 import os
 import re
+import secrets
 import shutil
 import tempfile
 import threading
@@ -475,7 +476,7 @@ def _remember(file: Path | None, source: Source, content: str | None) -> Source:
     """Make the ID usable, and move a download into the store. The caller calls ``_evict`` afterwards."""
     with _lock:
         while (known := _known.get(source.id)) and (known[1].origin, known[2]) != (source.origin, content):
-            source = source._replace(id=_make_id(source.id, content))  # somebody else's ID: never replace it
+            source = source._replace(id="src_" + secrets.token_hex(6))  # the ID of another source is never reused
         if file:
             file = file.rename(_store_folder() / source.id)
         _known.pop(source.id, None)
