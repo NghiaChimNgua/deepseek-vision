@@ -129,6 +129,7 @@ Returns one page as a PNG, at 72 to 400 dpi. Example: `{"path": "scan.pdf", "pag
 - A small `mismatch` may only be rounding of the printed values; its description then says so.
 - If a PDF's text layer stores a superscript as an ordinary digit, `10²` reads as `102`. Check such values with `render_page_zoom`.
 - One request accepts up to 200,000 characters. Larger selections are refused, never truncated.
+- DeepSeek's answer has a maximum length (32,768 tokens). Four pages of dense financial statements used about three quarters of it, so read long statements about four pages per call. A cut-off answer gives an error, but the request is still charged.
 - Failed requests are not retried, because a retry can cost money. DeepSeek's thinking mode is turned off to limit cost.
 
 ## Tests
@@ -137,4 +138,4 @@ Returns one page as a PNG, at 72 to 400 dpi. Example: `{"path": "scan.pdf", "pag
 uv run pytest
 ```
 
-The automated tests use mocked responses, block network access and never call the DeepSeek API. Separately, all four modes were tried by hand against the live API (`deepseek-flash`, December 2026) with a few short synthetic PDFs. One public document each was also tried in `finance` (Apple financial statements), `contract` (UN general conditions, 4 pages) and `general` (a Federal Reserve statement) mode, and every extracted value was correct; `trade_docs` was tried only with synthetic PDFs. The finance instruction about stated units worked in one live request. The newer one about periods in names has not been tried live.
+The automated tests use mocked responses, block network access and never call the DeepSeek API. Separately, all four modes were tried by hand against the live API (`deepseek-flash`, December 2026) with a few short synthetic PDFs. One public document each was also tried in `finance` (Apple financial statements), `contract` (UN general conditions, 4 pages) and `general` (a Federal Reserve statement) mode, and every extracted value was correct; `trade_docs` was tried only with synthetic PDFs. The finance instructions about stated units and about periods in names both worked in a live request on the Apple statements.

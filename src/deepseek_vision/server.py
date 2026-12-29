@@ -77,7 +77,8 @@ async def extract_document(path: str, mode: extract.Mode = "general", pages: str
 
     path: PDF path, absolute or relative to the document root.
     mode: finance, contract, trade_docs or general.
-    pages: pages to read, such as "1-3,7". Omit for all pages.
+    pages: pages to read, such as "1-3,7". Omit for all pages. Read long financial statements about four pages per
+        call: an answer that gets too long is cut off and gives an error, but is still charged.
     """
     with _safe_errors():
         return await extract.extract_document(path, mode, pages)
