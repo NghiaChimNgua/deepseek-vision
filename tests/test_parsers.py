@@ -842,3 +842,190 @@ def test_additional_hostile_and_edge_cases(tmp_path):
     assert by_loc["B1"] == "FALSE"
     assert by_loc["C1"] == "0"
     assert any("2-4, 7" in w for w in warnings)
+
+
+def test_html_no_gluing_across_blocks_cells_links_custom_elements_and_options(tmp_path):
+    cases = [
+        (
+            "cell_paras",
+            "<table><tr><td>Paid</td><td><p>100</p><p>200</p></td></tr></table>",
+            ["Paid", "100", "200"],
+            ["100200"],
+        ),
+        (
+            "cell_divs",
+            "<table><tr><td><div>12</div><div>34</div></td></tr></table>",
+            ["12", "34"],
+            ["1234"],
+        ),
+        (
+            "nested_table",
+            "<table><tr><td>Outer</td><td><table><tr><td>1</td><td>2</td></tr>"
+            "<tr><td>3</td><td>4</td></tr></table></td></tr></table>",
+            ["Outer", "1", "2", "3", "4"],
+            ["1234", "12", "34"],
+        ),
+        (
+            "link_card",
+            "<a href='x'><div>Price</div><div>100</div><div>20% off</div></a>",
+            ["Price", "100", "20% off"],
+            ["Price100", "10020%"],
+        ),
+        (
+            "custom_el",
+            "<app-root><p>Total 50</p><p>75 items</p><table><tr><td>A</td><td>9</td></tr></table></app-root>",
+            ["Total 50", "75 items", "A", "9"],
+            ["5075", "itemsA", "A9"],
+        ),
+        (
+            "my_row",
+            "<my-row><div>30</div><div>40</div></my-row>",
+            ["30", "40"],
+            ["3040"],
+        ),
+        (
+            "options_controls",
+            "<select><option>10</option><option>20</option></select><button>Buy</button><label>Qty</label>",
+            ["10", "20", "Buy", "Qty"],
+            ["1020", "20Buy", "BuyQty"],
+        ),
+    ]
+    for name, body, expected_tokens, forbidden in cases:
+        p = make_html(tmp_path / f"{name}.html", f"<html><body>{body}</body></html>")
+        parts, _ = parse(p, "html")
+        assert_valid_parts(parts)
+        full = "\n".join(pt.text for pt in parts)
+        for bad in forbidden:
+            assert bad not in full, f"{name}: glued {bad!r} in {full!r}"
+        pos = -1
+        for tok in expected_tokens:
+            nxt = full.find(tok, pos + 1)
+            assert nxt != -1, f"{name}: missing {tok!r} in {full!r}"
+            pos = nxt
+
+    # Custom element preserves inner paragraph & table locations
+    p_custom = make_html(
+        tmp_path / "custom_loc.html",
+        "<html><body><app-root><p>Total 50</p><table><tr><td>A</td><td>9</td></tr></table></app-root></body></html>",
+    )
+    parts, _ = parse(p_custom, "html")
+    locs = {s.location: parts[0].text[s.start : s.end] for s in parts[0].spans}
+    assert locs["paragraph 1"] == "Total 50"
+    assert locs["table 1, row 1, cell 1"] == "A"
+    assert locs["table 1, row 1, cell 2"] == "9"
+
+
+def test_html_empty_cells_and_colspan_preserve_columns(tmp_path):
+    p = make_html(
+        tmp_path / "empty_cols.html",
+        "<html><body><table>"
+        "<tr><th>Item</th><th>2025</th><th>2026</th></tr>"
+        "<tr><td>Rent</td><td></td><td>500</td></tr>"
+        "<tr><th colspan='2'>Group</th><th>Total</th></tr>"
+        "</table></body></html>",
+    )
+    parts, _ = parse(p, "html")
+    assert_valid_parts(parts)
+    lines = parts[0].text.splitlines()
+    assert lines[0] == "Item | 2025 | 2026"
+    assert lines[1] == "Rent |  | 500"
+    assert lines[2] == "Group |  | Total"
+    by_loc = {s.location: parts[0].text[s.start : s.end] for s in parts[0].spans}
+    assert by_loc["table 1, row 2, cell 1"] == "Rent"
+    assert "table 1, row 2, cell 2" not in by_loc
+    assert by_loc["table 1, row 2, cell 3"] == "500"
+
+
+def test_html_superscript_after_digit_and_strikethrough_warning(tmp_path):
+    p = make_html(
+        tmp_path / "sup_strike.html",
+        "<html><body>"
+        "<p>Amount 1,000<sup>1</sup> and 10<sup>2</sup> and m<sup>2</sup></p>"
+        "<p>Price <del>$100</del> <s>$90</s> $80</p>"
+        "</body></html>",
+    )
+    parts, warnings = parse(p, "html")
+    assert_valid_parts(parts)
+    assert "1,000^1" in parts[0].text
+    assert "10^2" in parts[0].text
+    assert "m2" in parts[0].text
+    assert "1,0001" not in parts[0].text
+    assert "102" not in parts[0].text
+    assert any("struck" in w.lower() or "strike" in w.lower() for w in warnings)
+
+
+def test_html_declared_charset_and_utf8_bom_precedence(tmp_path):
+    raw_1251 = "<html><head><meta charset=windows-1251></head><body><p>Итого 100</p></body></html>".encode("cp1251")
+    p1 = tmp_path / "cp1251.html"
+    p1.write_bytes(raw_1251)
+    parts, warnings = parse(p1, "html")
+    assert_valid_parts(parts)
+    assert parts[0].text == "Итого 100"
+    assert warnings == []
+
+    raw_equiv = (
+        '<html><head><meta http-equiv="Content-Type" content="text/html; charset=windows-1251"></head>'
+        "<body><p>Сумма 200</p></body></html>"
+    ).encode("cp1251")
+    p2 = tmp_path / "equiv.html"
+    p2.write_bytes(raw_equiv)
+    parts2, warnings2 = parse(p2, "html")
+    assert parts2[0].text == "Сумма 200"
+    assert warnings2 == []
+
+    # UTF-8 BOM must win over <meta charset=windows-1251>
+    raw_bom = b"\xef\xbb\xbf" + (
+        "<html><head><meta charset=windows-1251></head><body><p>Итого 300</p></body></html>"
+    ).encode("utf-8")
+    p3 = tmp_path / "bom_wins.html"
+    p3.write_bytes(raw_bom)
+    parts3, warnings3 = parse(p3, "html")
+    assert parts3[0].text == "Итого 300"
+    assert warnings3 == []
+
+
+def test_html_random_nested_property_no_gluing_no_loss(tmp_path):
+    """Property test: random nested HTML tokens come out separated, in order, exactly once."""
+    import random
+    import re
+
+    rng = random.Random(20261230)
+    containers = ["div", "section", "a", "my-card", "app-box", "p", "li", "button", "label"]
+
+    for trial in range(15):
+        tokens: list[str] = []
+
+        def next_tok() -> str:
+            t = f"TOK{len(tokens):04d}"
+            tokens.append(t)
+            return t
+
+        def build(depth: int) -> str:
+            if depth >= 4 or (depth > 0 and rng.random() < 0.35):
+                kind = rng.choice(["block", "select", "table", "br_inline", "link_card"])
+                if kind == "select":
+                    return f"<select><option>{next_tok()}</option><option>{next_tok()}</option></select>"
+                if kind == "table":
+                    return (
+                        f"<table><tr><td><div>{next_tok()}</div><div>{next_tok()}</div></td>"
+                        f"<td>{next_tok()}</td></tr></table>"
+                    )
+                if kind == "br_inline":
+                    return f"<div><span>{next_tok()}</span><br><b>{next_tok()}</b></div>"
+                if kind == "link_card":
+                    return f"<a href='x'><div>{next_tok()}</div><div>{next_tok()}</div></a>"
+                return f"<div>{next_tok()}</div>"
+            tag = rng.choice(containers)
+            if tag == "li":
+                inner = "".join(build(depth + 1) for _ in range(rng.randint(1, 3)))
+                return f"<ul><li>{inner}</li></ul>"
+            inner = "".join(build(depth + 1) for _ in range(rng.randint(2, 3)))
+            return f"<{tag}>{inner}</{tag}>"
+
+        body = "".join(build(0) for _ in range(4))
+        p = make_html(tmp_path / f"rand_{trial}.html", f"<html><body>{body}</body></html>")
+        parts, _ = parse(p, "html")
+        assert_valid_parts(parts)
+        full = "\n".join(pt.text for pt in parts)
+        found = re.findall(r"\bTOK\d{4}\b", full)
+        assert found == tokens, f"trial {trial}: mismatch\nfull={full!r}\nfound={found}\nexpected={tokens}"
