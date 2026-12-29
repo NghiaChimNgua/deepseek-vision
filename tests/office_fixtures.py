@@ -359,3 +359,43 @@ def make_xlsx_rows(path: Path, sheet_name: str, row_count: int, col_count: int =
         ws.append([f"R{r}C{c}_item_value" if c == 1 else r * c for c in range(1, col_count + 1)])
     wb.save(path)
     return path
+
+
+def make_pptx_rich(path: Path) -> Path:
+    """Create a PPTX with titles, body text, grouped shapes, tables, pictures, empty slide, and speaker notes."""
+    from pptx import Presentation
+    from pptx.util import Inches
+
+    prs = Presentation()
+    # Slide 1: rich content
+    s1 = prs.slides.add_slide(prs.slide_layouts[1])
+    s1.shapes.title.text = "Quarterly Review"
+    s1.placeholders[1].text = UNICODE_VIETNAMESE
+
+    grp = s1.shapes.add_group_shape()
+    tb1 = grp.shapes.add_textbox(Inches(1), Inches(2), Inches(3), Inches(1))
+    tb1.text_frame.text = f"Grouped A: {UNICODE_COMBINING}"
+    tb2 = grp.shapes.add_textbox(Inches(4), Inches(2), Inches(3), Inches(1))
+    tb2.text_frame.text = "Grouped B: $500.00"
+    grp.shapes.add_picture(io.BytesIO(make_tiny_png_bytes()), Inches(1), Inches(3), Inches(1), Inches(1))
+
+    tbl_shape = s1.shapes.add_table(2, 2, Inches(1), Inches(4), Inches(6), Inches(1.5))
+    tbl = tbl_shape.table
+    tbl.cell(0, 0).text = "Metric"
+    tbl.cell(0, 1).text = "Value"
+    tbl.cell(1, 0).text = UNICODE_EMOJI
+    tbl.cell(1, 1).text = "$9,900.00"
+
+    s1.shapes.add_picture(io.BytesIO(make_tiny_png_bytes()), Inches(7), Inches(1), Inches(1), Inches(1))
+    s1.notes_slide.notes_text_frame.text = "Presenter note: verify Q1 numbers"
+
+    # Slide 2: completely blank slide
+    prs.slides.add_slide(prs.slide_layouts[6])
+
+    # Slide 3: closing slide with notes
+    s3 = prs.slides.add_slide(prs.slide_layouts[5])
+    s3.shapes.title.text = "Closing"
+    s3.notes_slide.notes_text_frame.text = "Thank the audience"
+
+    prs.save(path)
+    return path

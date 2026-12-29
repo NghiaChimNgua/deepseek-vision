@@ -1439,6 +1439,145 @@ def _parse_xlsx(path: Path) -> tuple[list[PartTuple], list[str]]:
     return all_parts or [PartTuple("workbook", "", [])], warnings
 
 
+def _pptx_table_cell_text(tc_el: etree._Element) -> str:
+    """Extract paragraph text from one DrawingML <a:tc> table cell."""
+    p_tag = f"{{{_A_NS}}}p"
+    r_tag = f"{{{_A_NS}}}r"
+    t_tag = f"{{{_A_NS}}}t"
+    br_tag = f"{{{_A_NS}}}br"
+    fld_tag = f"{{{_A_NS}}}fld"
+
+    paras: list[str] = []
+    tx_body = tc_el.find(f"{{{_A_NS}}}txBody")
+    if tx_body is None:
+        return ""
+    for p_el in tx_body.findall(p_tag):
+        pieces: list[str] = []
+        for child in p_el:
+            if child.tag in (r_tag, fld_tag):
+                t_el = child.find(t_tag)
+                if t_el is not None and t_el.text:
+                    pieces.append(t_el.text)
+            elif child.tag == br_tag:
+                pieces.append(" ")
+        txt = "".join(pieces).strip()
+        if txt:
+            paras.append(txt)
+    return " ".join(paras)
+
+
+def _parse_pptx(path: Path) -> tuple[list[PartTuple], list[str]]:
+    """Parse a PPTX presentation with one part per slide, grouped shapes, tables, and speaker notes."""
+    from pptx import Presentation
+    from pptx.enum.shapes import MSO_SHAPE_TYPE
+
+    _validate_ooxml_zip(path, "pptx")
+    warnings: list[str] = []
+    try:
+        prs = Presentation(str(path))
+    except Exception:
+        raise DocumentError("The pptx file is corrupt or could not be opened.") from None
+
+    slides = list(prs.slides)
+    if len(slides) > MAX_SLIDES:
+        raise DocumentError(f"The presentation has more than {MAX_SLIDES} slides, which is the limit.")
+
+    all_parts: list[PartTuple] = []
+    total_chars = 0
+    image_count = 0
+
+    for slide_num, slide in enumerate(slides, start=1):
+        title_shape = slide.shapes.title
+        shape_num = 0
+        group_num = 0
+        table_num = 0
+
+        def iter_slide_blocks() -> Iterable[Block]:
+            nonlocal image_count, shape_num, group_num, table_num
+            # Iterative DFS over shapes and nested groups (depth capped at 64).
+            stack: list[tuple[object, str, int]] = [(s, "", 0) for s in reversed(list(slide.shapes))]
+            while stack:
+                shape, grp_prefix, depth = stack.pop()
+                stype = shape.shape_type
+                if stype == MSO_SHAPE_TYPE.PICTURE:
+                    image_count += 1
+                    continue
+                if stype == MSO_SHAPE_TYPE.GROUP:
+                    if depth < 64:
+                        group_num += 1
+                        prefix = f"{grp_prefix}group {group_num}, "
+                        for child in reversed(list(shape.shapes)):
+                            stack.append((child, prefix, depth + 1))
+                    continue
+
+                if shape.has_table:
+                    table_num += 1
+                    tbl_el = shape.table._tbl
+                    tr_tag = f"{{{_A_NS}}}tr"
+                    tc_tag = f"{{{_A_NS}}}tc"
+                    for r_idx, tr in enumerate(tbl_el.findall(tr_tag), start=1):
+                        items: list[tuple[str, str, dict[str, str]]] = []
+                        c_idx = 0
+                        for tc in tr.findall(tc_tag):
+                            c_idx += 1
+                            if tc.get("hMerge") in ("1", "true") or tc.get("vMerge") in ("1", "true"):
+                                continue
+                            cell_txt = _pptx_table_cell_text(tc)
+                            if cell_txt:
+                                loc = f"{grp_prefix}table {table_num}, row {r_idx}, cell {c_idx}"
+                                items.append((cell_txt, loc, {}))
+                        block = _join_cells(items)
+                        if block.text:
+                            yield block
+                    continue
+
+                if shape.has_text_frame:
+                    paras = [p.text.replace("\r\n", "\n").replace("\r", "\n").strip() for p in shape.text_frame.paragraphs]
+                    paras = [p for p in paras if p]
+                    if not paras:
+                        continue
+                    if shape == title_shape:
+                        base_loc = "title"
+                    else:
+                        shape_num += 1
+                        base_loc = f"{grp_prefix}shape {shape_num}"
+                    for p_idx, p_txt in enumerate(paras, start=1):
+                        loc = base_loc if len(paras) == 1 else f"{base_loc}, paragraph {p_idx}"
+                        yield Block(p_txt, [(0, len(p_txt), loc, {})], None)
+
+            if slide.has_notes_slide:
+                notes_tf = slide.notes_slide.notes_text_frame
+                if notes_tf is not None:
+                    for p in notes_tf.paragraphs:
+                        n_txt = p.text.replace("\r\n", "\n").replace("\r", "\n").strip()
+                        if n_txt:
+                            yield Block(n_txt, [(0, len(n_txt), "notes", {})], None)
+
+        def label_slide(_base: str | None, split: int, _spans: list[SpanTuple], _first: int, _last: int) -> str:
+            return f"slide {slide_num} (part {split + 1})"
+
+        slide_parts = _assemble_parts(
+            iter_slide_blocks(),
+            label_part=label_slide,
+            empty_label=f"slide {slide_num}",
+        )
+        if len(slide_parts) == 1:
+            only = slide_parts[0]
+            slide_parts = [PartTuple(f"slide {slide_num}", only.text, only.spans)]
+
+        for part in slide_parts:
+            total_chars += len(part.text)
+            if total_chars > MAX_TEXT_CHARS:
+                raise DocumentError(
+                    f"The document holds more than {MAX_TEXT_CHARS:,} characters of text, which is the limit."
+                )
+        all_parts.extend(slide_parts)
+
+    if image_count:
+        warnings.append(f"Skipped {image_count} image(s); images are not read (no OCR).")
+    return all_parts or [PartTuple("presentation", "", [])], warnings
+
+
 _PARSERS: dict[str, Callable[[Path], tuple[list[PartTuple], list[str]]]] = {
     "txt": lambda path: _parse_lines(path, "txt"),
     "md": lambda path: _parse_lines(path, "md"),
@@ -1446,6 +1585,7 @@ _PARSERS: dict[str, Callable[[Path], tuple[list[PartTuple], list[str]]]] = {
     "html": _parse_html,
     "docx": _parse_docx,
     "xlsx": _parse_xlsx,
+    "pptx": _parse_pptx,
 }
 
 

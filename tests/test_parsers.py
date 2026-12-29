@@ -20,6 +20,7 @@ from office_fixtures import (
     make_macro_zip,
     make_md,
     make_ole2_legacy,
+    make_pptx_rich,
     make_tiny_png_bytes,
     make_too_many_members_zip,
     make_truncated_copy,
@@ -625,3 +626,85 @@ def test_xlsx_hostile_sparse_limits_encrypted_legacy_macro_and_xml(tmp_path, mon
     xxe = inject_xml_in_zip(small, tmp_path / "xxe.xlsx", "xl/worksheets/sheet1.xml", XXE_XML)
     with pytest.raises(DocumentError, match="DTD|entity"):
         parse(xxe, "xlsx")
+
+
+def test_pptx_slides_groups_tables_notes_images_and_unicode_spans(tmp_path):
+    p = make_pptx_rich(tmp_path / "deck.pptx")
+    parts, warnings = parse(p, "pptx")
+    assert len(parts) == 3
+    assert_valid_parts(parts)
+
+    s1, s2, s3 = parts
+    assert s1.label == "slide 1"
+    assert s2.label == "slide 2"
+    assert s2.text == ""
+    assert s2.spans == []
+    assert s3.label == "slide 3"
+
+    # Shape order on slide 1: title -> body -> group -> table -> notes
+    pos_title = s1.text.index("Quarterly Review")
+    pos_body = s1.text.index(UNICODE_VIETNAMESE)
+    pos_g1 = s1.text.index(f"Grouped A: {UNICODE_COMBINING}")
+    pos_g2 = s1.text.index("Grouped B: $500.00")
+    pos_tbl = s1.text.index(UNICODE_EMOJI)
+    pos_notes = s1.text.index("Presenter note: verify Q1 numbers")
+    assert pos_title < pos_body < pos_g1 < pos_g2 < pos_tbl < pos_notes
+
+    by_loc_1 = {s.location: s1.text[s.start : s.end] for s in s1.spans}
+    assert by_loc_1["title"] == "Quarterly Review"
+    assert by_loc_1["table 1, row 1, cell 1"] == "Metric"
+    assert by_loc_1["table 1, row 2, cell 1"] == UNICODE_EMOJI
+    assert by_loc_1["table 1, row 2, cell 2"] == "$9,900.00"
+    assert by_loc_1["notes"] == "Presenter note: verify Q1 numbers"
+
+    by_loc_3 = {s.location: s3.text[s.start : s.end] for s in s3.spans}
+    assert by_loc_3["title"] == "Closing"
+    assert by_loc_3["notes"] == "Thank the audience"
+
+    assert any("2" in w and "image" in w.lower() for w in warnings)
+
+
+def test_pptx_hostile_inputs(tmp_path, monkeypatch):
+    valid = make_pptx_rich(tmp_path / "valid.pptx")
+
+    # Slide count limit
+    monkeypatch.setattr(parsers, "MAX_SLIDES", 2)
+    with pytest.raises(DocumentError, match="slides"):
+        parse(valid, "pptx")
+    monkeypatch.undo()
+
+    # Zip bomb
+    bomb = make_zip_bomb(tmp_path / "bomb.pptx", uncompressed_mb=310, inner_name="ppt/presentation.xml")
+    with pytest.raises(DocumentError, match="uncompressed|limit|ratio"):
+        parse(bomb, "pptx")
+
+    # XXE in slide XML
+    xxe = inject_xml_in_zip(valid, tmp_path / "xxe.pptx", "ppt/slides/slide1.xml", XXE_XML)
+    with pytest.raises(DocumentError, match="DTD|entity"):
+        parse(xxe, "pptx")
+
+    # Truncated pptx
+    trunc = make_truncated_copy(valid, tmp_path / "trunc.pptx")
+    with pytest.raises(DocumentError, match="corrupt|truncated"):
+        parse(trunc, "pptx")
+
+    # Mislabelled xlsx as pptx
+    mis = make_xlsx_rows(tmp_path / "actually_xlsx.pptx", "Data", row_count=5, col_count=2)
+    with pytest.raises(DocumentError, match="does not match"):
+        parse(mis, "pptx")
+
+    # Legacy .ppt
+    legacy = make_ole2_legacy(tmp_path / "old.ppt", "ppt")
+    with pytest.raises(DocumentError, match="Legacy"):
+        parse(legacy, "pptx")
+
+    # Encrypted pptx
+    enc = make_encrypted_ooxml(tmp_path / "enc.pptx")
+    with pytest.raises(DocumentError, match="encrypted|password"):
+        parse(enc, "pptx")
+
+    # Macro-enabled .pptm
+    pptm = tmp_path / "macro.pptm"
+    pptm.write_bytes(valid.read_bytes())
+    with pytest.raises(DocumentError, match="Macro"):
+        parse(pptm, "pptx")
