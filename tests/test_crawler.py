@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import json
 import os
+import re
 import signal
 import socket
 import ssl
@@ -671,6 +672,45 @@ def test_browser_crawl_follows_the_same_rules(site, run):
     assert "robots.txt" in by_path["/to-secret"]["error"]
     assert result["read"]("/download?id=7") == PDF
     assert by_path["/redirect"]["final_url"] == site.url + "/target"
+
+
+@pytest.mark.usefixtures("chromium")
+def test_the_browser_requests_nothing_out_of_scope(site, run):
+    """Every hop is checked before it is requested, also if the last one is allowed again."""
+    away = f"http://localhost:{site.port}"
+    site.pages |= {
+        "/bounce": (302, {"Location": f"{away}/bounce-back"}, b""),
+        "/bounce-back": (302, {"Location": f"{site.url}/a"}, b""),
+        "/refresh": html("x", f'<meta http-equiv="refresh" content="0;url={away}/outside">'),
+        "/script": html(f'<script>location = "{away}/outside"</script>'),
+        "/script-secret": html('<script>location = "/secret/x"</script>'),
+        "/popup": html(f'<p>Popup</p><script>window.open("{away}/outside"); window.open("/secret/x")</script>'),
+    }
+    refused = ["/bounce", "/refresh", "/script", "/script-secret", "/to-secret"]
+    site.pages["/"] = html(links(*refused, "/popup"))
+    result = run(max_depth=1, render_js=True, allowed_domains=["127.0.0.1"])
+    assert statuses(result) == {"/": "ready", "/popup": "ready"} | dict.fromkeys(refused, "failed")
+    for path in refused:
+        assert re.search("robots.txt" if "secret" in path else "outside the allowed", result["by_path"][path]["error"])
+    assert not {"/bounce-back", "/outside", "/secret/x"} & set(site.paths())
+
+
+@pytest.mark.usefixtures("chromium")
+def test_the_browser_does_not_render_documents(site, run):
+    site.pages |= {
+        "/plain": (200, {"Content-Type": "text/plain"}, b"Plain text"),
+        "/data": (200, {"Content-Type": "application/json"}, b"{}"),
+        "/to-plain": (302, {"Location": "/plain"}, b""),
+        "/to-data": (302, {"Location": "/data"}, b""),
+        "/starts-download": html("<p>Thanks</p>", '<meta http-equiv="refresh" content="0;url=/plain">'),
+    }
+    site.pages["/"] = html(links("/to-plain", "/to-data", "/starts-download"))
+    result = run(max_depth=1, render_js=True, download_documents=True)
+    item = result["by_path"]["/to-plain"]
+    assert (item["kind"], item["mime_type"], item["final_url"]) == ("document", "text/plain", site.url + "/plain")
+    assert result["read"]("/to-plain") == b"Plain text"
+    assert "'application/json' is not supported" in result["by_path"]["/to-data"]["error"]
+    assert b"Thanks" in result["read"]("/starts-download")
 
 
 @pytest.mark.usefixtures("chromium")
