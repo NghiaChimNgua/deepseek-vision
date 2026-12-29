@@ -1567,10 +1567,10 @@ def test_csv_title_row_above_table_does_not_disqualify_semicolon_or_tab(tmp_path
     assert lines[2] == "a | 1,5 | 2,5"
     assert lines[3] == "b | 3,5 | 4,5"
 
-    # Comma CSV with a single stray unquoted semicolon must still choose comma
-    p2 = make_csv(tmp_path / "stray_semi.csv", "a,b\n1,2;3\n4,5\n6,7\n")
-    parts2, _ = parse(p2, "csv")
-    assert parts2[0].text.splitlines()[1] == "1 | 2;3"
+    # Comma CSV with quoted semicolons must still choose comma (not split inside quotes)
+    p3 = make_csv(tmp_path / "quoted_semi.csv", 'name,note\nx,"a;b"\ny,"c;d"\n')
+    parts3, _ = parse(p3, "csv")
+    assert parts3[0].text.splitlines() == ["name | note", "x | a;b", "y | c;d"]
 
 
 def test_docx_math_structure_gridbefore_ptab_sym_ruby_fnref_and_multirun_sup(tmp_path):
@@ -1698,3 +1698,37 @@ def test_xlsx_literal_17_digit_int_and_docx_linear_time_superscripts(tmp_path):
     assert_valid_parts(parts)
     assert elapsed < 2.0
     assert parts[0].text.startswith("1^21^2")
+
+
+def test_pptx_alternate_content_preserves_order_and_inside_groups(tmp_path):
+    from lxml import etree
+    from pptx import Presentation
+    from pptx.util import Inches
+
+    mc_ns = "http://schemas.openxmlformats.org/markup-compatibility/2006"
+    prs = Presentation()
+    s = prs.slides.add_slide(prs.slide_layouts[6])
+    tb1 = s.shapes.add_textbox(Inches(1), Inches(1), Inches(2), Inches(1))
+    tb1.text_frame.text = "FIRST_ALT"
+    tb2 = s.shapes.add_textbox(Inches(1), Inches(2), Inches(2), Inches(1))
+    tb2.text_frame.text = "SECOND_NORMAL"
+    grp = s.shapes.add_group_shape()
+    gtb = grp.shapes.add_textbox(Inches(1), Inches(3), Inches(2), Inches(1))
+    gtb.text_frame.text = "THIRD_GROUPED_ALT"
+
+    # Wrap tb1 (slide-level) and gtb (inside group) in mc:AlternateContent
+    for shape in (tb1, gtb):
+        el = shape._element
+        parent = el.getparent()
+        alt = etree.fromstring(
+            f'<mc:AlternateContent xmlns:mc="{mc_ns}">'
+            '<mc:Choice Requires="a14"/><mc:Fallback/></mc:AlternateContent>'
+        )
+        parent.replace(el, alt)
+        alt[0].append(el)
+
+    p = tmp_path / "alt_order.pptx"
+    prs.save(p)
+    parts, _ = parse(p, "pptx")
+    assert_valid_parts(parts)
+    assert parts[0].text.splitlines() == ["FIRST_ALT", "SECOND_NORMAL", "THIRD_GROUPED_ALT"]

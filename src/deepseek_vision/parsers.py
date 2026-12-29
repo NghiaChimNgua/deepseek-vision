@@ -461,23 +461,27 @@ def _sniff_csv_delimiter(text: str) -> str:
         return ","
 
     best_delim: str | None = None
-    best_score: tuple[int, int, int, int] = (-1, -1, -1, -99)
+    best_score: tuple[int, int, int, int, int] = (-1, -1, -1, -1, -99)
     for priority, delim in enumerate(_CSV_DELIMITERS):
         counts: list[int] = []
+        unbalanced_quotes = False
         try:
             reader = csv.reader(io.StringIO("\n".join(sample_lines), newline=""), delimiter=delim)
             for row in reader:
                 if row:
                     counts.append(len(row))
+                    if any(cell.count('"') % 2 == 1 for cell in row):
+                        unbalanced_quotes = True
         except csv.Error:
             continue
         # Judge delimiters on multi-column rows so title/section lines above a table do not disqualify them.
         multi = [c for c in counts if c >= 2]
         if not multi:
             continue
+        clean_quotes = 0 if unbalanced_quotes else 1
         consistent = 1 if len(set(multi)) == 1 else 0
         has_coverage = 1 if (len(multi) >= 2 or len(multi) == len(counts)) else 0
-        score = (has_coverage and consistent, consistent, has_coverage, -priority)
+        score = (clean_quotes and has_coverage and consistent, clean_quotes, len(multi), consistent, -priority)
         if score > best_score:
             best_score = score
             best_delim = delim
@@ -2477,115 +2481,145 @@ def _parse_pptx(path: Path) -> tuple[list[PartTuple], list[str]]:
         chart_num = 0
         alt_num = 0
 
+        def iter_table_xml(tbl_el: etree._Element, grp_prefix: str) -> Iterable[Block]:
+            nonlocal table_num, huge_spans
+            table_num += 1
+            tr_tag = f"{{{_A_NS}}}tr"
+            tc_tag = f"{{{_A_NS}}}tc"
+            for r_idx, tr in enumerate(tbl_el.findall(tr_tag), start=1):
+                items: list[tuple[str, str, dict[str, str]]] = []
+                c_idx = 0
+                for tc in tr.findall(tc_tag):
+                    c_idx += 1
+                    if tc.get("hMerge") in ("1", "true") or tc.get("vMerge") in ("1", "true"):
+                        continue
+                    gspan = _html_parse_span_attr(tc.get("gridSpan"))
+                    if gspan > MAX_TABLE_COLSPAN:
+                        huge_spans += 1
+                        gspan = 1
+                    cell_txt = _pptx_table_cell_text(tc)
+                    loc = f"{grp_prefix}table {table_num}, row {r_idx}, cell {c_idx}"
+                    items.append((cell_txt, loc, {}))
+                    if 2 <= gspan <= _MAX_COLSPAN_PAD:
+                        for _ in range(gspan - 1):
+                            items.append(("", "", {}))
+                block = _join_cells(items)
+                if block.text:
+                    yield block
+
         def iter_slide_blocks() -> Iterable[Block]:
             nonlocal image_count, skipped_charts, skipped_graphics, huge_spans
             nonlocal shape_num, group_num, table_num, chart_num, alt_num
-            # Iterative DFS over shapes and nested groups (depth capped at 64).
-            stack: list[tuple[object, str, int]] = [(s, "", 0) for s in reversed(list(slide.shapes))]
+            # Walk _spTree and group XML children in exact document order so mc:AlternateContent keeps its position.
+            shape_map: dict[etree._Element, object] = {s._element: s for s in slide.shapes}
+            sp_tree = getattr(slide.shapes, "_spTree", None)
+            initial_nodes = list(sp_tree) if sp_tree is not None else [s._element for s in slide.shapes]
+            stack: list[tuple[etree._Element, str, int]] = [(el, "", 0) for el in reversed(initial_nodes)]
+            tbl_tag = f"{{{_A_NS}}}tbl"
             while stack:
-                shape, grp_prefix, depth = stack.pop()
-                try:
-                    stype = shape.shape_type
-                except NotImplementedError:
-                    stype = None
-
-                if stype == MSO_SHAPE_TYPE.PICTURE:
-                    image_count += 1
-                    continue
-                if stype == MSO_SHAPE_TYPE.GROUP:
+                el, grp_prefix, depth = stack.pop()
+                local = el.tag.rsplit("}", 1)[-1] if isinstance(el.tag, str) else ""
+                if el.tag == mc_alt:
                     if depth < 64:
-                        group_num += 1
-                        prefix = f"{grp_prefix}group {group_num}, "
-                        for child in reversed(list(shape.shapes)):
-                            stack.append((child, prefix, depth + 1))
+                        choice = el.find(mc_choice)
+                        chosen = choice if (choice is not None and len(choice)) else el.find(mc_fallback)
+                        if chosen is not None:
+                            for sub in reversed(list(chosen)):
+                                stack.append((sub, grp_prefix, depth + 1))
                     continue
 
-                if getattr(shape, "has_table", False):
-                    table_num += 1
-                    tbl_el = shape.table._tbl
-                    tr_tag = f"{{{_A_NS}}}tr"
-                    tc_tag = f"{{{_A_NS}}}tc"
-                    for r_idx, tr in enumerate(tbl_el.findall(tr_tag), start=1):
-                        items: list[tuple[str, str, dict[str, str]]] = []
-                        c_idx = 0
-                        for tc in tr.findall(tc_tag):
-                            c_idx += 1
-                            if tc.get("hMerge") in ("1", "true") or tc.get("vMerge") in ("1", "true"):
-                                continue
-                            gspan = _html_parse_span_attr(tc.get("gridSpan"))
-                            if gspan > MAX_TABLE_COLSPAN:
-                                huge_spans += 1
-                                gspan = 1
-                            cell_txt = _pptx_table_cell_text(tc)
-                            loc = f"{grp_prefix}table {table_num}, row {r_idx}, cell {c_idx}"
-                            items.append((cell_txt, loc, {}))
-                            if 2 <= gspan <= _MAX_COLSPAN_PAD:
-                                for _ in range(gspan - 1):
-                                    items.append(("", "", {}))
-                        block = _join_cells(items)
-                        if block.text:
-                            yield block
+                if local in ("nvGrpSpPr", "grpSpPr"):
                     continue
 
-                if getattr(shape, "has_chart", False):
-                    chart_num += 1
-                    chart_blocks = _pptx_extract_chart_blocks(shape, f"{grp_prefix}chart {chart_num}")
-                    if chart_blocks:
-                        yield from chart_blocks
-                    else:
-                        skipped_charts += 1
-                    continue
+                shape = shape_map.get(el)
+                if shape is not None:
+                    try:
+                        stype = shape.shape_type
+                    except NotImplementedError:
+                        stype = None
 
-                el = getattr(shape, "_element", None)
-                if el is not None and isinstance(el.tag, str) and el.tag.endswith("}graphicFrame"):
-                    skipped_graphics += 1
-                    continue
+                    if stype == MSO_SHAPE_TYPE.PICTURE:
+                        image_count += 1
+                        continue
+                    if stype == MSO_SHAPE_TYPE.GROUP:
+                        if depth < 64:
+                            group_num += 1
+                            prefix = f"{grp_prefix}group {group_num}, "
+                            for child_s in shape.shapes:
+                                shape_map[child_s._element] = child_s
+                            for sub in reversed(list(el)):
+                                stack.append((sub, prefix, depth + 1))
+                        continue
 
-                # Count embedded pictures inside placeholders or non-picture shapes.
-                if el is not None:
+                    if getattr(shape, "has_table", False):
+                        yield from iter_table_xml(shape.table._tbl, grp_prefix)
+                        continue
+
+                    if getattr(shape, "has_chart", False):
+                        chart_num += 1
+                        chart_blocks = _pptx_extract_chart_blocks(shape, f"{grp_prefix}chart {chart_num}")
+                        if chart_blocks:
+                            yield from chart_blocks
+                        else:
+                            skipped_charts += 1
+                        continue
+
+                    if local == "graphicFrame":
+                        skipped_graphics += 1
+                        continue
+
                     blips = len(el.findall(f".//{blip_tag}"))
                     if blips:
                         image_count += blips
 
-                if getattr(shape, "has_text_frame", False):
-                    paras = [_pptx_clean_text(p.text) for p in shape.text_frame.paragraphs]
-                    paras = [p for p in paras if p]
-                    if not paras:
-                        continue
-                    if shape == title_shape:
-                        base_loc = "title"
-                    else:
-                        shape_num += 1
-                        base_loc = f"{grp_prefix}shape {shape_num}"
-                    for p_idx, p_txt in enumerate(paras, start=1):
-                        loc = base_loc if len(paras) == 1 else f"{base_loc}, paragraph {p_idx}"
-                        yield Block(p_txt, [(0, len(p_txt), loc, {})], None)
-
-            # Inspect mc:AlternateContent shapes on slide (python-pptx slide.shapes omits them).
-            sp_tree = getattr(slide.shapes, "_spTree", None)
-            if sp_tree is not None:
-                for child in sp_tree:
-                    if child.tag != mc_alt:
-                        continue
-                    choice = child.find(mc_choice)
-                    chosen = choice if choice is not None else child.find(mc_fallback)
-                    if chosen is None:
-                        continue
-                    blips = len(chosen.findall(f".//{blip_tag}"))
-                    if blips:
-                        image_count += blips
-                    alt_paras = _pptx_extract_xml_paragraphs(chosen)
-                    if alt_paras:
-                        alt_num += 1
-                        for p_idx, p_txt in enumerate(alt_paras, start=1):
-                            loc = (
-                                f"alternate content {alt_num}"
-                                if len(alt_paras) == 1
-                                else f"alternate content {alt_num}, paragraph {p_idx}"
-                            )
+                    if getattr(shape, "has_text_frame", False):
+                        paras = [_pptx_clean_text(p.text) for p in shape.text_frame.paragraphs]
+                        paras = [p for p in paras if p]
+                        if not paras:
+                            continue
+                        if shape == title_shape:
+                            base_loc = "title"
+                        else:
+                            shape_num += 1
+                            base_loc = f"{grp_prefix}shape {shape_num}"
+                        for p_idx, p_txt in enumerate(paras, start=1):
+                            loc = base_loc if len(paras) == 1 else f"{base_loc}, paragraph {p_idx}"
                             yield Block(p_txt, [(0, len(p_txt), loc, {})], None)
-                    elif not blips:
+                    continue
+
+                # Raw XML shape unwrapped from mc:AlternateContent (at slide or group level).
+                if local == "grpSp":
+                    if depth < 64:
+                        group_num += 1
+                        prefix = f"{grp_prefix}group {group_num}, "
+                        for sub in reversed(list(el)):
+                            stack.append((sub, prefix, depth + 1))
+                    continue
+                if local == "pic":
+                    image_count += 1
+                    continue
+                if local == "graphicFrame":
+                    tbl_el = el.find(f".//{tbl_tag}")
+                    if tbl_el is not None:
+                        yield from iter_table_xml(tbl_el, grp_prefix)
+                    else:
                         skipped_graphics += 1
+                    continue
+                blips = len(el.findall(f".//{blip_tag}"))
+                if blips:
+                    image_count += blips
+                alt_paras = _pptx_extract_xml_paragraphs(el)
+                if alt_paras:
+                    alt_num += 1
+                    for p_idx, p_txt in enumerate(alt_paras, start=1):
+                        loc = (
+                            f"{grp_prefix}alternate content {alt_num}"
+                            if len(alt_paras) == 1
+                            else f"{grp_prefix}alternate content {alt_num}, paragraph {p_idx}"
+                        )
+                        yield Block(p_txt, [(0, len(p_txt), loc, {})], None)
+                elif not blips and local not in ("cxnSp",):
+                    skipped_graphics += 1
 
             if slide.has_notes_slide:
                 notes_tf = slide.notes_slide.notes_text_frame
