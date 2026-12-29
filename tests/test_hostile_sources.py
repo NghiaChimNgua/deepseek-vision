@@ -24,6 +24,7 @@ from typing import Any
 import docx
 import fixtures
 import httpx2
+import office_fixtures
 import openpyxl
 import pytest
 from mcp import Client
@@ -52,10 +53,11 @@ def text_of(result: Any) -> str:
 
 
 def assert_tool_error(result: Any, context: str = "", *, allow_internal: bool = False) -> str:
-    """Assert a clean tool error (never Unknown tool, and never an unexpected Internal error)."""
+    """Assert a clean tool error (never Unknown tool, unimplemented stub, or unexpected Internal error)."""
     msg = text_of(result)
     assert result.is_error, f"{context}: expected tool error, got success: {msg!r}"
     assert "Unknown tool" not in msg, f"{context}: tool is not registered: {msg!r}"
+    assert "not implemented" not in msg.lower(), f"{context}: hit unimplemented stub: {msg!r}"
     if not allow_internal:
         assert "Internal error" not in msg, f"{context}: unexpected unhandled exception: {msg!r}"
     return msg
@@ -757,21 +759,39 @@ async def test_mislabelled_files_are_rejected_never_guessed(env_root: tuple[Path
     res = await call("read_source", path=docx_as_xlsx.name)
     assert_tool_error(res, "DOCX disguised as .xlsx")
 
+    # Mislabelled .pdf must also be detected by discover_sources (never reported ready).
+    docx_as_pdf = root / "docx_as.pdf"
+    docx_as_pdf.write_bytes(real_docx.read_bytes())
+    disc_res = await call("discover_sources", source=docx_as_pdf.name)
+    if disc_res.is_error:
+        assert_tool_error(disc_res, "discover_sources DOCX disguised as .pdf")
+    else:
+        inv = structured_of(disc_res)
+        assert not [s for s in inv["sources"] if s["status"] == "ready"], (
+            f"discover_sources reported mislabelled DOCX-as-PDF as ready: {inv}"
+        )
+
 
 @pytest.mark.parametrize("ext", ["docm", "xlsm", "pptm", "doc", "xls", "ppt"])
 async def test_macro_and_legacy_office_files_are_refused(ext: str, env_root: tuple[Path, Path]):
-    """Macro-enabled and legacy binary Office formats are refused with a clear error."""
+    """Macro-enabled, legacy binary, and encrypted Office formats are refused with a clear error."""
     root, _ = env_root
     path = root / f"sample.{ext}"
     if ext.endswith("m"):
-        # Minimal zip signature so it looks like a macro-enabled OOXML container.
         with zipfile.ZipFile(path, "w") as zf:
             zf.writestr("[Content_Types].xml", "<Types/>")
     else:
-        # OLE2 Compound Document magic header.
-        path.write_bytes(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + b"\x00" * 64)
+        office_fixtures.make_ole2_legacy(path, kind=ext)
     res = await call("read_source", path=path.name)
     assert_tool_error(res, f"unsupported format .{ext}")
+
+
+async def test_encrypted_ooxml_file_is_refused(env_root: tuple[Path, Path]):
+    """Password-protected / encrypted OOXML containers are refused with a clear error."""
+    root, _ = env_root
+    enc = office_fixtures.make_encrypted_ooxml(root / "protected.docx")
+    res = await call("read_source", path=enc.name)
+    assert_tool_error(res, "encrypted OOXML .docx")
 
 
 async def test_xxe_external_entities_are_never_resolved(env_root: tuple[Path, Path]):
@@ -781,37 +801,34 @@ async def test_xxe_external_entities_are_never_resolved(env_root: tuple[Path, Pa
     secret.write_text("XXE_SECRET_LEAKED_6642", encoding="utf-8")
 
     # XXE in HTML
-    xxe_html = root / "xxe.html"
-    xxe_html.write_text(
+    xxe_html = office_fixtures.make_html(
+        root / "xxe.html",
         f'<!DOCTYPE foo [<!ENTITY xxe SYSTEM "{secret.as_uri()}">]>'
         "<html><body><p>Before &xxe; After</p></body></html>",
-        encoding="utf-8",
     )
     res_html = await call("read_source", path=xxe_html.name)
-    assert "Unknown tool" not in text_of(res_html) and "Internal error" not in text_of(res_html)
-    assert "XXE_SECRET_LEAKED_6642" not in text_of(res_html)
+    msg_html = text_of(res_html)
+    assert "Unknown tool" not in msg_html and "Internal error" not in msg_html
+    assert "not implemented" not in msg_html.lower()
+    assert "XXE_SECRET_LEAKED_6642" not in msg_html
 
     # XXE in DOCX word/document.xml
     base_docx = root / "base.docx"
     d = docx.Document()
     d.add_paragraph("placeholder")
     d.save(base_docx)
-    xxe_docx = root / "xxe.docx"
-    with zipfile.ZipFile(base_docx, "r") as zin, zipfile.ZipFile(xxe_docx, "w") as zout:
-        for item in zin.infolist():
-            data = zin.read(item.filename)
-            if item.filename == "word/document.xml":
-                xml_str = (
-                    f'<?xml version="1.0" encoding="UTF-8"?>'
-                    f'<!DOCTYPE w:document [<!ENTITY xxe SYSTEM "{secret.as_uri()}">]>'
-                    '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
-                    "<w:body><w:p><w:r><w:t>&xxe;</w:t></w:r></w:p></w:body></w:document>"
-                )
-                data = xml_str.encode("utf-8")
-            zout.writestr(item, data)
+    xml_bytes = (
+        f'<?xml version="1.0" encoding="UTF-8"?>'
+        f'<!DOCTYPE w:document [<!ENTITY xxe SYSTEM "{secret.as_uri()}">]>'
+        '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        "<w:body><w:p><w:r><w:t>&xxe;</w:t></w:r></w:p></w:body></w:document>"
+    ).encode("utf-8")
+    xxe_docx = office_fixtures.inject_xml_in_zip(base_docx, root / "xxe.docx", "word/document.xml", xml_bytes)
     res_docx = await call("read_source", path=xxe_docx.name)
-    assert "Unknown tool" not in text_of(res_docx) and "Internal error" not in text_of(res_docx)
-    assert "XXE_SECRET_LEAKED_6642" not in text_of(res_docx)
+    msg_docx = text_of(res_docx)
+    assert "Unknown tool" not in msg_docx and "Internal error" not in msg_docx
+    assert "not implemented" not in msg_docx.lower()
+    assert "XXE_SECRET_LEAKED_6642" not in msg_docx
 
 
 # --- 9. Oversized files, decompression bombs, and output caps ----------------
@@ -828,36 +845,21 @@ async def test_oversized_local_file_over_50mb_is_refused(env_root: tuple[Path, P
 
 
 async def test_zip_bomb_and_excessive_zip_members_are_refused(env_root: tuple[Path, Path]):
-    """OOXML zip bombs (>300 MB uncompressed or >5,000 members) are rejected cleanly."""
+    """OOXML zip bombs (>300 MB uncompressed, extreme ratio, or >5,000 members) are rejected cleanly."""
     root, _ = env_root
 
     # Bomb A: tiny compressed zip whose uncompressed content exceeds 300 MB.
-    base = root / "base.docx"
-    d = docx.Document()
-    d.add_paragraph("normal")
-    d.save(base)
-
-    bomb = root / "bomb.docx"
-    with zipfile.ZipFile(base, "r") as zin, zipfile.ZipFile(bomb, "w", compression=zipfile.ZIP_DEFLATED) as zout:
-        for item in zin.infolist():
-            zout.writestr(item, zin.read(item.filename))
-        # Stream 310 MB of 'A' bytes in 1 MB chunks so test creation uses < 2 MB RAM.
-        with zout.open("word/bomb.xml", "w") as member:
-            chunk = b"A" * (1024 * 1024)
-            for _ in range(310):
-                member.write(chunk)
-
+    bomb = office_fixtures.make_zip_bomb(root / "bomb.docx", uncompressed_mb=320, inner_name="word/document.xml")
     res_bomb = await call("read_source", path=bomb.name)
-    assert_tool_error(res_bomb, "310 MB zip bomb DOCX")
+    assert_tool_error(res_bomb, "320 MB zip bomb DOCX")
 
-    # Bomb B: > 5,000 zip members.
-    many = root / "many_members.docx"
-    with zipfile.ZipFile(base, "r") as zin, zipfile.ZipFile(many, "w", compression=zipfile.ZIP_STORED) as zout:
-        for item in zin.infolist():
-            zout.writestr(item, zin.read(item.filename))
-        for i in range(5050):
-            zout.writestr(f"extra/f{i}.txt", b"x")
+    # Bomb B: under 300 MB uncompressed but extreme compression ratio.
+    ratio_bomb = office_fixtures.make_high_ratio_zip(root / "ratio.docx", size_mb=20, inner_name="word/document.xml")
+    res_ratio = await call("read_source", path=ratio_bomb.name)
+    assert_tool_error(res_ratio, "high-ratio zip bomb DOCX")
 
+    # Bomb C: > 5,000 zip members.
+    many = office_fixtures.make_too_many_members_zip(root / "many_members.docx", count=5005)
     res_many = await call("read_source", path=many.name)
     assert_tool_error(res_many, "DOCX with >5,000 zip members")
 
