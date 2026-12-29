@@ -3314,19 +3314,31 @@ def _pptx_table_cell_text(tc_el: etree._Element, counters: dict[str, int] | None
     return " ".join(_pptx_extract_xml_paragraphs(tx_body, counters))
 
 
-def _pptx_series_x_values(series: object) -> list[str]:
-    """Read X values from an XY/scatter/bubble chart series <c:xVal> element."""
+_PPTX_CHART_ALIASES: dict[str, str] = {
+    "bar3DChart": "barChart",
+    "line3DChart": "lineChart",
+    "pie3DChart": "pieChart",
+    "ofPieChart": "pieChart",
+    "stockChart": "lineChart",
+    "surfaceChart": "lineChart",
+    "surface3DChart": "lineChart",
+}
+_PPTX_AXIS_TAGS = frozenset({"valAx", "catAx", "dateAx", "serAx"})
+
+
+def _pptx_series_num_values(series: object, tag_name: str) -> list[str]:
+    """Read numeric values from a chart series child element such as <c:xVal> or <c:bubbleSize>."""
     ser_el = getattr(series, "_element", None)
     if ser_el is None:
         return []
-    xval = next((ch for ch in ser_el if isinstance(ch.tag, str) and ch.tag.rsplit("}", 1)[-1] == "xVal"), None)
-    if xval is None:
+    box = _xml_child(ser_el, tag_name)
+    if box is None:
         return []
     pts: list[tuple[int, str]] = []
-    for pt in xval.iter():
-        if not (isinstance(pt.tag, str) and pt.tag.rsplit("}", 1)[-1] == "pt"):
+    for pt in box.iter():
+        if _xml_local(pt) != "pt":
             continue
-        v_el = next((c for c in pt if isinstance(c.tag, str) and c.tag.rsplit("}", 1)[-1] == "v"), None)
+        v_el = _xml_child(pt, "v")
         if v_el is None or v_el.text is None:
             continue
         raw = v_el.text.strip()
@@ -3342,6 +3354,48 @@ def _pptx_series_x_values(series: object) -> list[str]:
         pts.append((idx, formatted))
     pts.sort(key=lambda pair: pair[0])
     return [val for _, val in pts]
+
+
+def _pptx_chart_title_text(title_el: etree._Element, counters: dict[str, int] | None = None) -> str:
+    """Extract text from a DrawingML chart/axis <c:title> element (c:rich or c:strRef)."""
+    tx = _xml_child(title_el, "tx")
+    if tx is None:
+        return ""
+    rich = _xml_child(tx, "rich")
+    if rich is not None:
+        return " ".join(_pptx_extract_xml_paragraphs(rich, counters))
+    str_ref = _xml_child(tx, "strRef")
+    str_cache = _xml_child(str_ref, "strCache") if str_ref is not None else None
+    if str_cache is not None:
+        vals: list[str] = []
+        for ch in str_cache:
+            if _xml_local(ch) == "pt":
+                v_el = _xml_child(ch, "v")
+                if v_el is not None and v_el.text:
+                    cleaned = _pptx_clean_text(v_el.text)
+                    if cleaned:
+                        vals.append(cleaned)
+        return " ".join(vals)
+    return ""
+
+
+def _pptx_alias_unsupported_chart(chart: object) -> object:
+    """If chartSpace has 3D/ofPie/stock/surface plots python-pptx rejects, return an aliased Chart copy."""
+    chart_space = getattr(chart, "_chartSpace", None)
+    if chart_space is None:
+        return chart
+    if not any(_xml_local(el) in _PPTX_CHART_ALIASES for el in chart_space.iter()):
+        return chart
+    from pptx.chart.chart import Chart
+    from pptx.oxml import parse_xml
+
+    copied = etree.fromstring(etree.tostring(chart_space), parser=_SAFE_XML_PARSER)
+    for el in copied.iter():
+        local = _xml_local(el)
+        if local in _PPTX_CHART_ALIASES:
+            q = etree.QName(el)
+            el.tag = f"{{{q.namespace}}}{_PPTX_CHART_ALIASES[local]}"
+    return Chart(parse_xml(etree.tostring(copied)), chart.part)
 
 
 def _xml_local(el: etree._Element) -> str:
@@ -3497,25 +3551,80 @@ def _pptx_series_value_formats(
     return default_fmt, per_point
 
 
-def _pptx_extract_chart_blocks(shape: object, loc_prefix: str) -> list[Block]:
-    """Extract title, categories, XY x-values, and series values (with number_format) from a python-pptx chart."""
+def _pptx_extract_chart_blocks(
+    shape: object,
+    loc_prefix: str,
+    counters: dict[str, int] | None = None,
+) -> list[Block]:
+    """Extract chart title, axis titles, categories, XY/bubble values, and series values from a chart."""
     blocks: list[Block] = []
     try:
-        chart = shape.chart
+        chart = _pptx_alias_unsupported_chart(shape.chart)
     except Exception:
+        if counters is not None:
+            counters["skipped_charts"] += 1
         return blocks
 
     try:
         if chart.has_title and chart.chart_title.has_text_frame:
-            title = " ".join(_pptx_extract_xml_paragraphs(chart.chart_title.text_frame._txBody))
+            title = " ".join(_pptx_extract_xml_paragraphs(chart.chart_title.text_frame._txBody, counters))
             if title:
                 blocks.append(Block(title, [(0, len(title), f"{loc_prefix}, title", {})], None))
     except Exception:
         pass
 
+    chart_space = getattr(chart, "_chartSpace", None)
+    chart_el = _xml_child(chart_space, "chart") if chart_space is not None else None
+    plot_area = _xml_child(chart_el, "plotArea") if chart_el is not None else None
+
+    # Axis titles in document order, omitting any axis that declares c:dispUnits (warn once per chart).
+    has_disp_units = False
+    if plot_area is not None:
+        axis_title_idx = 0
+        for ax in plot_area:
+            if _xml_local(ax) not in _PPTX_AXIS_TAGS:
+                continue
+            if _xml_child(ax, "dispUnits") is not None:
+                has_disp_units = True
+                continue
+            title_el = _xml_child(ax, "title")
+            if title_el is not None:
+                ax_title = _pptx_chart_title_text(title_el, counters)
+                if ax_title:
+                    axis_title_idx += 1
+                    blocks.append(
+                        Block(ax_title, [(0, len(ax_title), f"{loc_prefix}, axis title {axis_title_idx}", {})], None)
+                    )
+    if has_disp_units and counters is not None:
+        counters["disp_units_charts"] += 1
+
+    # Count data labels that carry their own typed text (c:dLbl/c:tx/c:rich).
+    if chart_space is not None and counters is not None:
+        for el in chart_space.iter():
+            if _xml_local(el) != "dLbl":
+                continue
+            tx = _xml_child(el, "tx")
+            rich = _xml_child(tx, "rich") if tx is not None else None
+            if rich is not None and _pptx_extract_xml_paragraphs(rich):
+                counters["custom_dlbls"] += 1
+
     epoch = _pptx_chart_epoch(chart)
+    had_unreadable_plot = False
+    raw_chart_els = (
+        [ch for ch in plot_area if _xml_local(ch).endswith("Chart")] if plot_area is not None else []
+    )
     try:
-        for plot in chart.plots:
+        num_plots = len(chart.plots)
+    except Exception:
+        num_plots = 0
+        had_unreadable_plot = True
+
+    if num_plots < len(raw_chart_els) or (num_plots == 0 and not raw_chart_els):
+        had_unreadable_plot = True
+
+    for plot_idx in range(num_plots):
+        try:
+            plot = chart.plots[plot_idx]
             plot_el = getattr(plot, "_element", None)
             cats = _pptx_chart_categories(plot, epoch)
             if any(cats):
@@ -3529,7 +3638,7 @@ def _pptx_extract_chart_blocks(shape: object, loc_prefix: str) -> list[Block]:
                 s_name = _pptx_clean_text(str(series.name or "")) or f"Series {s_idx}"
                 ser_el = getattr(series, "_element", None)
                 default_fmt, per_point_fmts = _pptx_series_value_formats(plot_el, ser_el)
-                x_vals = [] if any(cats) else _pptx_series_x_values(series)
+                x_vals = [] if any(cats) else _pptx_series_num_values(series, "xVal")
                 if x_vals:
                     x_items: list[tuple[str, str, dict[str, str]]] = [
                         (f"{s_name} (x)", f"{loc_prefix}, series {s_idx} ({s_name}), x", {})
@@ -3556,8 +3665,21 @@ def _pptx_extract_chart_blocks(shape: object, loc_prefix: str) -> list[Block]:
                 blk = _join_cells(items)
                 if blk.text:
                     blocks.append(blk)
-    except Exception:
-        pass
+                bubble_vals = _pptx_series_num_values(series, "bubbleSize")
+                if bubble_vals:
+                    b_items: list[tuple[str, str, dict[str, str]]] = [
+                        (f"{s_name} (size)", f"{loc_prefix}, series {s_idx} ({s_name}), size", {})
+                    ]
+                    for b_i, b_txt in enumerate(bubble_vals, start=1):
+                        b_items.append((b_txt, f"{loc_prefix}, series {s_idx} ({s_name}), size {b_i}", {}))
+                    b_blk = _join_cells(b_items)
+                    if b_blk.text:
+                        blocks.append(b_blk)
+        except Exception:
+            had_unreadable_plot = True
+
+    if had_unreadable_plot and counters is not None:
+        counters["skipped_charts"] += 1
     return blocks
 
 
@@ -3580,11 +3702,10 @@ def _parse_pptx(path: Path) -> tuple[list[PartTuple], list[str]]:
     all_parts: list[PartTuple] = []
     total_chars = 0
     image_count = 0
-    skipped_charts = 0
     skipped_graphics = 0
     hidden_shapes = 0
     huge_spans = 0
-    pptx_counters = {"strikethrough": 0}
+    pptx_counters = {"strikethrough": 0, "skipped_charts": 0, "disp_units_charts": 0, "custom_dlbls": 0}
     blip_tag = f"{{{_A_NS}}}blip"
     mc_alt = f"{{{_MC_NS}}}AlternateContent"
     mc_choice = f"{{{_MC_NS}}}Choice"
@@ -3633,7 +3754,7 @@ def _parse_pptx(path: Path) -> tuple[list[PartTuple], list[str]]:
                     yield block
 
         def iter_slide_blocks() -> Iterable[Block]:
-            nonlocal image_count, skipped_charts, skipped_graphics, hidden_shapes, huge_spans
+            nonlocal image_count, skipped_graphics, hidden_shapes, huge_spans
             nonlocal shape_num, group_num, table_num, chart_num, alt_num
             # Walk _spTree and group XML children in exact document order so mc:AlternateContent keeps its position.
             shape_map: dict[etree._Element, object] = {s._element: s for s in slide.shapes}
@@ -3685,11 +3806,14 @@ def _parse_pptx(path: Path) -> tuple[list[PartTuple], list[str]]:
 
                     if getattr(shape, "has_chart", False):
                         chart_num += 1
-                        chart_blocks = _pptx_extract_chart_blocks(shape, f"{grp_prefix}chart {chart_num}")
+                        prev_skipped = pptx_counters["skipped_charts"]
+                        chart_blocks = _pptx_extract_chart_blocks(
+                            shape, f"{grp_prefix}chart {chart_num}", pptx_counters
+                        )
                         if chart_blocks:
                             yield from chart_blocks
-                        else:
-                            skipped_charts += 1
+                        elif pptx_counters["skipped_charts"] == prev_skipped:
+                            pptx_counters["skipped_charts"] += 1
                         continue
 
                     if local == "graphicFrame":
@@ -3776,8 +3900,17 @@ def _parse_pptx(path: Path) -> tuple[list[PartTuple], list[str]]:
 
     if image_count:
         warnings.append(f"Skipped {image_count} image(s); images are not read (no OCR).")
-    if skipped_charts:
-        warnings.append(f"Skipped {skipped_charts} unreadable chart(s) in PPTX.")
+    if pptx_counters["skipped_charts"]:
+        warnings.append(f"Skipped {pptx_counters['skipped_charts']} unreadable chart(s) in PPTX.")
+    if pptx_counters["disp_units_charts"]:
+        warnings.append(
+            f"{pptx_counters['disp_units_charts']} chart(s) show their values in display units "
+            "such as thousands or millions; the full stored values are given."
+        )
+    if pptx_counters["custom_dlbls"]:
+        warnings.append(
+            f"Skipped {pptx_counters['custom_dlbls']} data label(s) with their own text in charts."
+        )
     if skipped_graphics:
         warnings.append(f"Skipped {skipped_graphics} SmartArt or graphic frame element(s) in PPTX.")
     if hidden_shapes:

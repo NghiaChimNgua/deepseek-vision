@@ -3043,3 +3043,143 @@ def test_audit_g3_20_html_visible_input_values_and_selected_options(tmp_path):
         assert expected in txt, (expected, txt)
     for forbidden in ("USD", "SECRET_TOK", "SECRET_PW", "SEND_BTN", "CHK_VAL", "SEARCH_VAL"):
         assert forbidden not in txt, (forbidden, txt)
+
+
+def test_audit_g4_24_pptx_charts_3d_axes_dispunits_bubble_and_dlbl(tmp_path):
+    """Audit item 24: 3D/stock/surface/ofPie charts, per-plot errors, axis titles, dispUnits, bubbles, custom dLbl."""
+    import re
+    import zipfile
+
+    from pptx import Presentation
+    from pptx.chart.data import BubbleChartData, CategoryChartData
+    from pptx.enum.chart import XL_CHART_TYPE as X
+    from pptx.util import Inches
+
+    def build_patched(name: str, kind, patch_fn, *, title: str = "Sales"):
+        prs = Presentation()
+        s = prs.slides.add_slide(prs.slide_layouts[6])
+        cd = CategoryChartData()
+        cd.categories = ["2025", "2026"]
+        cd.add_series("Revenue", (1250.5, 1300.25))
+        cd.add_series("Cost", (900, 950))
+        ch = s.shapes.add_chart(kind, 0, 0, Inches(5), Inches(3), cd).chart
+        if title:
+            ch.has_title = True
+            ch.chart_title.text_frame.text = title
+        raw = tmp_path / f"_raw_{name}"
+        prs.save(raw)
+        out = tmp_path / name
+        with zipfile.ZipFile(raw, "r") as zin, zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+            for item in zin.infolist():
+                data = zin.read(item.filename)
+                if re.search(r"charts/chart[^/]*\.xml$", item.filename):
+                    data = patch_fn(data.decode("utf-8")).encode("utf-8")
+                zout.writestr(item.filename, data)
+        return out
+
+    # a) 3D, ofPie, stock, surface charts must extract all values (even with a title) and emit no unreadable warning
+    for fname, kind, old_tag, new_tag in (
+        ("bar3d.pptx", X.COLUMN_CLUSTERED, "c:barChart", "c:bar3DChart"),
+        ("line3d.pptx", X.LINE, "c:lineChart", "c:line3DChart"),
+        ("pie3d.pptx", X.PIE, "c:pieChart", "c:pie3DChart"),
+        ("ofpie.pptx", X.PIE, "c:pieChart", "c:ofPieChart"),
+        ("stock.pptx", X.LINE, "c:lineChart", "c:stockChart"),
+        ("surface.pptx", X.LINE, "c:lineChart", "c:surfaceChart"),
+        ("surface3d.pptx", X.LINE, "c:lineChart", "c:surface3DChart"),
+    ):
+        p = build_patched(fname, kind, lambda t, o=old_tag, n=new_tag: t.replace(o, n))
+        parts, warnings = parse(p, "pptx")
+        assert_valid_parts(parts)
+        assert "Sales" in parts[0].text
+        assert "Revenue | 1250.5 | 1300.25" in parts[0].text, (fname, parts[0].text)
+        assert warnings == [], (fname, warnings)
+
+    # b) Unreadable plot inside a chart that ALSO has a title and a readable plot counts once in skipped charts
+    def add_broken_plot(xml_text: str) -> str:
+        return xml_text.replace("</c:barChart>", "</c:barChart><c:radarChart><c:ser><c:val/></c:ser></c:radarChart>")
+
+    p_combo = build_patched(
+        "combo_bad.pptx",
+        X.COLUMN_CLUSTERED,
+        lambda t: t.replace("</c:barChart>", "</c:barChart><c:unknownFutureChart/>"),
+    )
+    # Also test a plot whose tag is in xCharts? Use a malformed barChart with missing plotArea/broken ser, or
+    # test a chart with ONLY an unsupported plot + title so title is read AND unreadable chart warning fires!
+    p_unreadable = build_patched(
+        "unreadable_with_title.pptx",
+        X.COLUMN_CLUSTERED,
+        lambda t: re.sub(r"<c:barChart>.*?</c:barChart>", "<c:bogusChart/>", t, flags=re.S),
+    )
+    parts_u, warn_u = parse(p_unreadable, "pptx")
+    assert_valid_parts(parts_u)
+    assert "Sales" in parts_u[0].text
+    assert "Skipped 1 unreadable chart(s) in PPTX." in warn_u, warn_u
+    assert p_combo.exists()  # combo sanity check below
+    parts_c, warn_c = parse(p_combo, "pptx")
+    assert "Revenue | 1250.5 | 1300.25" in parts_c[0].text
+    assert "Skipped 1 unreadable chart(s) in PPTX." in warn_c, warn_c
+
+    # c) Axis titles + f) custom data label text
+    prs_ax = Presentation()
+    s_ax = prs_ax.slides.add_slide(prs_ax.slide_layouts[6])
+    cd_ax = CategoryChartData()
+    cd_ax.categories = ["2025", "2026"]
+    cd_ax.add_series("Revenue", (1250.5, 1300.25))
+    ch_ax = s_ax.shapes.add_chart(X.COLUMN_CLUSTERED, 0, 0, Inches(5), Inches(3), cd_ax).chart
+    ch_ax.has_title = True
+    ch_ax.chart_title.text_frame.text = "Sales"
+    ch_ax.value_axis.has_title = True
+    ch_ax.value_axis.axis_title.text_frame.text = "USD million"
+    ch_ax.category_axis.has_title = True
+    ch_ax.category_axis.axis_title.text_frame.text = "Fiscal year"
+    dl = ch_ax.plots[0].series[0].points[1].data_label
+    dl.has_text_frame = True
+    dl.text_frame.text = "restated"
+    p_ax = tmp_path / "axes.pptx"
+    prs_ax.save(p_ax)
+    parts_ax, warn_ax = parse(p_ax, "pptx")
+    assert_valid_parts(parts_ax)
+    lines_ax = parts_ax[0].text.splitlines()
+    assert lines_ax[:3] == ["Sales", "Fiscal year", "USD million"]
+    by_loc_ax = {s.location: parts_ax[0].text[s.start : s.end] for s in parts_ax[0].spans}
+    assert by_loc_ax["chart 1, axis title 1"] == "Fiscal year"
+    assert by_loc_ax["chart 1, axis title 2"] == "USD million"
+    assert "Skipped 1 data label(s) with their own text in charts." in warn_ax, warn_ax
+
+    # d) Display units on value axis: omit that axis's title and warn
+    p_du = tmp_path / "dispunits.pptx"
+    with zipfile.ZipFile(p_ax, "r") as zin, zipfile.ZipFile(p_du, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+        for item in zin.infolist():
+            data = zin.read(item.filename)
+            if re.search(r"charts/chart[^/]*\.xml$", item.filename):
+                data = data.replace(
+                    b"</c:valAx>",
+                    b'<c:dispUnits><c:builtInUnit val="thousands"/></c:dispUnits></c:valAx>',
+                )
+            zout.writestr(item.filename, data)
+    parts_du, warn_du = parse(p_du, "pptx")
+    assert_valid_parts(parts_du)
+    assert "Fiscal year" in parts_du[0].text
+    assert "USD million" not in parts_du[0].text
+    assert (
+        "1 chart(s) show their values in display units such as thousands or millions; "
+        "the full stored values are given."
+    ) in warn_du, warn_du
+
+    # e) Bubble chart sizes row after values
+    prs_b = Presentation()
+    s_b = prs_b.slides.add_slide(prs_b.slide_layouts[6])
+    cd_b = BubbleChartData()
+    ser_b = cd_b.add_series("Deals")
+    ser_b.add_data_point(1.5, 20, 7)
+    ser_b.add_data_point(2.5, 30, 9)
+    s_b.shapes.add_chart(X.BUBBLE, 0, 0, Inches(5), Inches(3), cd_b)
+    p_b = tmp_path / "bubble.pptx"
+    prs_b.save(p_b)
+    parts_b, warn_b = parse(p_b, "pptx")
+    assert_valid_parts(parts_b)
+    assert warn_b == []
+    assert "Deals (size) | 7 | 9" in parts_b[0].text.splitlines()
+    by_loc_b = {s.location: parts_b[0].text[s.start : s.end] for s in parts_b[0].spans}
+    assert by_loc_b["chart 1, series 1 (Deals), size 1"] == "7"
+    assert by_loc_b["chart 1, series 1 (Deals), size 2"] == "9"
