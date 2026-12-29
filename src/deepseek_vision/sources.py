@@ -268,10 +268,13 @@ def _relative(file: Path) -> str:
 
 
 def _matches(name: str, patterns: list[str]) -> bool:
-    """Whether a relative path fits a pattern. With "/" before it, "*/reports/*" also finds a folder at the top."""
+    """Whether a relative path fits a pattern. "*/reports/*" also finds a folder at the top."""
     name = unicodedata.normalize("NFC", name)  # macOS may store accents apart from their letters
     normalized = [unicodedata.normalize("NFC", pattern) for pattern in patterns]
-    return any(fnmatch(path, pattern) for path in (name, f"/{name}") for pattern in normalized)
+    return any(
+        fnmatch(name, pattern) or (pattern.startswith(("*/", "**/")) and fnmatch(f"/{name}", pattern))
+        for pattern in normalized
+    )
 
 
 def _discover_local(

@@ -332,6 +332,13 @@ async def test_patterns_match_folders_at_the_top_and_any_unicode_form(root):
     assert await listed(include=["*/reports/*"]) == reports
     assert await listed(exclude=["*/reports/*"]) == everything - reports
     assert await listed(include=["reports/*"]) == {"reports/2026.txt"}
+    for name in ("7up.txt", "a.txt"):
+        (root / name).write_text("x")
+    # Only "*/" may stand for the folder itself.
+    assert await listed(exclude=["[!0-9]*"]) == {"7up.txt"}
+    assert await listed(include=["??.txt"]) == set()
+    assert "a.txt" not in await listed(include=["[!a]*.txt"])
+    everything |= {"7up.txt", "a.txt"}
     for form in (composed, decomposed):
         assert await listed(include=[f"{form}*"]) == {f"{composed}.txt"}
         assert await listed(exclude=[f"{form}*"]) == everything - {f"{composed}.txt"}
