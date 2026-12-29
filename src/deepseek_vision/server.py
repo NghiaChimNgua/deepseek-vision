@@ -67,15 +67,18 @@ async def extract_document(path: str, mode: extract.Mode = "general", pages: str
     Sends the text of the selected pages to the DeepSeek API, which costs money. Every quote is then checked
     against the PDF locally (quote_status) and arithmetic is recomputed locally (match, mismatch or unverifiable).
     Rely only on items whose quote_status is "verified". For fields, check any item with value_in_quote false:
-    the value is not written literally in its quote (reformatted dates or numbers also trigger this). Verified
-    means the words are on the page, not that their meaning, or a "not" or "except" just outside the quote, was
-    kept. Field names and descriptions come from the model unchecked. Pages without text are listed in
-    pages_without_text; view those with the render tools.
+    the value is not written literally in its quote (reformatted dates or numbers and an added currency sign also
+    trigger this; the warning does not count values that only add a currency). Values are as printed, never
+    converted: finance mode reports a stated unit, such as "in millions", in its own field. Verified means the
+    words are on the page, not that their meaning, or a "not" or "except" just outside the quote, was kept. Field
+    names and descriptions come from the model unchecked. Pages without text are listed in pages_without_text;
+    view those with the render tools.
     Reads one PDF per call: to compare related documents, merge them into one PDF first.
 
     path: PDF path, absolute or relative to the document root.
     mode: finance, contract, trade_docs or general.
-    pages: pages to read, such as "1-3,7". Omit for all pages.
+    pages: pages to read, such as "1-3,7". Omit for all pages. Read long financial statements about four pages per
+        call: an answer that gets too long is cut off and gives an error, but is still charged.
     """
     with _safe_errors():
         return await extract.extract_document(path, mode, pages)

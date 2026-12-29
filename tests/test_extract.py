@@ -263,6 +263,85 @@ async def test_field_value_not_in_quote_emits_neutral_warning(run):
     assert clean["warnings"] == []
 
 
+def counted_values(result):
+    """How many fields the value_in_quote warning counts."""
+    return sum(int(w.split()[0]) for w in result["warnings"] if "value_in_quote" in w)
+
+
+@pytest.mark.parametrize(
+    ("value", "quote"),
+    [
+        ("$ 24,972", "Services 24,972 22,314 96,169 85,200"),
+        ("$ 94,930", "Total net sales (1) 94,930 89,498 391,035 383,285"),
+        ("$ 200", "Products $ 100 200 300"),
+        ("USD 500", "Fee 500"),
+        ("500 đồng", "Phí 500"),
+        ("$ (265)", "Other expense (265) 29"),
+        ("($ 265)", "Other expense (265) 29"),
+        ("-$500", "Refund -500"),
+        ("-$ 5%", "Change -5%"),
+        ("$ 1.50", "Per share 1.50"),
+    ],
+)
+@pytest.mark.anyio
+async def test_an_added_currency_alone_is_flagged_but_not_warned_about(run, value, quote):
+    result = await run({"fields": [{"name": "amount", **cite(value, quote)}]}, pages={1: quote})
+    assert result["fields"][0]["value_in_quote"] is False
+    assert result["warnings"] == []
+
+
+@pytest.mark.parametrize(
+    ("value", "quote"),
+    [
+        ("$500", "Fee €500"),
+        ("$500", "Fee 500 EUR"),
+        ("$500", "Fee (EUR) 500"),
+        ("$500", "Fee Rs. 500"),
+        ("$500", "Fee 500 euros"),
+        ("$500", "Fee USD 500"),  # the same currency, but written differently
+        ("$500", "Refund -500"),
+        ("-$500", "Fee 500"),
+        ("$ 265", "Other expense (265)"),
+        ("$ (265)", "Other income 265"),
+        ("-$265", "Other expense (265)"),  # the same number, but written differently
+        ("$ 1250", "Fee 1,250"),
+        ("$ 1.5", "Fee 1.50"),
+        ("$ 5", "Rate 5%"),
+        ("$ 5%", "Fee 5"),
+        ("$ 501", "Fee 500"),
+        ("$ 1.2", "Sales 1.2 million"),
+        ("501", "Fee 500"),
+        ("Delaware", "Laws of New York govern."),
+        ("$ Delaware", "Laws of Delaware govern."),
+    ],
+)
+@pytest.mark.anyio
+async def test_any_other_difference_is_still_warned_about(run, value, quote):
+    result = await run({"fields": [{"name": "amount", **cite(value, quote)}]}, pages={1: quote})
+    assert result["fields"][0]["value_in_quote"] is False
+    assert counted_values(result) == 1
+
+
+@pytest.mark.parametrize("page", ["Fee € 500", "Fee 500 EUR", "Fee 500 million"])
+@pytest.mark.anyio
+async def test_a_currency_or_scale_that_the_quote_cut_off_is_still_warned_about(run, page):
+    result = await run({"fields": [{"name": "fee", **cite("$ 500", "500")}]}, pages={1: page})
+    assert result["fields"][0]["quote_status"] == "verified"
+    assert counted_values(result) == 1
+
+
+@pytest.mark.anyio
+async def test_the_warning_counts_only_the_other_values(run):
+    page = {1: "Laws of New York govern.\nServices 24,972 22,314"}
+    fields = [
+        {"name": "governing law", **cite("Delaware", "Laws of New York govern.")},
+        {"name": "services", **cite("$ 24,972", "Services 24,972 22,314")},
+    ]
+    result = await run({"fields": fields}, pages=page)
+    assert [field["value_in_quote"] for field in result["fields"]] == [False, False]
+    assert counted_values(result) == 1
+
+
 @pytest.mark.anyio
 async def test_model_discrepancies_carry_evidence(run):
     item = {"description": "Dates differ", "evidence": [{"page": 1, "quote": "Invoice 77"}, {"page": 1, "quote": "Nope"}]}
@@ -360,7 +439,7 @@ async def test_prompt(run, mode):
 @pytest.mark.parametrize(
     ("mode", "digest"),
     [
-        ("finance", "7c366f029436a992"),
+        ("finance", "e873df7de43a3f55"),
         ("trade_docs", "cf4af6aee8be565c"),
         ("general", "6e4376130832392e"),
     ],
@@ -371,6 +450,25 @@ async def test_live_tested_prompts_change_only_on_purpose(run, mode, digest):
     await run({"fields": []}, mode=mode, requests=requests)
     system = requests[0]["messages"][0]["content"]
     assert hashlib.sha256(system.encode()).hexdigest()[:16] == digest
+
+
+@pytest.mark.anyio
+async def test_only_the_finance_prompt_asks_for_stated_units_and_periods(run):
+    for mode in extract.MODE_FOCUS:
+        requests = []
+        await run({"fields": []}, mode=mode, requests=requests)
+        system = requests[0]["messages"][0]["content"]
+        for instruction in (
+            "unit or scale",
+            "as its own field",
+            "including its exceptions",
+            "Never convert",
+            "period, date or column heading",
+        ):
+            if mode == "finance":
+                assert instruction in system
+        assert ("unit or scale" in system) is (mode == "finance")
+        assert ("column heading" in system) is (mode == "finance")
 
 
 @pytest.mark.anyio

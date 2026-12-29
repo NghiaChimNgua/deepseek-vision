@@ -78,7 +78,8 @@ Modes: `finance`, `contract`, `trade_docs`, `general`. This is the only tool tha
 ```
 
 - `quote_status`: `verified`, `wrong_page` (see `found_on_pages`), `not_found` or `no_text`. Rely only on `verified` items.
-- `value_in_quote`: `false` means the value is not written literally in its quote, so check it.
+- `value_in_quote`: `false` means the value is not written literally in its quote, so check it. This includes a currency sign that the model added (`$ 24,972` from `24,972`), but the warning does not count a value if that is the only difference.
+- Values are as printed, not converted. In `finance` mode, DeepSeek is asked to report each stated unit, such as "in millions", in its own field; apply it to the amounts yourself.
 - Calculation `status`: `match`, `mismatch`, or `unverifiable` when a number is missing from its verified quote or its format is ambiguous.
 - Discrepancy `source`: `computed` was found by local arithmetic; `model` is DeepSeek's suggestion.
 
@@ -128,6 +129,7 @@ Returns one page as a PNG, at 72 to 400 dpi. Example: `{"path": "scan.pdf", "pag
 - A small `mismatch` may only be rounding of the printed values; its description then says so.
 - If a PDF's text layer stores a superscript as an ordinary digit, `10²` reads as `102`. Check such values with `render_page_zoom`.
 - One request accepts up to 200,000 characters. Larger selections are refused, never truncated.
+- DeepSeek's answer has a maximum length (32,768 tokens). Four pages of dense financial statements used about three quarters of it, so read long statements about four pages per call. A cut-off answer gives an error, but the request is still charged.
 - Failed requests are not retried, because a retry can cost money. DeepSeek's thinking mode is turned off to limit cost.
 
 ## Tests
@@ -136,4 +138,4 @@ Returns one page as a PNG, at 72 to 400 dpi. Example: `{"path": "scan.pdf", "pag
 uv run pytest
 ```
 
-The automated tests use mocked responses, block network access and never call the DeepSeek API. Separately, all four modes were tried by hand against the live API (`deepseek-flash`, December 2026) with a few short synthetic PDFs, not with real-world documents.
+The automated tests use mocked responses, block network access and never call the DeepSeek API. Separately, all four modes were tried by hand against the live API (`deepseek-flash`, December 2026) with a few short synthetic PDFs. One public document each was also tried in `finance` (Apple financial statements), `contract` (UN general conditions, 4 pages) and `general` (a Federal Reserve statement) mode, and every extracted value was correct; `trade_docs` was tried only with synthetic PDFs. The finance instructions about stated units and about periods in names both worked in a live request on the Apple statements.

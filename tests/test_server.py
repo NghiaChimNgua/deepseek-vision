@@ -50,6 +50,8 @@ async def test_registers_exactly_four_described_tools():
     assert "20" in tools["verify_quotes"].description
     assert "DeepSeek" in tools["extract_document"].description
     assert "value_in_quote" in tools["extract_document"].description
+    assert "currency sign" in tools["extract_document"].description
+    assert "Values are as printed" in tools["extract_document"].description
 
 
 async def test_extract_document(document, monkeypatch):

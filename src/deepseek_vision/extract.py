@@ -21,7 +21,12 @@ MAX_INPUT_CHARS = 200_000
 
 MODE_FOCUS: dict[str, str] = {
     "finance": "Focus on parties, dates, currencies, line items, subtotals, taxes, totals and balances. "
-    "Report every total as a calculation.",
+    "Report every total as a calculation. "
+    'For every page or table that states a unit or scale of its amounts (such as "in millions", "$000" or '
+    '"triệu đồng"), report the complete unit statement, including its exceptions, as its own field, with that '
+    "statement as value and quote. Never convert amounts to another unit or scale. "
+    "When a page shows amounts for more than one period, date or column heading, include the one that the amount "
+    "belongs to in the name of every field and calculation.",
     "contract": "Focus on parties, effective and end dates, term, renewal, termination, payment terms, amounts, "
     "liability, governing law, and clauses that conflict with each other. "
     "Also go through every clause and report each obligation, restriction, exclusion and exception as its own field, "
@@ -212,10 +217,14 @@ def _check(items: dict[str, list], texts: dict[int, str], result: dict[str, Any]
             return output, None, set()
         return output, max(places.values(), key=lambda number: number.currency or ""), set(places)
 
+    not_in_quote = 0
     for field in items["fields"]:
-        output, _ = cite(field)
+        output, number, _ = cite_number(field)
         in_quote = verify_quote(field.value, {1: field.quote})["status"] == "verified"
         result["fields"].append(output | {"value_in_quote": in_quote})
+        # No number means that the page does not confirm it: the quote may cut off "€" or "million".
+        if not in_quote and not (number and _only_adds_currency(field.value, field.quote)):
+            not_in_quote += 1
 
     for item in items["calculations"]:
         cited = [cite_number(operand) for operand in item.operands]
@@ -270,7 +279,6 @@ def _check(items: dict[str, list], texts: dict[int, str], result: dict[str, Any]
             f"{unverified} of {len(statuses)} quotes were not found on the page they cite. "
             "Do not rely on those items (see quote_status)."
         )
-    not_in_quote = sum(not field["value_in_quote"] for field in result["fields"])
     if not_in_quote:
         result["warnings"].append(
             f"{not_in_quote} of {len(result['fields'])} field values are not written literally in their quote. "
@@ -347,6 +355,12 @@ _CURRENCY_NAMES = {
 }  # fmt: skip
 _SHARED_SIGNS = {"$": re.compile(r"..D|MXN|[A-Z]+\$"), "¥": re.compile("JPY|CNY|RMB")}
 
+# Wider than what _read accepts: a currency anywhere in a quote may contradict the one that the model added.
+_ANY_CURRENCY = re.compile(
+    rf"[A-Z]{{0,3}}[{_SIGNS}]|(?<![^\W\d_])(?:{_CODES}|đ|(?i:đồng|dong|euros?|dollars?|pounds?|sterling|yen|yuan|won"
+    r"|rupees?|pesos?|francs?|baht|ringgit|rm|rs|kr|zł|kč))(?![^\W\d_])"
+)
+
 
 def parse_number(text: str) -> Number | None:
     """The single number in a short text, or None if there is not exactly one unambiguous number."""
@@ -357,6 +371,20 @@ def parse_number(text: str) -> Number | None:
 def find_numbers(text: str) -> list[tuple[int, int, Number | None]]:
     """(start, end, number) for each digit run; number is None where the notation is ambiguous."""
     return [(run.start(), run.end(), _read(text, run)) for run in _RUN.finditer(text)]
+
+
+def _only_adds_currency(value: str, quote: str) -> bool:
+    """Whether the value is a number written as in the quote, except for a currency that the quote does not print."""
+    claimed = parse_number(value)
+    if claimed is None or claimed.currency is None:
+        return False
+    named = {_CURRENCY_NAMES.get(mark, mark) for mark in _ANY_CURRENCY.findall(_tidy([quote]))}
+    if named - {claimed.currency}:
+        return False
+    bare = re.sub(rf"(?:{_ANY_CURRENCY.pattern}) ?| (?:{_ANY_CURRENCY.pattern})", "", _tidy([value]))
+    return verify_quote(bare, {1: quote})["status"] == "verified" and any(
+        number and number.currency is None and number[:3] == claimed[:3] for _, _, number in find_numbers(quote)
+    )
 
 
 def _read(text: str, run: re.Match) -> Number | None:
