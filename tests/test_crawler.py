@@ -785,7 +785,7 @@ def test_a_script_that_fills_the_memory(site, run, monkeypatch):
     monkeypatch.setattr(crawler, "MAX_MEMORY", 900 * 2**20)
     site.pages["/"] = html(links("/hostile"))
     site.pages["/hostile"] = html(
-        "<p>x</p><script>const a = []; setInterval(() => a.push(new Uint8Array(5e7).fill(1)), 50)</script>"
+        "<p>x</p><script>const a = []; while (true) a.push(new Uint8Array(5e6).fill(1))</script>"
     )
     result = run(render_js=True, max_depth=1)
     assert statuses(result) == {"/": "ready"}
