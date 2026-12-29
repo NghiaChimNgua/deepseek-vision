@@ -3,16 +3,19 @@
 from __future__ import annotations
 
 import csv
+import datetime as dt
 import io
+import math
 import os
 import re
 import stat
 import zipfile
 from collections.abc import Callable, Iterable
+from decimal import Decimal
 from pathlib import Path
 from typing import NamedTuple
 
-from lxml import html as lxml_html
+from lxml import etree, html as lxml_html
 
 from .pdf import DocumentError
 
@@ -882,11 +885,707 @@ def _parse_html(path: Path) -> tuple[list[PartTuple], list[str]]:
     return parts, warnings
 
 
+_SAFE_XML_PARSER = etree.XMLParser(
+    resolve_entities=False,
+    no_network=True,
+    load_dtd=False,
+    dtd_validation=False,
+    huge_tree=False,
+)
+_W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+_A_NS = "http://schemas.openxmlformats.org/drawingml/2006/main"
+_V_NS = "urn:schemas-microsoft-com:vml"
+_MC_NS = "http://schemas.openxmlformats.org/markup-compatibility/2006"
+_W_HEADING_RE = re.compile(r"^heading\s*([1-9])$", re.IGNORECASE)
+
+
+def _wtag(local: str) -> str:
+    return f"{{{_W_NS}}}{local}"
+
+
+def _docx_scan_drawing(el: etree._Element, counters: dict[str, int]) -> None:
+    """Count skipped images and text boxes inside a drawing/pict element without double-counting mc:Fallback."""
+    mc_alt = f"{{{_MC_NS}}}AlternateContent"
+    mc_choice = f"{{{_MC_NS}}}Choice"
+    mc_fallback = f"{{{_MC_NS}}}Fallback"
+    blip_tag = f"{{{_A_NS}}}blip"
+    imgdata_tag = f"{{{_V_NS}}}imagedata"
+    txbx_tag = _wtag("txbxContent")
+
+    stack: list[etree._Element] = [el]
+    while stack:
+        node = stack.pop()
+        tag = node.tag
+        if tag == mc_alt:
+            choice = node.find(mc_choice)
+            chosen = choice if choice is not None else node.find(mc_fallback)
+            if chosen is not None:
+                stack.append(chosen)
+            continue
+        if tag == txbx_tag:
+            counters["textboxes"] += 1
+            continue
+        if tag in (blip_tag, imgdata_tag):
+            counters["images"] += 1
+            continue
+        stack.extend(reversed(list(node)))
+
+
+def _docx_paragraph_text(p_el: etree._Element, counters: dict[str, int], *, inline_breaks: bool = False) -> str:
+    """Extract paragraph text including tracked insertions (w:ins), excluding deletions (w:del) and text boxes."""
+    pieces: list[str] = []
+    t_tag = _wtag("t")
+    tab_tag = _wtag("tab")
+    br_tag = _wtag("br")
+    cr_tag = _wtag("cr")
+    nbh_tag = _wtag("noBreakHyphen")
+    r_tag = _wtag("r")
+    drawing_tag = _wtag("drawing")
+    pict_tag = _wtag("pict")
+    comment_ref_tag = _wtag("commentReference")
+    mc_alt = f"{{{_MC_NS}}}AlternateContent"
+    mc_choice = f"{{{_MC_NS}}}Choice"
+    mc_fallback = f"{{{_MC_NS}}}Fallback"
+    descend_tags = {
+        r_tag,
+        _wtag("ins"),
+        _wtag("moveTo"),
+        _wtag("hyperlink"),
+        _wtag("smartTag"),
+        _wtag("fldSimple"),
+        _wtag("sdt"),
+        _wtag("sdtContent"),
+    }
+
+    stack: list[etree._Element] = list(reversed(list(p_el)))
+    while stack:
+        node = stack.pop()
+        tag = node.tag
+        if tag == t_tag:
+            if node.text:
+                pieces.append(node.text)
+        elif tag == tab_tag:
+            pieces.append("\t")
+        elif tag in (br_tag, cr_tag):
+            pieces.append(" " if inline_breaks else "\n")
+        elif tag == nbh_tag:
+            pieces.append("-")
+        elif tag in (drawing_tag, pict_tag):
+            _docx_scan_drawing(node, counters)
+        elif tag == comment_ref_tag:
+            counters["comments"] += 1
+        elif tag == mc_alt:
+            choice = node.find(mc_choice)
+            chosen = choice if choice is not None else node.find(mc_fallback)
+            if chosen is not None:
+                stack.extend(reversed(list(chosen)))
+        elif tag in descend_tags:
+            stack.extend(reversed(list(node)))
+
+    return "".join(pieces)
+
+
+def _docx_heading_level(p_el: etree._Element, style_names: dict[str, str]) -> int | None:
+    """Return 1-based heading level if paragraph uses a heading/title style or outlineLvl."""
+    ppr = p_el.find(_wtag("pPr"))
+    if ppr is None:
+        return None
+    pstyle = ppr.find(_wtag("pStyle"))
+    if pstyle is not None:
+        val = pstyle.get(_wtag("val"), "")
+        for candidate in (val, style_names.get(val, "")):
+            m = _W_HEADING_RE.match(candidate.strip())
+            if m:
+                return int(m.group(1))
+            if candidate.strip().lower() == "title":
+                return 1
+    outline = ppr.find(_wtag("outlineLvl"))
+    if outline is not None:
+        raw_lvl = outline.get(_wtag("val"))
+        if raw_lvl is not None and raw_lvl.isdigit():
+            lvl = int(raw_lvl)
+            if 0 <= lvl <= 8:
+                return lvl + 1
+    return None
+
+
+def _docx_extract_cell_text(tc_el: etree._Element, counters: dict[str, int]) -> str:
+    """Extract all paragraph text (and nested table cell text) from one w:tc element."""
+    parts: list[str] = []
+    p_tag = _wtag("p")
+    tbl_tag = _wtag("tbl")
+    tr_tag = _wtag("tr")
+    tc_tag = _wtag("tc")
+    sdt_tag = _wtag("sdt")
+    sdt_content_tag = _wtag("sdtContent")
+
+    stack: list[etree._Element] = list(reversed(list(tc_el)))
+    while stack:
+        node = stack.pop()
+        tag = node.tag
+        if tag == p_tag:
+            txt = _docx_paragraph_text(node, counters, inline_breaks=True).strip()
+            if txt:
+                parts.append(txt)
+        elif tag in (tbl_tag, tr_tag, tc_tag, sdt_tag, sdt_content_tag):
+            stack.extend(reversed(list(node)))
+    return " ".join(parts)
+
+
+def _docx_iter_container(
+    container: etree._Element,
+    style_names: dict[str, str],
+    counters: dict[str, int],
+    *,
+    prefix: str = "",
+    single_label: str | None = None,
+) -> Iterable[Block]:
+    """Yield paragraphs, headings, and table rows from a DOCX XML container in exact document order."""
+    p_tag = _wtag("p")
+    tbl_tag = _wtag("tbl")
+    tr_tag = _wtag("tr")
+    tc_tag = _wtag("tc")
+    sdt_tag = _wtag("sdt")
+    sdt_content_tag = _wtag("sdtContent")
+
+    para_num = 0
+    table_num = 0
+
+    def walk_children(parent: etree._Element) -> Iterable[etree._Element]:
+        for child in parent:
+            if child.tag == sdt_tag:
+                content = child.find(sdt_content_tag)
+                if content is not None:
+                    yield from walk_children(content)
+            else:
+                yield child
+
+    for child in walk_children(container):
+        if child.tag == p_tag:
+            txt = _docx_paragraph_text(child, counters).strip()
+            if not txt:
+                continue
+            para_num += 1
+            heading = _docx_heading_level(child, style_names)
+            if single_label is not None and para_num == 1 and heading is None:
+                loc = single_label
+            elif heading is not None:
+                loc = f"{prefix}heading {heading}, paragraph {para_num}"
+            else:
+                loc = f"{prefix}paragraph {para_num}"
+            yield Block(txt, [(0, len(txt), loc, {})], None)
+        elif child.tag == tbl_tag:
+            table_num += 1
+            row_num = 0
+            for tr in child.findall(tr_tag):
+                row_num += 1
+                items: list[tuple[str, str, dict[str, str]]] = []
+                for cell_num, tc in enumerate(tr.findall(tc_tag), start=1):
+                    cell_txt = _docx_extract_cell_text(tc, counters)
+                    if cell_txt:
+                        loc = f"{prefix}table {table_num}, row {row_num}, cell {cell_num}"
+                        items.append((cell_txt, loc, {}))
+                block = _join_cells(items)
+                if block.text:
+                    yield block
+
+
+def _parse_docx(path: Path) -> tuple[list[PartTuple], list[str]]:
+    """Parse a DOCX file in document order, including headers, footers, footnotes, and tracked insertions."""
+    import docx
+
+    _validate_ooxml_zip(path, "docx")
+    warnings: list[str] = []
+    try:
+        doc = docx.Document(str(path))
+    except Exception:
+        raise DocumentError("The docx file is corrupt or could not be opened.") from None
+
+    style_names: dict[str, str] = {}
+    try:
+        for st in doc.styles:
+            if st.style_id and st.name:
+                style_names[st.style_id] = st.name
+    except Exception:
+        pass
+
+    counters = {"images": 0, "textboxes": 0, "comments": 0}
+
+    def iter_blocks() -> Iterable[Block]:
+        # Headers (unique per section, skipping linked duplicates)
+        seen_parts: set[str] = set()
+        header_blocks: list[Block] = []
+        footer_blocks: list[Block] = []
+        for sec_idx, section in enumerate(doc.sections, start=1):
+            for kind, hf, target in (
+                ("header", section.header, header_blocks),
+                ("first-page header", section.first_page_header, header_blocks),
+                ("even-page header", section.even_page_header, header_blocks),
+                ("footer", section.footer, footer_blocks),
+                ("first-page footer", section.first_page_footer, footer_blocks),
+                ("even-page footer", section.even_page_footer, footer_blocks),
+            ):
+                if sec_idx > 1 and hf.is_linked_to_previous:
+                    continue
+                part_key = str(getattr(hf.part, "partname", ""))
+                if not part_key or part_key in seen_parts:
+                    continue
+                seen_parts.add(part_key)
+                target.extend(
+                    _docx_iter_container(
+                        hf._element, style_names, counters, prefix=f"{kind} (section {sec_idx}), "
+                    )
+                )
+
+        yield from header_blocks
+        yield from _docx_iter_container(doc.element.body, style_names, counters)
+        yield from footer_blocks
+
+        # Reachable footnotes and comments
+        for rel in doc.part.rels.values():
+            if rel.is_external:
+                continue
+            reltype = rel.reltype
+            if reltype.endswith("/footnotes"):
+                try:
+                    fn_root = etree.fromstring(rel.target_part.blob, parser=_SAFE_XML_PARSER)
+                except Exception:
+                    continue
+                for fn in fn_root.findall(_wtag("footnote")):
+                    fn_type = fn.get(_wtag("type"), "")
+                    fn_id = fn.get(_wtag("id"), "")
+                    if fn_type in ("separator", "continuationSeparator") or fn_id in ("-1", "0", ""):
+                        continue
+                    yield from _docx_iter_container(
+                        fn,
+                        style_names,
+                        counters,
+                        prefix=f"footnote {fn_id}, ",
+                        single_label=f"footnote {fn_id}",
+                    )
+            elif reltype.endswith("/comments"):
+                try:
+                    cm_root = etree.fromstring(rel.target_part.blob, parser=_SAFE_XML_PARSER)
+                    xml_comments = len(cm_root.findall(_wtag("comment")))
+                    counters["comments"] = max(counters["comments"], xml_comments)
+                except Exception:
+                    pass
+
+    def label_docx(_base: str | None, _split: int, _spans: list[SpanTuple], first: int, last: int) -> str:
+        return f"block {first}" if first == last else f"blocks {first}-{last}"
+
+    parts = _assemble_parts(iter_blocks(), label_part=label_docx, empty_label="document")
+    if counters["images"]:
+        warnings.append(f"Skipped {counters['images']} image(s); images are not read (no OCR).")
+    if counters["textboxes"]:
+        warnings.append(f"Skipped {counters['textboxes']} text box(es) in DOCX.")
+    if counters["comments"]:
+        warnings.append(f"Skipped {counters['comments']} comment(s) in DOCX.")
+    return parts, warnings
+
+
+_XDR_NS = "http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing"
+
+
+def _compress_int_ranges(nums: list[int]) -> str:
+    """Format sorted integers compactly, e.g. [2, 3, 4, 7] -> '2-4, 7'."""
+    if not nums:
+        return ""
+    ranges: list[str] = []
+    start = prev = nums[0]
+    for n in nums[1:]:
+        if n == prev + 1:
+            prev = n
+        else:
+            ranges.append(str(start) if start == prev else f"{start}-{prev}")
+            start = prev = n
+    ranges.append(str(start) if start == prev else f"{start}-{prev}")
+    return ", ".join(ranges)
+
+
+def _format_xlsx_value(value: object) -> str:
+    """Format a raw XLSX cell value cleanly without float noise, with dates as ISO 8601."""
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return "TRUE" if value else "FALSE"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        if math.isnan(value) or math.isinf(value):
+            return str(value)
+        if value == 0.0:
+            return "0"
+        sig = f"{value:.15g}"
+        if 1e-6 <= abs(value) < 1e15:
+            dec = Decimal(sig).normalize()
+            rendered = format(dec, "f")
+            return "0" if rendered == "-0" else rendered
+        return sig
+    if isinstance(value, dt.datetime):
+        if value.hour == 0 and value.minute == 0 and value.second == 0 and value.microsecond == 0:
+            return value.date().isoformat()
+        return value.isoformat()
+    if isinstance(value, (dt.date, dt.time)):
+        return value.isoformat()
+    if isinstance(value, dt.timedelta):
+        return str(value)
+    return str(value).replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _xlsx_count_images(path: Path) -> int:
+    """Count embedded pictures across xl/drawings/*.xml safely without loading media bytes."""
+    pic_tag = f"{{{_XDR_NS}}}pic"
+    count = 0
+    try:
+        with zipfile.ZipFile(path, "r") as zf:
+            drawing_names = [
+                n for n in zf.namelist() if n.lower().startswith("xl/drawings/") and n.lower().endswith(".xml")
+            ]
+            for name in drawing_names:
+                try:
+                    root = etree.fromstring(zf.read(name), parser=_SAFE_XML_PARSER)
+                except Exception:
+                    continue
+                count += len(root.findall(f".//{pic_tag}"))
+    except Exception:
+        pass
+    return count
+
+
+def _xlsx_number_format(wb: object, style_id: int) -> str:
+    """Resolve an openpyxl style index to its number format string."""
+    from openpyxl.styles.numbers import BUILTIN_FORMATS, BUILTIN_FORMATS_MAX_SIZE
+
+    cell_styles = getattr(wb, "_cell_styles", ())
+    if not (0 <= style_id < len(cell_styles)):
+        return "General"
+    nfid = cell_styles[style_id].numFmtId
+    if nfid < BUILTIN_FORMATS_MAX_SIZE:
+        return BUILTIN_FORMATS.get(nfid, "General")
+    custom = getattr(wb, "_number_formats", ())
+    idx = nfid - BUILTIN_FORMATS_MAX_SIZE
+    return custom[idx] if 0 <= idx < len(custom) else "General"
+
+
+def _parse_xlsx(path: Path) -> tuple[list[PartTuple], list[str]]:
+    """Parse an XLSX workbook sheet-by-sheet in streaming read-only mode."""
+    import openpyxl
+    from openpyxl.utils import get_column_letter
+    from openpyxl.worksheet._reader import FORMULA_TAG, WorkSheetParser
+    from openpyxl.worksheet.formula import ArrayFormula, DataTableFormula
+
+    _validate_ooxml_zip(path, "xlsx")
+    warnings: list[str] = []
+    image_count = _xlsx_count_images(path)
+
+    class _DualSheetParser(WorkSheetParser):
+        """Read cached values AND formulas in a single streaming pass without padding empty rows."""
+
+        def parse_cell(self, element: etree._Element) -> dict[str, object]:
+            cell = super().parse_cell(element)
+            if element.find(FORMULA_TAG) is not None:
+                cell["formula"] = self.parse_formula(element)
+            return cell
+
+    try:
+        wb = openpyxl.load_workbook(path, read_only=True, data_only=True, keep_links=False)
+    except Exception:
+        raise DocumentError("The xlsx file is corrupt or could not be opened.") from None
+
+    all_parts: list[PartTuple] = []
+    total_chars = 0
+    try:
+        for sheet_name in wb.sheetnames:
+            ws = wb[sheet_name]
+            if not hasattr(ws, "_get_source"):
+                warnings.append(f'Skipped non-worksheet tab "{sheet_name}".')
+                continue
+            if ws.sheet_state != "visible":
+                warnings.append(f'Sheet "{sheet_name}" is hidden ({ws.sheet_state}); its contents were included.')
+
+            sheet_row_nums: list[int] = []
+            non_empty_cells = 0
+            uncached_formulas = 0
+            hidden_rows: list[int] = []
+            hidden_col_ranges: list[str] = []
+
+            def iter_sheet_blocks() -> Iterable[Block]:
+                nonlocal non_empty_cells, uncached_formulas
+                with ws._get_source() as src:
+                    parser = _DualSheetParser(
+                        src,
+                        ws._shared_strings,
+                        data_only=True,
+                        epoch=wb.epoch,
+                        date_formats=wb._date_formats,
+                        timedelta_formats=wb._timedelta_formats,
+                    )
+                    for row_idx, raw_cells in parser.parse():
+                        items: list[tuple[str, str, dict[str, str]]] = []
+                        for cell in raw_cells:
+                            val = cell.get("value")
+                            raw_formula = cell.get("formula")
+                            if val is None and raw_formula is None:
+                                continue
+
+                            non_empty_cells += 1
+                            if non_empty_cells > MAX_SHEET_CELLS:
+                                raise DocumentError(
+                                    f'Sheet "{sheet_name}" holds more than {MAX_SHEET_CELLS:,} non-empty cells, '
+                                    "which is the limit for one sheet."
+                                )
+
+                            detail: dict[str, str] = {}
+                            formula_str: str | None = None
+                            if raw_formula is not None:
+                                if isinstance(raw_formula, ArrayFormula):
+                                    formula_str = raw_formula.text or "="
+                                elif isinstance(raw_formula, DataTableFormula):
+                                    formula_str = "=TABLE()"
+                                else:
+                                    formula_str = str(raw_formula)
+                                if not formula_str.startswith("="):
+                                    formula_str = "=" + formula_str
+                                detail["formula"] = formula_str
+
+                            style_id = int(cell.get("style_id") or 0)
+                            num_fmt = _xlsx_number_format(wb, style_id)
+                            if num_fmt and num_fmt.lower() != "general":
+                                detail["number_format"] = num_fmt
+
+                            if val is None and formula_str is not None:
+                                cell_text = formula_str
+                                uncached_formulas += 1
+                            else:
+                                cell_text = _format_xlsx_value(val)
+                                if not cell_text:
+                                    continue
+
+                            col_idx = int(cell["column"])
+                            coord = f"{get_column_letter(col_idx)}{row_idx}"
+                            items.append((cell_text, coord, detail))
+
+                        block = _join_cells(items)
+                        if block.text:
+                            sheet_row_nums.append(row_idx)
+                            yield block
+
+                    # Collect hidden rows and columns discovered by the streaming parser
+                    for r_key, attrs in parser.row_dimensions.items():
+                        if str(attrs.get("hidden", "")).lower() in ("1", "true"):
+                            try:
+                                hidden_rows.append(int(r_key))
+                            except ValueError:
+                                pass
+                    for attrs in parser.column_dimensions.values():
+                        if str(attrs.get("hidden", "")).lower() in ("1", "true"):
+                            try:
+                                c_min = int(attrs["min"])
+                                c_max = int(attrs.get("max", c_min))
+                                start_l = get_column_letter(c_min)
+                                end_l = get_column_letter(min(c_max, 16_384))
+                                hidden_col_ranges.append(start_l if start_l == end_l else f"{start_l}:{end_l}")
+                            except (KeyError, ValueError):
+                                pass
+
+            def label_sheet(_base: str | None, _split: int, _spans: list[SpanTuple], first: int, last: int) -> str:
+                r1 = sheet_row_nums[first - 1]
+                r2 = sheet_row_nums[last - 1]
+                return f'sheet "{sheet_name}", rows {r1}-{r2}' if r1 != r2 else f'sheet "{sheet_name}", row {r1}'
+
+            sheet_parts = _assemble_parts(
+                iter_sheet_blocks(),
+                label_part=label_sheet,
+                empty_label=f'sheet "{sheet_name}"',
+            )
+            if len(sheet_parts) == 1:
+                only = sheet_parts[0]
+                sheet_parts = [PartTuple(f'sheet "{sheet_name}"', only.text, only.spans)]
+
+            for part in sheet_parts:
+                total_chars += len(part.text)
+                if total_chars > MAX_TEXT_CHARS:
+                    raise DocumentError(
+                        f"The document holds more than {MAX_TEXT_CHARS:,} characters of text, which is the limit."
+                    )
+            all_parts.extend(sheet_parts)
+
+            if uncached_formulas:
+                warnings.append(
+                    f'Sheet "{sheet_name}" has {uncached_formulas} formula cell(s) without cached values; '
+                    "formula text shown instead."
+                )
+            if hidden_rows:
+                hidden_rows.sort()
+                warnings.append(
+                    f'Sheet "{sheet_name}" has hidden row(s): {_compress_int_ranges(hidden_rows)}; '
+                    "their contents were included."
+                )
+            if hidden_col_ranges:
+                warnings.append(
+                    f'Sheet "{sheet_name}" has hidden column(s): {", ".join(hidden_col_ranges)}; '
+                    "their contents were included."
+                )
+    except DocumentError:
+        raise
+    except Exception:
+        raise DocumentError("The xlsx file is corrupt or could not be parsed.") from None
+    finally:
+        wb.close()
+
+    if image_count:
+        warnings.append(f"Skipped {image_count} image(s); images are not read (no OCR).")
+    return all_parts or [PartTuple("workbook", "", [])], warnings
+
+
+def _pptx_table_cell_text(tc_el: etree._Element) -> str:
+    """Extract paragraph text from one DrawingML <a:tc> table cell."""
+    p_tag = f"{{{_A_NS}}}p"
+    r_tag = f"{{{_A_NS}}}r"
+    t_tag = f"{{{_A_NS}}}t"
+    br_tag = f"{{{_A_NS}}}br"
+    fld_tag = f"{{{_A_NS}}}fld"
+
+    paras: list[str] = []
+    tx_body = tc_el.find(f"{{{_A_NS}}}txBody")
+    if tx_body is None:
+        return ""
+    for p_el in tx_body.findall(p_tag):
+        pieces: list[str] = []
+        for child in p_el:
+            if child.tag in (r_tag, fld_tag):
+                t_el = child.find(t_tag)
+                if t_el is not None and t_el.text:
+                    pieces.append(t_el.text)
+            elif child.tag == br_tag:
+                pieces.append(" ")
+        txt = "".join(pieces).strip()
+        if txt:
+            paras.append(txt)
+    return " ".join(paras)
+
+
+def _parse_pptx(path: Path) -> tuple[list[PartTuple], list[str]]:
+    """Parse a PPTX presentation with one part per slide, grouped shapes, tables, and speaker notes."""
+    from pptx import Presentation
+    from pptx.enum.shapes import MSO_SHAPE_TYPE
+
+    _validate_ooxml_zip(path, "pptx")
+    warnings: list[str] = []
+    try:
+        prs = Presentation(str(path))
+    except Exception:
+        raise DocumentError("The pptx file is corrupt or could not be opened.") from None
+
+    slides = list(prs.slides)
+    if len(slides) > MAX_SLIDES:
+        raise DocumentError(f"The presentation has more than {MAX_SLIDES} slides, which is the limit.")
+
+    all_parts: list[PartTuple] = []
+    total_chars = 0
+    image_count = 0
+
+    for slide_num, slide in enumerate(slides, start=1):
+        title_shape = slide.shapes.title
+        shape_num = 0
+        group_num = 0
+        table_num = 0
+
+        def iter_slide_blocks() -> Iterable[Block]:
+            nonlocal image_count, shape_num, group_num, table_num
+            # Iterative DFS over shapes and nested groups (depth capped at 64).
+            stack: list[tuple[object, str, int]] = [(s, "", 0) for s in reversed(list(slide.shapes))]
+            while stack:
+                shape, grp_prefix, depth = stack.pop()
+                stype = shape.shape_type
+                if stype == MSO_SHAPE_TYPE.PICTURE:
+                    image_count += 1
+                    continue
+                if stype == MSO_SHAPE_TYPE.GROUP:
+                    if depth < 64:
+                        group_num += 1
+                        prefix = f"{grp_prefix}group {group_num}, "
+                        for child in reversed(list(shape.shapes)):
+                            stack.append((child, prefix, depth + 1))
+                    continue
+
+                if shape.has_table:
+                    table_num += 1
+                    tbl_el = shape.table._tbl
+                    tr_tag = f"{{{_A_NS}}}tr"
+                    tc_tag = f"{{{_A_NS}}}tc"
+                    for r_idx, tr in enumerate(tbl_el.findall(tr_tag), start=1):
+                        items: list[tuple[str, str, dict[str, str]]] = []
+                        c_idx = 0
+                        for tc in tr.findall(tc_tag):
+                            c_idx += 1
+                            if tc.get("hMerge") in ("1", "true") or tc.get("vMerge") in ("1", "true"):
+                                continue
+                            cell_txt = _pptx_table_cell_text(tc)
+                            if cell_txt:
+                                loc = f"{grp_prefix}table {table_num}, row {r_idx}, cell {c_idx}"
+                                items.append((cell_txt, loc, {}))
+                        block = _join_cells(items)
+                        if block.text:
+                            yield block
+                    continue
+
+                if shape.has_text_frame:
+                    paras = [p.text.replace("\r\n", "\n").replace("\r", "\n").strip() for p in shape.text_frame.paragraphs]
+                    paras = [p for p in paras if p]
+                    if not paras:
+                        continue
+                    if shape == title_shape:
+                        base_loc = "title"
+                    else:
+                        shape_num += 1
+                        base_loc = f"{grp_prefix}shape {shape_num}"
+                    for p_idx, p_txt in enumerate(paras, start=1):
+                        loc = base_loc if len(paras) == 1 else f"{base_loc}, paragraph {p_idx}"
+                        yield Block(p_txt, [(0, len(p_txt), loc, {})], None)
+
+            if slide.has_notes_slide:
+                notes_tf = slide.notes_slide.notes_text_frame
+                if notes_tf is not None:
+                    for p in notes_tf.paragraphs:
+                        n_txt = p.text.replace("\r\n", "\n").replace("\r", "\n").strip()
+                        if n_txt:
+                            yield Block(n_txt, [(0, len(n_txt), "notes", {})], None)
+
+        def label_slide(_base: str | None, split: int, _spans: list[SpanTuple], _first: int, _last: int) -> str:
+            return f"slide {slide_num} (part {split + 1})"
+
+        slide_parts = _assemble_parts(
+            iter_slide_blocks(),
+            label_part=label_slide,
+            empty_label=f"slide {slide_num}",
+        )
+        if len(slide_parts) == 1:
+            only = slide_parts[0]
+            slide_parts = [PartTuple(f"slide {slide_num}", only.text, only.spans)]
+
+        for part in slide_parts:
+            total_chars += len(part.text)
+            if total_chars > MAX_TEXT_CHARS:
+                raise DocumentError(
+                    f"The document holds more than {MAX_TEXT_CHARS:,} characters of text, which is the limit."
+                )
+        all_parts.extend(slide_parts)
+
+    if image_count:
+        warnings.append(f"Skipped {image_count} image(s); images are not read (no OCR).")
+    return all_parts or [PartTuple("presentation", "", [])], warnings
+
+
 _PARSERS: dict[str, Callable[[Path], tuple[list[PartTuple], list[str]]]] = {
     "txt": lambda path: _parse_lines(path, "txt"),
     "md": lambda path: _parse_lines(path, "md"),
     "csv": _parse_csv,
     "html": _parse_html,
+    "docx": _parse_docx,
+    "xlsx": _parse_xlsx,
+    "pptx": _parse_pptx,
 }
 
 

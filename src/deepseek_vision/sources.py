@@ -50,6 +50,8 @@ _MIME_TYPES = {
 FORMATS = tuple(dict.fromkeys(_SUFFIXES.values()))
 _SUPPORTED = "Supported formats: " + ", ".join(FORMATS) + "."
 _ZIP_MAIN_PARTS = {b"word/document.xml": "docx", b"xl/workbook.xml": "xlsx", b"ppt/presentation.xml": "pptx"}
+# PDFium accepts these four bytes at any offset up to 1,024.
+_PDF_MARK_WINDOW = 1024 + 4
 _LEGACY = {".doc", ".xls", ".ppt"}
 _MACROS = {".docm", ".xlsm", ".pptm"}
 
@@ -240,6 +242,13 @@ def _describe(path: str, resolve_pdf: Callable[[str], Path] = resolve_document, 
     return file, source
 
 
+def _inspect(path: str, depth: int = 0) -> Source:
+    """Like ``_describe``, but also checks that a .pdf file is a PDF, because nothing opens it during discovery."""
+    file, source = _describe(path, depth=depth)
+    _detect(file, file.name)
+    return source
+
+
 def _relative(file: Path) -> str:
     try:
         return file.relative_to(Path(os.environ[ROOT_ENV_VAR]).resolve()).as_posix()
@@ -259,7 +268,7 @@ def _discover_local(
         return [_resolve_local(path, resolve_document)[1]], []
     top = resolve_path(path)
     if not top.is_dir():
-        return [_describe(path)[1]], []
+        return [_inspect(path)], []
 
     found: list[Source] = []
     unsupported: Counter[str] = Counter()
@@ -300,7 +309,7 @@ def _discover_local(
                 unlisted += 1
                 continue
             try:
-                found.append(_describe(str(file), depth=depth)[1])
+                found.append(_inspect(str(file), depth))
             except _Unsupported:
                 unsupported[entry.suffix.lower() or "no suffix"] += 1
             except DocumentError as error:
@@ -465,19 +474,21 @@ def _detect(file: Path, name: str, mime_type: str | None = None) -> str:
         raise DocumentError(f"{suffix} files may contain macros and are not read. Save it without macros first.")
     try:
         with open(file, "rb") as data:
-            head = data.read(1024)
+            head = data.read(_PDF_MARK_WINDOW)
             data.seek(max(0, os.fstat(data.fileno()).st_size - 2**20))
             tail = data.read(2**20)
     except OSError:
         raise DocumentError("Document file does not exist or is not accessible.") from None
 
+    if b"%PDF" in head and "pdf" in (named, declared):
+        return "pdf"
     if head.startswith(b"\xd0\xcf\x11\xe0") or suffix in _LEGACY:
         raise DocumentError(
             "This is a password-protected or old Office file (.doc, .xls, .ppt). "
             "Save it without a password as .docx, .xlsx or .pptx first."
         )
     found = None
-    if head.lstrip().startswith(b"%PDF-") or (b"%PDF-" in head and "pdf" in (named, declared)):
+    if head.lstrip().startswith(b"%PDF-"):
         found = "pdf"
     elif head.startswith(b"PK\x03\x04"):
         # The list of members is at the end, after any Office file that is embedded in this one.

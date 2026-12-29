@@ -268,6 +268,26 @@ async def test_folder_inventory(root):
     assert len(result["sources"]) == 1 and any("more files were not checked" in text for text in result["warnings"])
 
 
+async def test_mislabelled_pdf_is_not_ready(root):
+    pdf = make_finance_pdf(root / "a.pdf").read_bytes()
+    (root / "junk.pdf").write_bytes(b"x" * 1024 + pdf)  # PDFium still opens this one
+    (root / "nodash.pdf").write_bytes(pdf.replace(b"%PDF-", b"%PDF ", 1))
+    (root / "office.pdf").write_bytes(b"\xd0\xcf\x11\xe0" + pdf)
+    make_zip(root / "docx.pdf", "word/document.xml")
+    (root / "text.pdf").write_text("plain text")
+    result = await call("discover_sources", source=".")
+    failed = {entry["filename"]: entry["error"] for entry in result["sources"] if entry["status"] == "failed"}
+    assert failed.keys() == {"docx.pdf", "text.pdf"}
+    assert failed["docx.pdf"] == "The document is labelled as pdf, but its content is docx."
+    for entry in result["sources"]:
+        if entry["status"] == "ready":
+            assert (await call("read_source", path=entry["id"]))["page_count"] == 2
+    with pytest.raises(DocumentError, match="labelled as pdf"):
+        await call("discover_sources", source="text.pdf")
+    with pytest.raises(DocumentError, match="PDF is corrupt or cannot be opened"):
+        await call("read_source", path="text.pdf")
+
+
 @pytest.mark.parametrize(
     "options",
     [
