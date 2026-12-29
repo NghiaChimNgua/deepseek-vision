@@ -1219,3 +1219,77 @@ def test_docx_sdt_tables_equations_symbols_endnotes_numbering_sup_strike_vanish_
     assert "altchunk" in joined_w
     assert "hidden" in joined_w or "vanish" in joined_w
     assert "struck" in joined_w or "strike" in joined_w
+
+
+def test_xlsx_empty_cells_comments_charts_textboxes_durations_big_ints_and_dtd_bin(tmp_path):
+    import datetime as dt
+    import zipfile
+
+    import openpyxl
+    from openpyxl.chart import BarChart, Reference
+    from openpyxl.comments import Comment
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Report"
+    ws["A1"] = "Item"
+    ws["B1"] = "2025"
+    ws["C1"] = "2026"
+    ws["A2"] = "Rent"
+    ws["C2"] = 500  # B2 is empty -> must produce "Rent |  | 500"
+    ws["A3"] = "Far"
+    ws["AZ3"] = "End"  # gap > 20 columns -> capped padding
+    ws["A4"] = dt.timedelta(hours=36)
+    ws["A4"].number_format = "[h]:mm"
+    ws["B4"] = dt.timedelta(hours=36, minutes=5, seconds=12)
+    ws["B4"].number_format = "[h]:mm:ss"
+    ws["C4"] = 12345678901234567  # 17 digits stored by openpyxl as 1.234567890123457e+16
+    ws["A1"].comment = Comment("excludes tax", "author")
+
+    chart = BarChart()
+    chart.add_data(Reference(ws, min_col=3, min_row=1, max_row=2))
+    ws.add_chart(chart, "E5")
+
+    p = tmp_path / "extra.xlsx"
+    wb.save(p)
+
+    # Also inject a drawing text box (<xdr:sp><xdr:txBody>...) into xl/drawings/drawing1.xml
+    p2 = tmp_path / "extra_tb.xlsx"
+    tb_xml = (
+        b'<xdr:twoCellAnchor xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing">'
+        b"<xdr:sp><xdr:txBody><a:p xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\">"
+        b"<a:r><a:t>BOX_TEXT</a:t></a:r></a:p></xdr:txBody></xdr:sp></xdr:twoCellAnchor>"
+    )
+    with zipfile.ZipFile(p, "r") as zin, zipfile.ZipFile(p2, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+        for item in zin.infolist():
+            data = zin.read(item.filename)
+            if item.filename == "xl/drawings/drawing1.xml":
+                data = data.replace(b"</xdr:wsDr>", tb_xml + b"</xdr:wsDr>").replace(
+                    b"</wsDr>", tb_xml + b"</wsDr>"
+                )
+            zout.writestr(item, data)
+
+    parts, warnings = parse(p2, "xlsx")
+    assert_valid_parts(parts)
+    lines = parts[0].text.splitlines()
+    assert lines[0] == "Item | 2025 | 2026"
+    assert lines[1] == "Rent |  | 500"
+    assert lines[2] == "Far |  | End"
+    by_loc = {s.location: parts[0].text[s.start : s.end] for s in parts[0].spans}
+    assert by_loc["A4"] == "36:00"
+    assert by_loc["B4"] == "36:05:12"
+    assert by_loc["C4"] == "12345678901234570"
+
+    joined_w = " | ".join(warnings).lower()
+    assert "comment" in joined_w
+    assert "chart" in joined_w
+    assert "text box" in joined_w
+
+    # P10: DTD inside a non-.xml member (e.g. sheet1.bin) is also refused
+    p_dtd = tmp_path / "dtd_bin.xlsx"
+    with zipfile.ZipFile(p, "r") as zin, zipfile.ZipFile(p_dtd, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+        for item in zin.infolist():
+            zout.writestr(item, zin.read(item.filename))
+        zout.writestr("xl/worksheets/sheet1.bin", XXE_XML)
+    with pytest.raises(DocumentError, match="DTD|entity"):
+        parse(p_dtd, "xlsx")

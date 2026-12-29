@@ -244,13 +244,22 @@ def _validate_ooxml_zip(path: Path, fmt: str) -> None:
             if "[Content_Types].xml" not in member_names:
                 raise DocumentError(f"File content does not match the expected {fmt} format.")
 
-            # Stream-check XML/rels members for actual inflated size (guards lied headers) and DTD/XXE.
+            # Stream-check all non-media members for actual inflated size (guards lied headers) and DTD/XXE.
+            _media_exts = (
+                ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".tif", ".tiff", ".webp", ".emf", ".wmf",
+                ".ico", ".mp3", ".mp4", ".wav", ".ttf", ".otf", ".woff", ".woff2",
+            )
             actual_total = 0
             content_types_bytes = b""
             for info in infos:
                 lower_name = info.filename.lower()
-                is_xml = lower_name.endswith(".xml") or lower_name.endswith(".rels")
-                if not is_xml:
+                is_media = (
+                    "/media/" in lower_name
+                    or "/embeddings/" in lower_name
+                    or "/printersettings/" in lower_name
+                    or lower_name.endswith(_media_exts)
+                )
+                if is_media:
                     actual_total += info.file_size
                     continue
                 tail = b""
@@ -1562,8 +1571,24 @@ def _compress_int_ranges(nums: list[int]) -> str:
     return ", ".join(ranges)
 
 
-def _format_xlsx_value(value: object) -> str:
-    """Format a raw XLSX cell value cleanly without float noise, with dates as ISO 8601."""
+def _format_xlsx_timedelta(value: dt.timedelta) -> str:
+    """Format an Excel duration as total hours:minutes[:seconds] (e.g. '36:00')."""
+    total_us = (value.days * 86_400 + value.seconds) * 1_000_000 + value.microseconds
+    sign = "-" if total_us < 0 else ""
+    total_us = abs(total_us)
+    total_secs, micros = divmod(total_us, 1_000_000)
+    hours, rem = divmod(total_secs, 3600)
+    minutes, seconds = divmod(rem, 60)
+    if micros:
+        frac = f"{micros:06d}".rstrip("0")
+        return f"{sign}{hours}:{minutes:02d}:{seconds:02d}.{frac}"
+    if seconds:
+        return f"{sign}{hours}:{minutes:02d}:{seconds:02d}"
+    return f"{sign}{hours}:{minutes:02d}"
+
+
+def _format_xlsx_value(value: object, raw_value: str | None = None) -> str:
+    """Format a raw XLSX cell value cleanly without float noise, preserving big integers and ISO dates."""
     if value is None:
         return ""
     if isinstance(value, bool):
@@ -1575,6 +1600,13 @@ def _format_xlsx_value(value: object) -> str:
             return str(value)
         if value == 0.0:
             return "0"
+        if abs(value) >= 1e15 and raw_value:
+            try:
+                dec = Decimal(raw_value.strip())
+                if dec == dec.to_integral_value() and abs(value) < 1e25:
+                    return format(dec.to_integral_value(), "f")
+            except Exception:
+                pass
         sig = f"{value:.15g}"
         if 1e-6 <= abs(value) < 1e15:
             dec = Decimal(sig).normalize()
@@ -1588,28 +1620,42 @@ def _format_xlsx_value(value: object) -> str:
     if isinstance(value, (dt.date, dt.time)):
         return value.isoformat()
     if isinstance(value, dt.timedelta):
-        return str(value)
+        return _format_xlsx_timedelta(value)
     return str(value).replace("\r\n", "\n").replace("\r", "\n")
 
 
-def _xlsx_count_images(path: Path) -> int:
-    """Count embedded pictures across xl/drawings/*.xml safely without loading media bytes."""
+def _xlsx_scan_skipped_objects(path: Path) -> dict[str, int]:
+    """Count skipped embedded pictures, drawing text boxes, charts, and cell comments safely."""
     pic_tag = f"{{{_XDR_NS}}}pic"
-    count = 0
+    sp_tag = f"{{{_XDR_NS}}}sp"
+    txbody_tag = f"{{{_XDR_NS}}}txBody"
+    counts = {"images": 0, "textboxes": 0, "charts": 0, "comments": 0}
     try:
         with zipfile.ZipFile(path, "r") as zf:
-            drawing_names = [
-                n for n in zf.namelist() if n.lower().startswith("xl/drawings/") and n.lower().endswith(".xml")
-            ]
-            for name in drawing_names:
-                try:
-                    root = etree.fromstring(zf.read(name), parser=_SAFE_XML_PARSER)
-                except Exception:
-                    continue
-                count += len(root.findall(f".//{pic_tag}"))
+            for name in zf.namelist():
+                low = name.lower()
+                if low.startswith("xl/drawings/") and low.endswith(".xml"):
+                    try:
+                        root = etree.fromstring(zf.read(name), parser=_SAFE_XML_PARSER)
+                    except Exception:
+                        continue
+                    counts["images"] += len(root.findall(f".//{pic_tag}"))
+                    for sp in root.findall(f".//{sp_tag}"):
+                        if sp.find(txbody_tag) is not None:
+                            counts["textboxes"] += 1
+                elif low.startswith("xl/charts/chart") and low.endswith(".xml"):
+                    counts["charts"] += 1
+                elif (low.startswith("xl/comments") or low.startswith("xl/threadedcomments/")) and low.endswith(".xml"):
+                    try:
+                        root = etree.fromstring(zf.read(name), parser=_SAFE_XML_PARSER)
+                    except Exception:
+                        continue
+                    for el in root.iter():
+                        if isinstance(el.tag, str) and el.tag.rsplit("}", 1)[-1] in ("comment", "threadedComment"):
+                            counts["comments"] += 1
     except Exception:
         pass
-    return count
+    return counts
 
 
 def _xlsx_number_format(wb: object, style_id: int) -> str:
@@ -1631,18 +1677,20 @@ def _parse_xlsx(path: Path) -> tuple[list[PartTuple], list[str]]:
     """Parse an XLSX workbook sheet-by-sheet in streaming read-only mode."""
     import openpyxl
     from openpyxl.utils import get_column_letter
-    from openpyxl.worksheet._reader import FORMULA_TAG, WorkSheetParser
+    from openpyxl.worksheet._reader import FORMULA_TAG, VALUE_TAG, WorkSheetParser
     from openpyxl.worksheet.formula import ArrayFormula, DataTableFormula
 
     _validate_ooxml_zip(path, "xlsx")
     warnings: list[str] = []
-    image_count = _xlsx_count_images(path)
+    skipped = _xlsx_scan_skipped_objects(path)
 
     class _DualSheetParser(WorkSheetParser):
         """Read cached values AND formulas in a single streaming pass without padding empty rows."""
 
         def parse_cell(self, element: etree._Element) -> dict[str, object]:
+            raw_v = element.findtext(VALUE_TAG, None)
             cell = super().parse_cell(element)
+            cell["raw_value"] = raw_v
             if element.find(FORMULA_TAG) is not None:
                 cell["formula"] = self.parse_formula(element)
             return cell
@@ -1682,6 +1730,7 @@ def _parse_xlsx(path: Path) -> tuple[list[PartTuple], list[str]]:
                     )
                     for row_idx, raw_cells in parser.parse():
                         items: list[tuple[str, str, dict[str, str]]] = []
+                        prev_col = 0
                         for cell in raw_cells:
                             val = cell.get("value")
                             raw_formula = cell.get("formula")
@@ -1717,11 +1766,21 @@ def _parse_xlsx(path: Path) -> tuple[list[PartTuple], list[str]]:
                                 cell_text = formula_str
                                 uncached_formulas += 1
                             else:
-                                cell_text = _format_xlsx_value(val)
+                                raw_v = cell.get("raw_value")
+                                cell_text = _format_xlsx_value(val, raw_v if isinstance(raw_v, str) else None)
                                 if not cell_text:
                                     continue
 
                             col_idx = int(cell["column"])
+                            gap = col_idx - prev_col - 1
+                            if gap > 0:
+                                if prev_col == 0:
+                                    pad = gap if gap <= _MAX_XLSX_COL_GAP else 0
+                                else:
+                                    pad = gap if gap <= _MAX_XLSX_COL_GAP else 1
+                                for _ in range(pad):
+                                    items.append(("", "", {}))
+                            prev_col = col_idx
                             coord = f"{get_column_letter(col_idx)}{row_idx}"
                             items.append((cell_text, coord, detail))
 
@@ -1793,8 +1852,14 @@ def _parse_xlsx(path: Path) -> tuple[list[PartTuple], list[str]]:
     finally:
         wb.close()
 
-    if image_count:
-        warnings.append(f"Skipped {image_count} image(s); images are not read (no OCR).")
+    if skipped["images"]:
+        warnings.append(f"Skipped {skipped['images']} image(s); images are not read (no OCR).")
+    if skipped["charts"]:
+        warnings.append(f"Skipped {skipped['charts']} chart(s) in XLSX.")
+    if skipped["textboxes"]:
+        warnings.append(f"Skipped {skipped['textboxes']} text box(es) in XLSX.")
+    if skipped["comments"]:
+        warnings.append(f"Skipped {skipped['comments']} cell comment(s) in XLSX.")
     return all_parts or [PartTuple("workbook", "", [])], warnings
 
 
