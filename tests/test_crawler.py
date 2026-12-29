@@ -1,6 +1,7 @@
 """Crawls of a site on 127.0.0.1, in the real child process with the real Crawl4AI."""
 
 import asyncio
+import contextlib
 import json
 import os
 import signal
@@ -43,12 +44,23 @@ def work(tmp_path, monkeypatch):
     folder.rmdir()
 
 
+def marked(folder):
+    """Processes with the folder on the command line, and that command line."""
+    found = []
+    for pid in psutil.pids():
+        # On macOS, SystemError is possible for any process that starts or ends just then.
+        with contextlib.suppress(psutil.Error, OSError, SystemError):
+            process = psutil.Process(pid)
+            line = process.cmdline()
+            if any(str(folder) in argument for argument in line):
+                found.append((process, line))
+    return found
+
+
 def left_over(folder):
     """Processes of a crawl: children of this one, and any with the folder on the command line."""
     found = {process.pid: process for process in psutil.Process().children(recursive=True)}
-    for process in psutil.process_iter(["cmdline"]):
-        if any(str(folder) in argument for argument in process.info["cmdline"] or ()):
-            found[process.pid] = process
+    found |= {process.pid: process for process, _ in marked(folder)}
     return [f"{pid} {process.name()}" for pid, process in found.items() if process.is_running()]
 
 
@@ -461,6 +473,31 @@ def test_a_child_that_hangs_is_stopped(monkeypatch, work, tmp_path):
     assert not crawler._LOCK.locked()
 
 
+@pytest.mark.parametrize("error", [SystemError, psutil.AccessDenied, PermissionError])
+@pytest.mark.parametrize("crashed", [False, True])
+def test_unreadable_processes_do_not_stop_the_cleanup(monkeypatch, work, tmp_path, error, crashed):
+    """The child leaves a process of its own behind, while the command line of every other process cannot be read."""
+    code = (
+        "import os, subprocess, sys, time;"
+        "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(50)', os.environ['TMPDIR']], start_new_session=True);"
+        f"open({str(tmp_path / 'pid')!r}, 'w').write(str(p.pid));" + ("os._exit(3)" if crashed else "time.sleep(50)")
+    )
+    monkeypatch.setattr(crawler, "_CHILD", [sys.executable, "-c", code])
+    monkeypatch.setattr(crawler, "_GRACE_SECONDS", 0)
+    original = psutil.Process.cmdline
+
+    def cmdline(process):
+        if process.pid != int((tmp_path / "pid").read_text()):
+            raise error
+        return original(process)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(psutil.Process, "cmdline", cmdline)
+        with pytest.raises(CrawlError, match="could not be completed" if crashed else "did not end"):
+            asyncio.run(crawler.crawl("http://site.example/", tmp_path, timeout=1))
+    assert not psutil.pid_exists(int((tmp_path / "pid").read_text()))
+
+
 def test_a_child_that_fails(monkeypatch, work, tmp_path):
     monkeypatch.setattr(crawler, "_CHILD", [sys.executable, "-c", "raise SystemExit(3)"])
     with pytest.raises(CrawlError, match="could not be completed"):
@@ -499,7 +536,7 @@ def needs_a_browser():
         else [Path.home() / "Library/Caches/ms-playwright", Path.home() / ".cache/ms-playwright"]
     )
     if not os.environ.get("CI") and not any(any(path.glob("chromium_headless_shell-*")) for path in folders):
-        pytest.skip("needs: playwright install chromium")
+        pytest.skip("needs: uv run --extra web playwright install chromium")
 
 
 def wait_until(condition, seconds=15):
@@ -514,8 +551,7 @@ def browsers(folder):
 
 
 def command_lines(folder):
-    found = [process.info["cmdline"] or [] for process in psutil.process_iter(["cmdline"])]
-    return [line for line in found if any(str(folder) in argument for argument in line)]
+    return [line for _, line in marked(folder)]
 
 
 @pytest.mark.parametrize("render_js", [False, True])
@@ -691,5 +727,5 @@ def test_a_script_that_fills_the_memory(site, run, monkeypatch):
 @pytest.mark.usefixtures("chromium")
 def test_a_missing_browser_is_explained(run, monkeypatch, tmp_path):
     monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", str(tmp_path / "none"))
-    with pytest.raises(CrawlError, match="playwright install chromium"):
+    with pytest.raises(CrawlError, match="uv run --extra web playwright install chromium"):
         run(render_js=True)
