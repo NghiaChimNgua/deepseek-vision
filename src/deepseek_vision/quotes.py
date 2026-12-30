@@ -46,7 +46,7 @@ _OPEN_BRACKET_RE = re.compile(rf"\({_GAP}(?:{_CURRENCY}{_GAP})?$")
 _CLOSE_BRACKET_RE = re.compile(rf"{_GAP}(?:{_CURRENCY}{_GAP})?\)")
 # What a quote may start with before the amount: "| 1,234" or "$ | 1,234".
 _CELLS_BEFORE_RE = re.compile(rf"(?:{_GAP}{_CURRENCY}(?= ?\|))?{_GAP}")
-_OPEN_AMOUNT_END_RE = re.compile(rf"(?P<open>\({_GAP}){_AMOUNT_RE.pattern}$")
+_OPEN_AMOUNT_END_RE = re.compile(rf"(?P<open>\({_GAP})(?:{_CURRENCY}{_GAP})?{_AMOUNT_RE.pattern}$")
 _TRAILING_CURRENCY_RE = re.compile(rf" ?{_CURRENCY}")
 _ENDS_WITH_AMOUNT_RE = re.compile(rf"\d(?: ?{_CURRENCY})?$")
 _ENDS_WITH_CURRENCY_RE = re.compile(rf"{_CURRENCY} ?$")
@@ -310,7 +310,8 @@ def _drops_sign(page: _Normalized, page_text: str, start: int, end: int) -> bool
                 return True
 
     sign = _SIGN_RE.search(head)
-    if sign is None or text[start] == "|":  # "- | 5": a dash for nothing in the cell before
+    # In a cell before the amount only an attached minus is a sign: "-$ | 5", but not "Cash - USD | 5" or "-| 5".
+    if sign is None or (begin > start and (sign["space"] or (text[start] == "|" and len(sign[0]) == 1))):
         return False
     at = window + sign.start("sign")
     before = text[max(0, at - _SIGN_WINDOW) : at]
