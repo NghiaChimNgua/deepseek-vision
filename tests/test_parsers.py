@@ -4090,3 +4090,48 @@ def test_audit_h6_indented_inner_table_keeps_columns_and_matches_compact(tmp_pat
             assert pi_p[0].text == "Order 1 | Express | 5.00", (name, pi_p[0].text)
         if name == "struck_cell":
             assert pi_w == ["Found 1 struck-through text element(s) (<del>/<s>); their text was included."]
+
+
+def test_audit_o10_xlsx_shared_workbook_padding_budget(tmp_path, monkeypatch):
+    """Office review O10: XLSX wide-gap padding budget is shared across all sheets; gaps <= 20 stay full."""
+    from openpyxl import Workbook
+
+    monkeypatch.setattr(parsers, "_MAX_XLSX_PAD", 60)
+
+    wb = Workbook()
+    ws1 = wb.active
+    ws1.title = "First"
+    # Two rows with gap = 30 (cols 1 and 32): uses all 60 empty cells of the workbook budget.
+    ws1.cell(row=1, column=1, value="r1")
+    ws1.cell(row=1, column=32, value="end1")
+    ws1.cell(row=2, column=1, value="r2")
+    ws1.cell(row=2, column=32, value="end2")
+
+    ws2 = wb.create_sheet("Second")
+    # Row 1: wide gap = 30 (cols 1 and 32) exceeds the exhausted workbook budget -> shortened + warning.
+    ws2.cell(row=1, column=1, value="s2_wide")
+    ws2.cell(row=1, column=32, value="far")
+    # Row 2: gap = 20 (cols 1 and 22) is always padded in full and not counted against the budget.
+    ws2.cell(row=2, column=1, value="s2_20")
+    ws2.cell(row=2, column=22, value="near")
+
+    p = tmp_path / "shared_pad_budget.xlsx"
+    wb.save(p)
+
+    parts, warnings = parse(p, "xlsx")
+    assert_valid_parts(parts)
+    assert len(parts) == 2
+
+    first_lines = parts[0].text.splitlines()
+    assert len(first_lines) == 2
+    assert first_lines[0].split(" | ") == ["r1"] + [""] * 30 + ["end1"]
+    assert first_lines[1].split(" | ") == ["r2"] + [""] * 30 + ["end2"]
+
+    second_lines = parts[1].text.splitlines()
+    assert len(second_lines) == 2
+    assert second_lines[0] == "s2_wide |  | far"
+    assert second_lines[1].split(" | ") == ["s2_20"] + [""] * 20 + ["near"]
+
+    assert len(warnings) == 1, warnings
+    assert 'Sheet "Second"' in warnings[0] and "far apart" in warnings[0], warnings
+    assert not any('Sheet "First"' in w for w in warnings), warnings
