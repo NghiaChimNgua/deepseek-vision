@@ -264,3 +264,9 @@ On 30 December 2026, five other small synthetic sources were tried with the live
 The `trade_docs` instructions were then changed to ask for line amounts, and tried on the same day with three synthetic invoices. In the same CSV file, the wrong line amount was now reported as `mismatch`. In a second CSV file, the lines with a discount, free of charge or priced per 100 were left out as asked, and nothing was reported by mistake. In a PDF invoice with 25 lines, all line amounts were listed, and only the two planted wrong ones were reported. All printed totals matched.
 
 Crawling was also tried by hand on public sites on 30 December 2026: reading and quoting a PDF from irs.gov, iana.org at depth 1, finding 119 linked PDFs on one federalreserve.gov page, and rendering one JavaScript page. Private and cloud metadata addresses were refused.
+
+## License
+
+MIT, see [LICENSE](LICENSE).
+
+The optional `web` extra installs Crawl4AI. This product includes software developed by UncleCode (https://x.com/unclecode) as part of the Crawl4AI project (https://github.com/unclecode/crawl4ai).
