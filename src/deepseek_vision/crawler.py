@@ -180,7 +180,8 @@ def _end(child: subprocess.Popen, work: str) -> None:
         child.kill()
     kill(started)
     child.wait()
-    child.stdin.close()
+    with contextlib.suppress(OSError):
+        child.stdin.close()
     # What a child that crashed left behind has no parent any more, but has our folder on its command line.
     orphans = []
     for pid in psutil.pids():

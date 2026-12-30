@@ -516,6 +516,30 @@ def test_a_child_that_fails(monkeypatch, work, tmp_path):
         asyncio.run(crawler.crawl("http://site.example/", tmp_path))
 
 
+def test_a_child_that_exits_before_the_request_is_written(monkeypatch, work, tmp_path):
+    real = subprocess.Popen
+
+    class ExitedEarly(real):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.wait()
+
+    code = (
+        "import os, subprocess, sys;"
+        "p = subprocess.Popen("
+        "[sys.executable, '-c', 'import time; time.sleep(5)', os.environ['TMPDIR']],"
+        " stdin=subprocess.DEVNULL, start_new_session=True);"
+        f"open({str(tmp_path / 'pid')!r}, 'w').write(str(p.pid));"
+        "os._exit(3)"
+    )
+    monkeypatch.setattr(crawler.subprocess, "Popen", ExitedEarly)
+    monkeypatch.setattr(crawler, "_CHILD", [sys.executable, "-c", code])
+    with pytest.raises(CrawlError, match="could not be completed"):
+        asyncio.run(crawler.crawl("http://site.example/", tmp_path))
+    assert not psutil.pid_exists(int((tmp_path / "pid").read_text()))
+    assert not crawler._LOCK.locked()
+
+
 def test_one_crawl_at_a_time(site, work, tmp_path, monkeypatch):
     running, most = 0, 0
     original = crawler._run
