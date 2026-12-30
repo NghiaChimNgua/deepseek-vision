@@ -17,7 +17,8 @@ from pydantic import BaseModel, ConfigDict
 from . import extract, pdf, sources
 from .deepseek import DeepSeekError
 from .documents import Document, part_labels, verify
-from .pdf import DocumentError, extract_pages, resolve_document
+from .pdf import DocumentError, extract_pages, page_ranges, resolve_document
+from .quotes import page_cache
 
 MAX_QUOTE_CHARS = 2000
 MAX_QUOTES_PER_CALL = 200
@@ -78,10 +79,11 @@ async def extract_document(path: str, mode: extract.Mode = "general", pages: str
     against the document locally (quote_status) and arithmetic is recomputed locally (match, mismatch or unverifiable).
     Rely only on items whose quote_status is "verified". For fields, check any item with value_in_quote false:
     the value is not written literally in its quote (reformatted dates or numbers and an added currency sign also
-    trigger this; the warning does not count values that only add a currency). Values are as printed, never
-    converted: finance mode reports a stated unit, such as "in millions", in its own field. Verified means the
-    words are on the page, not that their meaning, or a "not" or "except" just outside the quote, was kept. Field
-    names and descriptions come from the model unchecked. Pages without text are listed in pages_without_text;
+    trigger this; the warning does not count values that only add a currency). Values are as printed, not
+    converted, but workbook cells and slide charts are read as stored, such as 0.075 for a cell that shows 7.5%;
+    number_format in locations tells how they are shown. Finance mode reports a stated unit, such as "in millions",
+    in its own field. Verified means the words are on the page, not that their meaning, or a "not" or "except" just
+    outside the quote, was kept. Field names and descriptions come from the model unchecked. Pages without text are listed in pages_without_text;
     view those with the render tools.
     Reads one document per call: to compare related PDFs, merge them into one PDF first. For formats without pages,
     "page" is the number of a part (see parts), and locations names the cell, paragraph, row or line of each quote.
@@ -103,7 +105,7 @@ async def render_contact_sheet(path: str, pages: str | None = None) -> list[str 
     pages: pages to show, such as "1-3,7". Omit for all pages.
     """
     with _safe_errors():
-        png, shown = await asyncio.to_thread(pdf.render_contact_sheet, await _resolve_pdf(path), pages)
+        png, shown = await pdf.run_in_thread(pdf.render_contact_sheet, await _resolve_pdf(path), pages)
         return [f"Pages shown: {', '.join(map(str, shown))}", Image(data=png, format="png")]
 
 
@@ -113,10 +115,10 @@ async def render_page_zoom(path: str, page: int, dpi: int = 200) -> Image:
 
     path: PDF path (absolute or relative to the document root), URL of a PDF, or its source ID from discover_sources.
     page: page number, starting at 1.
-    dpi: resolution from 72 to 400.
+    dpi: resolution from 72 to 400. A large page gets a lower one: at most about 290 for A3 and 100 for A0.
     """
     with _safe_errors():
-        png = await asyncio.to_thread(pdf.render_page, await _resolve_pdf(path), page, dpi)
+        png = await pdf.run_in_thread(pdf.render_page, await _resolve_pdf(path), page, dpi)
         return Image(data=png, format="png")
 
 
@@ -173,6 +175,7 @@ async def verify_quotes(path: str, quotes: list[Quote]) -> dict[str, Any]:
                 )
         located = None if source.format == "pdf" else document
 
+        @page_cache()
         def check() -> dict[str, Any]:
             return {
                 "document": source.filename,
@@ -216,7 +219,8 @@ async def discover_sources(
     max_depth: how many links (or subfolders) deep to go, 0 to 5. 0 reads only the page or folder itself.
     max_pages: how many web pages, linked documents or files to read, 1 to 100.
     allowed_domains: hosts that may be visited, such as ["example.com"]. Omit for the host of the URL.
-    include: patterns of URLs or relative file paths to follow, such as ["*/reports/*"]. Omit for all.
+    include: patterns to follow, such as ["*/reports/*"], matched against the whole URL or the path relative to the
+        folder; "*" also matches "/". Omit for all.
     exclude: patterns to leave out.
     download_documents: also fetch the documents that the pages link to.
     render_js: run the pages' JavaScript in a browser. Slower; only for pages that have no text without it.
@@ -281,21 +285,14 @@ async def read_source(path: str, pages: str | None = None) -> dict[str, Any]:
         if source.format != "pdf":
             result["parts"] = {str(page): document.parts[page].label for page in shown}
         if rest:
-            result["next_pages"] = _page_ranges(rest)
+            result["next_pages"] = page_ranges(rest)
         return result
-
-
-def _page_ranges(pages: list[int]) -> str:
-    """The page numbers as the pages argument takes them, such as "1-3,7"."""
-    known = set(pages)
-    starts = [page for page in pages if page - 1 not in known]
-    ends = [page for page in pages if page + 1 not in known]
-    return ",".join(str(start) if start == end else f"{start}-{end}" for start, end in zip(starts, ends, strict=True))
 
 
 def main() -> None:
     # A normal exit would wait for the thread that reads standard input.
-    signal.signal(signal.SIGTERM, lambda *_: (sources.remove_store(), os._exit(143)))
+    for number in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(number, lambda received, _: (sources.remove_store(), os._exit(128 + received)))
     mcp.run()
 
 

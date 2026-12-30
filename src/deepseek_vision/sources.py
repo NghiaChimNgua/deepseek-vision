@@ -9,6 +9,7 @@ import secrets
 import shutil
 import tempfile
 import threading
+import unicodedata
 from collections import Counter
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -19,7 +20,7 @@ from typing import Any, NamedTuple
 from urllib.parse import unquote, urlsplit
 
 from .documents import Document, pdf_document, read_document, short_name
-from .pdf import ROOT_ENV_VAR, DocumentError, extract_pages, resolve_document, resolve_path
+from .pdf import ROOT_ENV_VAR, DocumentError, extract_pages, resolve_document, resolve_path, run_in_thread
 
 SCHEMA_VERSION = 1
 MAX_DEPTH = 5
@@ -51,6 +52,7 @@ _MIME_TYPES = {
 FORMATS = tuple(dict.fromkeys(_SUFFIXES.values()))
 _SUPPORTED = "Supported formats: " + ", ".join(FORMATS) + "."
 _ZIP_MAIN_PARTS = {b"word/document.xml": "docx", b"xl/workbook.xml": "xlsx", b"ppt/presentation.xml": "pptx"}
+_NUMBERED_MAIN_PART = re.compile(rb"word/document\d+\.xml")  # as Word for the web writes it
 # PDFium accepts these four bytes at any offset up to 1,024.
 _PDF_MARK_WINDOW = 1024 + 4
 _LEGACY = {".doc", ".xls", ".ppt"}
@@ -101,7 +103,7 @@ async def open_document(
     path: str,
     pages: str | None = None,
     resolve_pdf: Callable[[str], Path] = resolve_document,
-    extract_pdf: Callable[..., tuple[int, dict[int, str]]] = extract_pages,
+    extract_pdf: Callable[..., tuple[int, dict[int, str], list[str]]] = extract_pages,
 ) -> tuple[Source, Document]:
     """Resolve a path, source ID or URL, and read it."""
     file, source = await resolve(path, resolve_pdf)
@@ -121,7 +123,7 @@ async def open_document(
             raise DocumentError("The document changed while it was being read. Try again.")
         return document
 
-    document = await asyncio.to_thread(read)
+    document = await run_in_thread(read)
     warnings = [*(source.warnings or []), *document.warnings]
     if source.type == "web_page" and not any(part.text for part in document.parts.values()):
         warnings.append(
@@ -265,6 +267,16 @@ def _relative(file: Path) -> str:
         return file.name
 
 
+def _matches(name: str, patterns: list[str]) -> bool:
+    """Whether a relative path fits a pattern. "*/reports/*" also finds a folder at the top."""
+    name = unicodedata.normalize("NFC", name)  # macOS may store accents apart from their letters
+    normalized = [unicodedata.normalize("NFC", pattern) for pattern in patterns]
+    return any(
+        fnmatch(name, pattern) or (pattern.startswith(("*/", "**/")) and fnmatch(f"/{name}", pattern))
+        for pattern in normalized
+    )
+
+
 def _discover_local(
     path: str,
     max_depth: int,
@@ -309,9 +321,9 @@ def _discover_local(
                         closed += 1
                 continue
             name = _relative(entry)
-            if include and not any(fnmatch(name, pattern) for pattern in include):
+            if include and not _matches(name, include):
                 continue
-            if exclude and any(fnmatch(name, pattern) for pattern in exclude):
+            if exclude and _matches(name, exclude):
                 continue
             try:
                 file = resolve_path(str(entry))
@@ -527,6 +539,7 @@ def _detect(file: Path, name: str, mime_type: str | None = None) -> str:
         found = "pdf"
     elif head.startswith(b"PK\x03\x04"):
         # The list of members is at the end, after any Office file that is embedded in this one.
+        tail = _NUMBERED_MAIN_PART.sub(b"word/document.xml", tail)
         last = max(_ZIP_MAIN_PARTS, key=tail.rfind)
         found = _ZIP_MAIN_PARTS[last] if last in tail else None
     expected = named or declared

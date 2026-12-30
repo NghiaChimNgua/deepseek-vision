@@ -247,7 +247,7 @@ def test_valid_number_boundary_matches(quote: str, page_text: str, expected_slic
 
 def test_verify_quote_against_extracted_fixture_pdfs(tmp_path: Path) -> None:
     fin = make_finance_pdf(tmp_path / "fin.pdf")
-    _, fin_pages = extract_pages(fin)
+    _, fin_pages, _ = extract_pages(fin)
     res_fin = verify_quote("Total Due: $23,480.00", fin_pages, page=2)
     assert res_fin["status"] == "verified"
     m = res_fin["matches"][0]
@@ -260,7 +260,7 @@ def test_verify_quote_against_extracted_fixture_pdfs(tmp_path: Path) -> None:
 
     # Contract fixture
     con = make_contract_pdf(tmp_path / "con.pdf")
-    _, con_pages = extract_pages(con)
+    _, con_pages, _ = extract_pages(con)
     assert verify_quote("within 30 days of the invoice date (Net 30)", con_pages, page=1)["status"] == "verified"
     assert verify_quote("payable on Net 45 terms", con_pages, page=2)["status"] == "verified"
 
@@ -562,3 +562,84 @@ def test_long_quotes_are_fast(page: str, quote: str, status: str) -> None:
     started = time.process_time()
     assert verify_quote(quote, {1: page}, 1)["status"] == status
     assert time.process_time() - started < 10  # some of these once took minutes
+
+
+LOSSES = ["(1,234 | )", "(1,234 |  | )", "( | 1,234 | )", "$( | 1,234 | )", "( | $ | 1,234 | )", "(1,234 | USD | )"]
+
+
+@pytest.mark.parametrize("loss", LOSSES)
+def test_accounting_brackets_may_stand_in_other_cells(loss: str) -> None:
+    page = f"Revenue | $ | 5,000\nNet loss | $ | {loss}"
+    assert verify_quote("1,234", {1: page}, 1)["status"] == "not_found"
+    assert verify_quote("1,234 | )", {1: page}, 1)["status"] == "not_found"
+    assert verify_quote(loss, {1: page}, 1)["status"] == "verified"
+    assert verify_quote(f"Net loss | $ | {loss}", {1: page}, 1)["status"] == "verified"
+    assert verify_quote("5,000", {1: page}, 1)["status"] == "verified"
+
+
+@pytest.mark.parametrize(
+    ("loss", "quotes"),
+    [
+        ("( | $ | 1,234 | )", ["$ | 1,234 | )", "$ | 1,234", "| $ | 1,234 | )", "| 1,234 | )", "| 1,234", "( | $ | 1,234"]),
+        ("($ | 1,234 | )", ["($ | 1,234", "$ | 1,234 | )", "$ | 1,234", "| 1,234 | )", "| 1,234"]),
+        ("(USD | 1,234 | )", ["USD | 1,234 | )", "USD | 1,234", "(USD | 1,234"]),
+        ("( | 1,234 | )", ["| 1,234 | )", "| 1,234"]),
+        ("-$ | 1,234", ["$ | 1,234", "| 1,234"]),
+        ("-USD | 1,234", ["USD | 1,234", "| 1,234"]),
+    ],
+)
+def test_a_quote_that_cuts_a_sign_or_bracket_off_an_amount_is_not_found(loss: str, quotes: list[str]) -> None:
+    page = f"Net loss | {loss}"
+    assert [quote for quote in quotes if verify_quote(quote, {1: page}, 1)["status"] != "not_found"] == []
+    assert verify_quote(loss, {1: page}, 1)["status"] == "verified"
+
+
+@pytest.mark.parametrize(
+    ("page", "quote"),
+    [
+        ("Cash | - | 1,234", "| 1,234"),
+        ("Cash | - | $ | 1,234", "$ | 1,234"),
+        ("Cash|-|1,234", "|1,234"),
+        ("Cash|-|$|1,234", "|$|1,234"),
+        ("Cash ($) | 1,234", "| 1,234"),
+        ("Cash - USD | 1,234", "USD | 1,234"),
+        ("Cash - $ | 1,234", "$ | 1,234"),
+        ("- USD | 1,234", "USD | 1,234"),
+        ("Cash | $ | 1,234", "$ | 1,234"),
+        ("Cash | - | 1,234", "1,234"),  # a dash for "nothing"
+        ("Cash | - | 1,234 | )", "1,234"),
+        ("(a) | 1,234 | (b)", "1,234"),
+        ("Note (3) | 1,234 | 5,000", "1,234"),
+    ],
+)
+def test_other_cells_do_not_change_an_amount(page: str, quote: str) -> None:
+    assert verify_quote(quote, {1: page}, 1)["status"] == "verified"
+
+
+@pytest.mark.parametrize(
+    ("page", "quote"),
+    [
+        ("5,," * 66_000, "5"),
+        ("5.." * 66_000, "5"),
+        ("Total 5\na" + "\u0301\u0316" * 99_500, "Total 5"),
+        ("5 " + "| " * 99_000, "|"),
+    ],
+)
+def test_hostile_text_does_not_take_quadratic_time(page: str, quote: str) -> None:
+    started = time.process_time()
+    verify_quote(quote, {1: page}, 1)
+    assert time.process_time() - started < 2  # these took 8 seconds to minutes
+
+
+def test_accents_are_still_folded() -> None:
+    assert verify_quote("H\u1ee3p \u0111\u1ed3ng", {1: "Ho\u031b\u0323p \u0111o\u0302\u0300ng"}, 1)["status"] == "verified"
+
+
+def test_every_page_stays_known_until_the_end_of_the_call() -> None:
+    pages = {number: f"heading {number}" for number in range(1, 3001)}
+    quotes._normalize_page.cache_clear()
+    with quotes.page_cache():
+        for _ in range(2):
+            assert verify_quote("absent", pages)["status"] == "not_found"
+        assert quotes._normalize_page.cache_info().misses == 3000
+    assert quotes._normalize_page.cache_info().currsize == 0

@@ -1,5 +1,7 @@
 """PDFium runs in a child process with a time and a memory limit, because a tiny PDF can exhaust both."""
 
+import asyncio
+import json
 import os
 import subprocess
 import sys
@@ -10,7 +12,7 @@ from fixtures import make_finance_pdf, make_hostile_pdf, make_trade_pdf
 from mcp import Client, StdioServerParameters
 from reportlab.pdfgen import canvas
 
-from deepseek_vision import pdf
+from deepseek_vision import pdf, server
 from deepseek_vision.pdf import DocumentError, extract_pages, render_contact_sheet, render_page
 
 MB = 2**20
@@ -180,14 +182,14 @@ async def test_the_real_server_survives_hostile_files(tmp_path):
 
 def test_text_over_the_limit_is_refused_and_never_cut(tmp_path, monkeypatch, children):
     path = make_trade_pdf(tmp_path / "trade.pdf")
-    _, texts = extract_pages(path)
+    _, texts, _ = extract_pages(path)
     size = sum(map(len, texts.values()))
     monkeypatch.setattr(pdf, "MAX_TEXT_CHARS", size)
-    assert extract_pages(path) == (3, texts)  # exactly at the limit
+    assert extract_pages(path) == (3, texts, [])  # exactly at the limit
     monkeypatch.setattr(pdf, "MAX_TEXT_CHARS", size - 1)
     with pytest.raises(DocumentError, match=f"more than {size - 1:,} characters.*fewer pages.*split the PDF"):
         extract_pages(path)
-    assert extract_pages(path, "1-2") == (3, {1: texts[1], 2: texts[2]})  # only the selected pages count
+    assert extract_pages(path, "1-2") == (3, {1: texts[1], 2: texts[2]}, [])  # only the selected pages count
     assert_usable(tmp_path, monkeypatch, children)
 
 
@@ -242,14 +244,14 @@ def make_long_page_pdf(path, chars):
 
 
 def test_a_page_over_the_limit_is_refused_and_never_cut(tmp_path, monkeypatch, children):
-    total, texts = extract_pages(make_long_page_pdf(tmp_path / "at_limit.pdf", 200_000))
+    total, texts, _ = extract_pages(make_long_page_pdf(tmp_path / "at_limit.pdf", 200_000))
     assert (total, len(texts[2])) == (2, 200_000)
     over = make_long_page_pdf(tmp_path / "over.pdf", 200_001)
     for pages in (None, "2"):
         with pytest.raises(DocumentError, match=r"^Page 2 holds more than 200,000 characters.*pages.*remove") as error:
             extract_pages(over, pages)
         assert "SECRET" not in str(error.value)
-    assert extract_pages(over, "1") == (2, {1: texts[1]})  # a page that is not selected does not count
+    assert extract_pages(over, "1") == (2, {1: texts[1]}, [])  # a page that is not selected does not count
     assert_usable(tmp_path, monkeypatch, children)
 
 
@@ -282,3 +284,52 @@ async def test_the_real_server_refuses_a_page_with_too_much_text(tmp_path):
         assert "The selected pages hold" in await error("extract_document", path="at_limit.pdf", pages="2")
         result = await client.call_tool("verify_quotes", {"path": "at_limit.pdf", "quotes": quotes})
     assert result.structured_content["results"][0]["status"] == "verified"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("tool", ["render_page_zoom", "render_contact_sheet", "read_source"])
+async def test_a_cancelled_call_ends_its_child_and_leaves_the_queue(tmp_path, monkeypatch, children, tool):
+    monkeypatch.setenv("DEEPSEEK_VISION_ROOT", str(tmp_path))
+    make_finance_pdf(tmp_path / "a.pdf")
+    replace_child(monkeypatch, "import time; time.sleep(600)")
+    monkeypatch.setattr(pdf, "MAX_SECONDS", 3)
+    arguments = {"path": "a.pdf"} | ({"page": 1} if tool == "render_page_zoom" else {})
+    calls = [asyncio.create_task(server.mcp.call_tool(tool, arguments)) for _ in range(2)]
+    while not children:
+        await asyncio.sleep(0.01)
+    started = time.monotonic()
+    for call in calls:
+        call.cancel()
+    await asyncio.gather(*calls, return_exceptions=True)
+    while pdf._PDFIUM_LOCK.locked() or children[0].returncode is None:
+        assert time.monotonic() - started < 2
+        await asyncio.sleep(0.01)
+    await asyncio.sleep(0.3)
+    assert len(children) == 1  # the waiting calls never started one
+    assert_usable(tmp_path, monkeypatch, children)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="uses a hostile file that only the parent can stop in time")
+def test_the_server_ends_soon_when_its_input_ends_during_a_render(tmp_path):
+    make_hostile_pdf(tmp_path / "hang.pdf", "hang")
+    environment = os.environ | {"DEEPSEEK_VISION_ROOT": str(tmp_path)}
+    command = [sys.executable, "-m", "deepseek_vision.server"]
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=environment) as process:
+
+        def send(method, **message):
+            process.stdin.write(json.dumps({"jsonrpc": "2.0", "method": method} | message).encode() + b"\n")
+            process.stdin.flush()
+
+        client = {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}
+        send("initialize", id=1, params=client)
+        process.stdout.readline()
+        send("notifications/initialized")
+        send("tools/call", id=2, params={"name": "render_page_zoom", "arguments": {"path": "hang.pdf", "page": 1}})
+        time.sleep(1)
+        started = time.monotonic()
+        process.stdin.close()
+        try:
+            assert process.wait(15) == 0
+        finally:
+            process.kill()
+    assert time.monotonic() - started < 5

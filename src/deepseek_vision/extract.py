@@ -4,7 +4,9 @@ import asyncio
 import re
 import unicodedata
 from bisect import bisect_left
+from collections.abc import Iterable
 from decimal import Context, Decimal, localcontext
+from functools import lru_cache
 from itertools import islice
 from math import prod
 from typing import Any, Literal, NamedTuple
@@ -15,7 +17,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from .deepseek import DeepSeekError, complete_json
 from .documents import Document, locate, part_labels, verify
 from .pdf import DocumentError, extract_pages, resolve_document
-from .quotes import CURRENCY_CODES, verify_quote
+from .quotes import CURRENCY_CODES, page_cache, verify_quote
 from .sources import open_document
 
 Mode = Literal["finance", "contract", "trade_docs", "general"]
@@ -200,6 +202,7 @@ def _normalize(content: Any) -> tuple[dict[str, list], list[str]]:
     return items, warnings
 
 
+@page_cache()
 def _check(items: dict[str, list], texts: dict[int, str], result: dict[str, Any], located: Document | None) -> set[int]:
     """Fill in ``result`` and return the pages that it cites."""
     statuses: list[str] = []
@@ -252,9 +255,13 @@ def _check(items: dict[str, list], texts: dict[int, str], result: dict[str, Any]
             # "$2" names the "$2", not the "2", in "Qty 2 | $2".
             same = {place: number for place, number in candidates.items() if number.currency == claimed.currency}
             places |= same or candidates
-        if _mixed(list(places.values())):
+        if located:
+            claims = _PRINTED_CURRENCY.findall(_tidy([evidence.value]))
+            places = {place: _as_shown(number, claims, located, *place) for place, number in places.items()}
+        if None in places.values() or _mixed(list(places.values())):
             return output, None, set()
-        return output, max(places.values(), key=lambda number: number.currency or ""), set(places)
+        best = max(places.values(), key=lambda number: number.currency or "")
+        return output, best._replace(places=max(number.places for number in places.values())), set(places)
 
     not_in_quote = 0
     for field in items["fields"]:
@@ -281,8 +288,11 @@ def _check(items: dict[str, list], texts: dict[int, str], result: dict[str, Any]
         values = [number for _, number, _ in cited if number]
         if stated_number is None or len(values) < len(cited):
             continue
+        claims = _PRINTED_CURRENCY.findall(_tidy([evidence.value for evidence in (*item.operands, item.result)]))
         if item.operation != "product" and (
-            _mixed([*values, stated_number]) or not _distinct([places for _, _, places in cited])
+            _mixed([*values, stated_number])
+            or len(_currencies(claims)) > 1  # "CAD 10" and "USD 20" both fit cells that show "$"
+            or not _distinct([places for _, _, places in cited])
         ):
             continue
         operation = item.operation
@@ -350,6 +360,7 @@ _DASHES = str.maketrans("‐‑‒−﹣－–―", "------——")
 
 _CODES = "(?:" + "|".join(CURRENCY_CODES) + ")"
 _SIGNS = "$£¥฿\u20a0-\u20cf"
+_MARK = rf"(?:[A-Z]{{0,3}}[{_SIGNS}]|{_CODES})"
 _BEFORE = re.compile(
     rf"(?P<sign>[-+] ?)?(?P<currency>(?:[A-Z]{{0,3}}[{_SIGNS}]|\b{_CODES}) ?)?(?P<open>\( ?)?"
     rf"(?P<currency2>(?:[A-Z]{{0,3}}[{_SIGNS}]|\b{_CODES}) ?)?(?P<sign2>[-+] ?)?\Z"
@@ -365,10 +376,11 @@ _AFTER = re.compile(
 # What may stand before a number: nothing, a column mark, or a space after a word or ordinary punctuation.
 _HARMLESS_BEFORE = re.compile(rf"(?:^|[:|=\"“]|\.\.|…|(?:[^\W_]|[:|=.…,;)\]%\"'”’&×*@+/•<>#†‡{_SIGNS}])\s|^\s)\Z")
 _SIGN_BEFORE = re.compile(
-    r"(?:^|\W)(?:cr|dr|db|minus|negative|âm)\.?\s\Z"  # "CR 5"
-    r"|(?:^|[\s(:|])[-—] ?[^\s\d]{1,4}\s\Z"  # "-Rs. 5": an unknown currency after a minus
-    r"|\d[.,'’]\n\Z",  # a number wrapped at its separator
-    re.IGNORECASE,
+    r"(?i:(?:^|\W)(?:cr|dr|db|minus|negative|âm)\.?\s\Z)"  # "CR 5"
+    r"|(?:^|[\s(:|])[-—] ?[^\s\d|]{1,4}\s\Z"  # "-Rs. 5": an unknown currency after a minus ("- | 5": an empty cell)
+    rf"|\((?: ?{_MARK})?(?: ?[|\n](?: ?{_MARK})?)+ ?\Z"  # an accounting bracket in a cell before: "($ | 5 | )"
+    rf"|(?:^|[|\n]) ?[-—](?:{_MARK}| [A-Z]{{0,3}}[{_SIGNS}])(?: ?[|\n])+ ?\Z"  # "-$ | 5" ("- USD | 5": a list)
+    r"|\d[.,'’]\n\Z"  # a number wrapped at its separator
 )
 # What may stand after it: nothing, punctuation, a common unit, or a space or line break before harmless text.
 _HARMLESS_AFTER = re.compile(
@@ -391,15 +403,30 @@ _CHANGES_VALUE = re.compile(
 )
 _CURRENCY_NAMES = {
     "$": "USD", "US$": "USD", "€": "EUR", "£": "GBP", "¥": "JPY", "₫": "VND", "đ": "VND", "đồng": "VND", "VNĐ": "VND",
-    "₹": "INR", "₩": "KRW", "฿": "THB", "₱": "PHP", "₪": "ILS", "RMB": "CNY",
+    "₹": "INR", "₩": "KRW", "฿": "THB", "₱": "PHP", "₪": "ILS", "RMB": "CNY", "₽": "RUB", "₴": "UAH", "₺": "TRY",
+    "₸": "KZT", "₦": "NGN", "₡": "CRC", "₲": "PYG", "₾": "GEL", "₼": "AZN", "₵": "GHS", "₭": "LAK", "₮": "MNT",
+    "CA$": "CAD", "C$": "CAD", "A$": "AUD", "AU$": "AUD", "NZ$": "NZD", "HK$": "HKD", "S$": "SGD", "NT$": "TWD",
+    "R$": "BRL", "MX$": "MXN", "CN¥": "CNY", "JP¥": "JPY",
 }  # fmt: skip
-_SHARED_SIGNS = {"$": re.compile(r"..D|MXN|[A-Z]+\$"), "¥": re.compile("JPY|CNY|RMB")}
+_SHARED_SIGNS = {
+    "$": re.compile(
+        r"[A-Z]+\$|(?:AU|BB|BM|BN|BS|BZ|CA|FJ|GY|HK|JM|KY|LR|NA|NZ|SB|SG|SR|TT|TW|US|XC)D|ARS|CLP|COP|CUP|DOP|MXN|UYU"
+    ),
+    "¥": re.compile("[A-Z]+¥|JPY|CNY|RMB"),
+}
 
-# Wider than what _read accepts: a currency anywhere in a quote may contradict the one that the model added.
+# The signs and codes that _read accepts, anywhere in a text.
+_PRINTED_CURRENCY = re.compile(rf"[A-Z]{{0,3}}[{_SIGNS}]|(?<![^\W\d_])(?:{_CODES}|đ|đồng)(?![^\W\d_])")
+# With words: a currency anywhere in a quote may contradict the one that the model added.
 _ANY_CURRENCY = re.compile(
-    rf"[A-Z]{{0,3}}[{_SIGNS}]|(?<![^\W\d_])(?:{_CODES}|đ|(?i:đồng|dong|euros?|dollars?|pounds?|sterling|yen|yuan|won"
-    r"|rupees?|pesos?|francs?|baht|ringgit|rm|rs|kr|zł|kč))(?![^\W\d_])"
+    rf"{_PRINTED_CURRENCY.pattern}|(?<![^\W\d_])(?i:đồng|dong|euros?|dollars?|pounds?|sterling|yen|yuan|won"
+    r"|rupees?|pesos?|francs?|baht|ringgit|rm|rs|kr|zł|kč)(?![^\W\d_])"
 )
+
+# In a number format: "text", \\x, _x and *x (a gap), [$€-407] (a currency and a language), and [Red], [>100] or [h].
+_FORMAT_TEXT = re.compile(r'"([^"]*)"|\\(.)|[_*].|\[\$([^\]-]*)[^\]]*\]|\[[^\]]*\]')
+# Each comma at the end hides three digits; before an exponent ("0.00E+00") the decimals depend on the value.
+_FORMAT_DECIMALS = re.compile(r"\.([0#?]+)(,*)(?![0#?,Ee])")
 
 
 def parse_number(text: str) -> Number | None:
@@ -468,10 +495,7 @@ def _read(text: str, run: re.Match) -> Number | None:
     printed = {
         match[group].strip() for match in (before, after) for group in ("currency", "currency2") if match[group]
     }
-    for sign, codes in _SHARED_SIGNS.items():
-        if any(codes.fullmatch(name) for name in printed):
-            printed.discard(sign)  # "$5 AUD"
-    currencies = {_CURRENCY_NAMES.get(name, name) for name in printed}
+    currencies = _currencies(printed)
     if len(currencies) > 1:
         return None
 
@@ -479,6 +503,15 @@ def _read(text: str, run: re.Match) -> Number | None:
     if percent:
         value, places = value.scaleb(-2), places + 2
     return Number(-value if signs == ["-"] or bracketed else value, places, percent, next(iter(currencies), None))
+
+
+def _currencies(printed: Iterable[str]) -> set[str]:
+    """The different currencies that these signs and codes name."""
+    names = set(printed)
+    for sign, codes in _SHARED_SIGNS.items():
+        if any(codes.fullmatch(name) for name in names):
+            names.discard(sign)  # "$5 AUD"
+    return {_CURRENCY_NAMES.get(name, name) for name in names}
 
 
 def _tidy(lines: list[str]) -> str:
@@ -490,22 +523,53 @@ def _tidy(lines: list[str]) -> str:
 def _recompute(operation: str, values: list[Number], stated: Number) -> tuple[str, bool, bool]:
     """The result, whether it matches, and whether rounding of the printed values could explain a mismatch."""
     numbers = [number.value for number in values]
+
+    def spread(errors: list[Decimal]) -> Decimal:
+        """How far the result can be off if each value is off by its error."""
+        if operation != "product":
+            return sum(errors, Decimal(0))
+        largest = prod((abs(n) + error for n, error in zip(numbers, errors, strict=True)), start=Decimal(1))
+        return largest - abs(computed)
+
     with localcontext(Context(prec=1000)):
         halves = [_half_unit(number) for number in values]
         if operation == "product":
             computed = prod(numbers, start=Decimal(1))
             # Whole factors are usually exact counts.
             halves = [half if number.places else Decimal(0) for half, number in zip(halves, values, strict=True)]
-            largest = prod((abs(n) + half for n, half in zip(numbers, halves, strict=True)), start=Decimal(1))
-            slack = largest - abs(computed)
         else:
             rest = sum(numbers[1:], Decimal(0))
             computed = numbers[0] + (rest if operation == "sum" else -rest)
-            slack = sum(halves, Decimal(0))
+        slack = spread(halves)
+        # Excel stores 15 digits, so a computed value such as 1/3 is already rounded there.
+        stored = [Decimal(5).scaleb(n.value.adjusted() - 15) if n.places else Decimal(0) for n in values]
         # Half a unit in the last printed place, i.e. ordinary rounding.
-        tolerance = _half_unit(stated)
+        tolerance = _half_unit(stated) + spread(stored)
         difference = abs(computed - stated.value)
         return f"{computed:f}", difference <= tolerance, difference <= tolerance + slack
+
+
+def _as_shown(number: Number, claims: list[str], document: Document, page: int, start: int) -> Number | None:
+    """The number with the decimals and the currency that its cell shows, or None if the claim names another one."""
+    for place in locate(document, {"page": page, "start": start, "end": start + 1}):
+        places, shown = _read_format(place.get("number_format", ""))
+        number = number._replace(places=max(number.places, places))
+        if shown and number.currency is None:
+            if len(_currencies([*claims, *shown])) > 1:  # "CAD" fits a cell that shows "$", but "EUR" does not
+                return None
+            number = number._replace(currency=_currencies(shown).pop())
+    return number
+
+
+@lru_cache(maxsize=256)  # a short quote can fit very many cells
+def _read_format(code: str) -> tuple[int, list[str]]:
+    """The decimals, two more for each %, and how the part of a number format for positive numbers marks its currency."""
+    digits = _FORMAT_TEXT.sub("", code).partition(";")[0]
+    decimals = _FORMAT_DECIMALS.search(digits)
+    places = len(decimals[1]) - 3 * len(decimals[2]) if decimals else 0
+    printed = _FORMAT_TEXT.sub(lambda text: text[1] or text[2] or text[3] or " ", code).partition(";")[0]
+    marks = _PRINTED_CURRENCY.findall(printed)
+    return places + 2 * digits.count("%"), marks if len(_currencies(marks)) == 1 else []
 
 
 def _half_unit(number: Number) -> Decimal:

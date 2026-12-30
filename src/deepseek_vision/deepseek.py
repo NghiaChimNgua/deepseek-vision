@@ -49,10 +49,13 @@ async def complete_json(system: str, user: str, transport: httpx2.AsyncBaseTrans
         "stream": False,
     }
     try:
-        async with (
-            asyncio.timeout(TIMEOUT_SECONDS),
-            httpx2.AsyncClient(transport=transport, timeout=TIMEOUT_SECONDS) as client,
-        ):
+        client = httpx2.AsyncClient(transport=transport, timeout=TIMEOUT_SECONDS)
+    except Exception:  # of many types, and only the environment can cause them
+        raise DeepSeekError(
+            "The proxy or certificate settings in the MCP server's environment cannot be used."
+        ) from None
+    try:
+        async with asyncio.timeout(TIMEOUT_SECONDS), client:
             response = await client.post(API_URL, json=body, headers={"Authorization": f"Bearer {key}"})
     except (TimeoutError, httpx2.TimeoutException):
         raise DeepSeekError("The DeepSeek request timed out. It may still have been billed.") from None
@@ -89,7 +92,10 @@ def _parse(body: bytes, requested_model: str) -> Completion:
         raise DeepSeekError("DeepSeek returned an unexpected response.") from None
 
     if finish_reason == "length":
-        raise DeepSeekError("DeepSeek's answer was cut off at the output limit. Request a smaller page range.")
+        raise DeepSeekError(
+            "DeepSeek's answer was cut off at the output limit. "
+            "Request fewer pages per call; if it was a single page, split the document."
+        )
     if finish_reason != "stop":
         raise DeepSeekError("DeepSeek did not finish its answer.")
     if not isinstance(content, str) or not content.strip():

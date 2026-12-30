@@ -422,6 +422,52 @@ def make_hostile_pdf(path: Path, kind: str) -> Path:
     page = b"<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 792]/Contents 4 0 R/Resources<<%s>>>>" % resources
     objects = [b"<</Type/Catalog/Pages 2 0 R>>", b"<</Type/Pages/Kids[3 0 R]/Count 1>>", page, stream(b"", content), *forms]
 
+    return _write_objects(path, objects)
+
+
+def make_annotated_pdf(path: Path, *pages: list[tuple[str, str]]) -> Path:
+    """One page of text for each list of (entries of the annotation, text that it shows).
+
+    A check box or radio button shows its text only in the state "Yes".
+    """
+    objects = ["", "", "<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>"]
+
+    def add(body: str) -> int:
+        objects.append(body)
+        return len(objects)
+
+    def stream(entries: str, data: str) -> str:
+        return f"<<{entries}/Length {len(data)}>>stream\n{data}\nendstream"
+
+    page_numbers, fields = [], []
+    for number, annotations in enumerate(pages, 1):
+        numbers = []
+        for index, (entries, shown) in enumerate(annotations):
+            top = 650 - 30 * (index % 20)
+            text = f"/Tx BMC q BT /F1 12 Tf 2 5 Td ({shown}) Tj ET Q EMC" if shown else ""
+            form = "/Type/XObject/Subtype/Form/BBox[0 0 200 20]/Resources<</Font<</F1 3 0 R>>>>"
+            normal = f"{add(stream(form, text))} 0 R"
+            normal = f"<</Yes {normal}>>" if "/Btn" in entries else normal
+            flags = "" if "/F " in entries else "/F 4"
+            numbers.append(add(f"<</Type/Annot/Rect[200 {top - 20} 400 {top}]{flags}/AP<</N {normal}>>{entries}>>"))
+            fields += numbers[-1:] if "/Widget" in entries else []
+        content = add(stream("", f"BT /F1 12 Tf 72 700 Td (Page {number} declared value:) Tj ET"))
+        listed = " ".join(f"{number} 0 R" for number in numbers)
+        page_numbers.append(
+            add(
+                f"<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 792]/Contents {content} 0 R"
+                f"/Resources<</Font<</F1 3 0 R>>>>/Annots[{listed}]>>"
+            )
+        )
+    listed = " ".join(f"{number} 0 R" for number in fields)
+    form = f"/AcroForm<</Fields[{listed}]/DA(/F1 0 Tf 0 g)/DR<</Font<</F1 3 0 R>>>>>>" if fields else ""
+    objects[0] = f"<</Type/Catalog/Pages 2 0 R{form}>>"
+    kids = " ".join(f"{number} 0 R" for number in page_numbers)
+    objects[1] = f"<</Type/Pages/Kids[{kids}]/Count {len(pages)}>>"
+    return _write_objects(path, [body.encode() for body in objects])
+
+
+def _write_objects(path: Path, objects: list[bytes]) -> Path:
     out, offsets = bytearray(b"%PDF-1.7\n"), []
     for number, body in enumerate(objects, 1):
         offsets.append(len(out))

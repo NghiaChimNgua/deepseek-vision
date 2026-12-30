@@ -5,6 +5,7 @@ PDFium runs only in a child process, which is this module started as a program.
 
 from __future__ import annotations
 
+import contextlib
 import io
 import json
 import math
@@ -14,11 +15,13 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
 import pypdfium2 as pdfium
+import pypdfium2.raw as pdfium_c
 from PIL import Image, ImageDraw, ImageFont
 
 try:
@@ -51,6 +54,7 @@ _GRACE_SECONDS = 5
 _REOPEN_PAGES = 20
 _TIME_EXIT, _MEMORY_EXIT = 71, 72
 _FAILED = "The PDF could not be processed."
+_STOPPED = "The call was cancelled."
 # -P keeps the working directory, which may hold downloaded files, off the child's import path.
 _CHILD = [sys.executable, "-P", "-m", "deepseek_vision.pdf"]
 
@@ -67,8 +71,19 @@ _PAGE_RANGE_RE = re.compile(r"([0-9]{1,9})\s*-\s*([0-9]{1,9})")
 # PDFium replaces a line-end hyphen and its line break with U+FFFE (U+0002 in some versions).
 _PDFIUM_HYPHEN_RE = re.compile(r"\ufffe|(?<=[^\W\d_])\x02(?=[^\W\d_])")
 
+# Annotations whose meaning the text of a page cannot show.
+_MARKS = {
+    pdfium_c.FPDF_ANNOT_TEXT, pdfium_c.FPDF_ANNOT_LINE, pdfium_c.FPDF_ANNOT_SQUARE, pdfium_c.FPDF_ANNOT_CIRCLE,
+    pdfium_c.FPDF_ANNOT_POLYGON, pdfium_c.FPDF_ANNOT_POLYLINE, pdfium_c.FPDF_ANNOT_STRIKEOUT, pdfium_c.FPDF_ANNOT_STAMP,
+    pdfium_c.FPDF_ANNOT_CARET, pdfium_c.FPDF_ANNOT_INK,
+}  # fmt: skip
+_HIDDEN = pdfium_c.FPDF_ANNOT_FLAG_HIDDEN | pdfium_c.FPDF_ANNOT_FLAG_NOVIEW
+
 # One child at a time, so that parallel calls cannot use several times the memory limit.
 _PDFIUM_LOCK = threading.Lock()
+# Set when the call that this thread works for is cancelled.
+_CANCELLED: ContextVar[threading.Event | None] = ContextVar("cancelled", default=None)
+_POLL_SECONDS = 0.1
 
 
 class DocumentError(Exception):
@@ -111,8 +126,9 @@ def resolve_path(path: str) -> Path:
     candidate = raw if raw.is_absolute() else (root_resolved / raw)
 
     try:
-        resolved = candidate.resolve(strict=False)
-    except (OSError, ValueError) as exc:
+        # As text first: following "<outside>/x/.." would tell whether x is a link.
+        resolved = Path(os.path.normpath(candidate)).resolve(strict=False)
+    except (OSError, ValueError, RuntimeError) as exc:  # RuntimeError: a link to itself, before Python 3.13
         raise DocumentError("Document path could not be resolved.") from exc
 
     # Check containment before existence, file type, or suffix to avoid an
@@ -180,6 +196,14 @@ def parse_pages(spec: str | None, page_count: int) -> list[int]:
     return sorted(selected)
 
 
+def page_ranges(pages: list[int]) -> str:
+    """The page numbers as the pages argument takes them, such as "1-3,7"."""
+    known = set(pages)
+    starts = [page for page in pages if page - 1 not in known]
+    ends = [page for page in pages if page + 1 not in known]
+    return ",".join(str(start) if start == end else f"{start}-{end}" for start, end in zip(starts, ends, strict=True))
+
+
 def _open_pdf(path: Path) -> pdfium.PdfDocument:
     """Open a PDF with PDFium."""
     pdf_path = Path(path)
@@ -187,7 +211,7 @@ def _open_pdf(path: Path) -> pdfium.PdfDocument:
         raise DocumentError("PDF file does not exist or is not a regular file.")
 
     try:
-        return pdfium.PdfDocument(pdf_path)
+        document = pdfium.PdfDocument(pdf_path)
     except pdfium.PdfiumError as exc:
         msg = str(exc).lower()
         if "password" in msg:
@@ -195,6 +219,9 @@ def _open_pdf(path: Path) -> pdfium.PdfDocument:
         raise DocumentError("PDF is corrupt or cannot be opened.") from None
     except (OSError, ValueError):
         raise DocumentError("PDF could not be read.") from None
+    with contextlib.suppress(pdfium.PdfiumError):  # the pages can be read without their form fields
+        document.init_forms()  # before any page is loaded, or the fields are not drawn
+    return document
 
 
 def _file_version(path: Path) -> tuple[int, ...] | None:
@@ -232,6 +259,46 @@ def _bound_scale(
     return max(scale, 1.0 / max(width_pts, height_pts))
 
 
+async def run_in_thread(function: Callable[..., Any], *arguments: Any) -> Any:
+    """``asyncio.to_thread``, except that cancelling the call also ends its child process or its wait for one."""
+    import asyncio  # only here, because it would delay the start of every child process
+
+    cancelled = threading.Event()
+    token = _CANCELLED.set(cancelled)
+    try:
+        return await asyncio.to_thread(function, *arguments)
+    finally:
+        cancelled.set()
+        _CANCELLED.reset(token)
+
+
+@contextlib.contextmanager
+def _turn(cancelled: threading.Event) -> Iterator[None]:
+    """Wait for the lock, and hold it."""
+    while not _PDFIUM_LOCK.acquire(timeout=_POLL_SECONDS):
+        if cancelled.is_set():
+            raise DocumentError(_STOPPED)
+    try:
+        if cancelled.is_set():
+            raise DocumentError(_STOPPED)
+        yield
+    finally:
+        _PDFIUM_LOCK.release()
+
+
+def _output(child: subprocess.Popen[bytes], seconds: float, cancelled: threading.Event) -> bytes:
+    """What the child writes until it ends."""
+    end = time.monotonic() + seconds
+    while True:
+        if cancelled.is_set():
+            raise DocumentError(_STOPPED)
+        try:
+            return child.communicate(timeout=min(_POLL_SECONDS, max(0, end - time.monotonic())))[0]
+        except subprocess.TimeoutExpired:
+            if time.monotonic() >= end:
+                raise
+
+
 def _run(operation: str, path: Path, *arguments: Any) -> tuple[Any, bytes]:
     """Run ``_<operation>`` in a child process and return its result, or raise ``DocumentError``."""
     return run_child(_CHILD, "PDF", "Try fewer pages, a lower dpi or a smaller PDF.", operation, path, *arguments)
@@ -244,16 +311,21 @@ def run_child(
     failed = f"The {kind} could not be processed."
     request = json.dumps([operation, MAX_SECONDS, MAX_MEMORY, str(path), *arguments])
     environment = {name: value for name, value in os.environ.items() if name != "DEEPSEEK_API_KEY"}
-    with _PDFIUM_LOCK:
+    cancelled = _CANCELLED.get() or threading.Event()
+    output = b""
+    with _turn(cancelled):
         try:
-            child = subprocess.run(
+            with subprocess.Popen(
                 [*command, request],
                 stdin=subprocess.DEVNULL,  # never the MCP protocol stream
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,  # may quote the document
                 env=environment,
-                timeout=MAX_SECONDS + _GRACE_SECONDS,
-            )
+            ) as child:
+                try:
+                    output = _output(child, MAX_SECONDS + _GRACE_SECONDS, cancelled)
+                finally:
+                    child.kill()  # does nothing if it has ended
             status = child.returncode
         except subprocess.TimeoutExpired:
             status = _TIME_EXIT
@@ -268,7 +340,7 @@ def run_child(
     if status != 0:
         raise DocumentError(failed)
     # The child read an untrusted file, so its answer is only parsed as JSON and checked, never unpickled.
-    header, _, data = child.stdout.partition(b"\n")
+    header, _, data = output.partition(b"\n")
     try:
         answer = json.loads(header)
         if "error" in answer:
@@ -317,19 +389,19 @@ def child_main(operations: dict[str, Callable[..., tuple[Any, bytes]]]) -> None:
     os._exit(0)  # the limits would not cover the interpreter's shutdown
 
 
-def extract_pages(path: Path, pages: str | None = None) -> tuple[int, dict[int, str]]:
+def extract_pages(path: Path, pages: str | None = None) -> tuple[int, dict[int, str], list[str]]:
     """Extract text for selected pages.
 
-    Returns ``(total_page_count, {page_number: text})``. Scanned or
+    Returns ``(total_page_count, {page_number: text}, warnings)``. Scanned or
     whitespace-only pages return ``""``. More than ``MAX_PAGE_CHARS`` on one
     page or ``MAX_TEXT_CHARS`` in total raise ``DocumentError``.
     """
     result, _ = _run("extract_pages", path, pages, MAX_TEXT_CHARS, MAX_PAGE_CHARS)
     try:
-        total, texts = result
+        total, texts, warnings = result
         extracted = {int(number): text for number, text in texts.items()}
-        if isinstance(total, int) and all(isinstance(text, str) for text in extracted.values()):
-            return total, extracted
+        if isinstance(total, int) and all(isinstance(text, str) for text in [*extracted.values(), *warnings]):
+            return total, extracted, warnings
     except (ValueError, TypeError, AttributeError):
         pass
     raise DocumentError(_FAILED)
@@ -337,7 +409,7 @@ def extract_pages(path: Path, pages: str | None = None) -> tuple[int, dict[int, 
 
 def _extract_pages(
     path: Path, pages: str | None, max_chars: int = MAX_TEXT_CHARS, max_page_chars: int = MAX_PAGE_CHARS
-) -> tuple[tuple[int, dict[int, str]], bytes]:
+) -> tuple[tuple[int, dict[int, str], list[str]], bytes]:
     version = _file_version(path)
 
     def check_unchanged() -> None:
@@ -349,20 +421,29 @@ def _extract_pages(
         total = len(doc)
         selected = parse_pages(pages, total)
         extracted: dict[int, str] = {}
+        added, marked = [], []
         chars = 0
         interval = max(_REOPEN_PAGES, len(selected) // 100)  # opening a very long document is slow
         for index, num in enumerate(selected):
-            if index and index % interval == 0:
+            # PDFium builds the whole form again each time, so a document with a form is reopened only to save memory.
+            if index and index % interval == 0 and (not doc.formenv or _peak_memory() > MAX_MEMORY // 4):
                 doc.close()
                 check_unchanged()
                 doc = _open_pdf(path)
             pdf_page = doc[num - 1]
             try:
-                textpage = pdf_page.get_textpage()
-                try:
-                    text = _PDFIUM_HYPHEN_RE.sub("-\r\n", textpage.get_text_range())
-                finally:
-                    textpage.close()
+                text = _page_text(pdf_page)
+                annotated, has_marks = _annotations(doc, pdf_page)
+                if has_marks:
+                    marked.append(num)
+                # Only in memory: this puts form values and text boxes behind the page's own text.
+                if annotated and pdfium_c.FPDFPage_Flatten(pdf_page, pdfium_c.FLAT_NORMALDISPLAY):
+                    pdf_page.close()
+                    pdf_page = doc[num - 1]
+                    complete = _page_text(pdf_page)
+                    if complete.split() != text.split():
+                        added.append(num)
+                        text = complete
             finally:
                 pdf_page.close()
             extracted[num] = "" if not text.strip() else text
@@ -378,13 +459,69 @@ def _extract_pages(
                     "Select fewer pages if the tool has a pages argument, or split the PDF."
                 )
         check_unchanged()
-        return (total, extracted), b""
+        warnings = []
+        if added:
+            warnings.append(
+                f"Page(s) {page_ranges(added)}: filled form fields or text added to the PDF stand at the end of the "
+                "page's text, away from their labels. Check them with render_page_zoom."
+            )
+        if marked:
+            warnings.append(
+                f"Page(s) {page_ranges(marked)} have marks that the text does not show, such as strike-outs, ticked "
+                "boxes, notes, stamps or signatures. Struck-out text is read like any other. "
+                "Look at these pages with render_page_zoom."
+            )
+        return (total, extracted, warnings), b""
     except DocumentError:
         raise
     except pdfium.PdfiumError:
         raise DocumentError("Failed to extract text from PDF.") from None
     finally:
         doc.close()
+
+
+def _page_text(page: pdfium.PdfPage) -> str:
+    textpage = page.get_textpage()
+    try:
+        return _PDFIUM_HYPHEN_RE.sub("-\r\n", textpage.get_text_range())
+    finally:
+        textpage.close()
+
+
+def _annotations(document: pdfium.PdfDocument, page: pdfium.PdfPage) -> tuple[bool, bool]:
+    """Whether the page has annotations that may add text, and whether it has marks that text cannot show."""
+    annotated = marked = False
+    for index in range(pdfium_c.FPDFPage_GetAnnotCount(page)):
+        annotation = pdfium_c.FPDFPage_GetAnnot(page, index)
+        if not annotation:
+            continue
+        kind = pdfium_c.FPDFAnnot_GetSubtype(annotation)
+        flags = pdfium_c.FPDFAnnot_GetFlags(annotation)
+        if flags & _HIDDEN:
+            # FPDFPage_Flatten knows only this flag, and would show what a screen does not.
+            pdfium_c.FPDFAnnot_SetFlags(annotation, flags | pdfium_c.FPDF_ANNOT_FLAG_HIDDEN)
+        elif kind not in (pdfium_c.FPDF_ANNOT_LINK, pdfium_c.FPDF_ANNOT_POPUP):
+            annotated = True
+            marked = marked or kind in _MARKS or (
+                kind == pdfium_c.FPDF_ANNOT_WIDGET and _is_ticked_or_signed(document, annotation)
+            )
+        pdfium_c.FPDFPage_CloseAnnot(annotation)
+    return annotated, marked
+
+
+def _is_ticked_or_signed(document: pdfium.PdfDocument, widget: pdfium_c.FPDF_ANNOTATION) -> bool:
+    if not document.formenv:
+        return False
+    kind = pdfium_c.FPDFAnnot_GetFormFieldType(document.formenv, widget)
+    if kind == pdfium_c.FPDF_FORMFIELD_SIGNATURE:
+        # The value may belong to a parent field, which PDFium does not show; then any signature of the file counts.
+        return bool(
+            pdfium_c.FPDFAnnot_HasKey(widget, b"V")
+            or (pdfium_c.FPDFAnnot_HasKey(widget, b"Parent") and pdfium_c.FPDF_GetSignatureCount(document) > 0)
+        )
+    return kind in (pdfium_c.FPDF_FORMFIELD_CHECKBOX, pdfium_c.FPDF_FORMFIELD_RADIOBUTTON) and bool(
+        pdfium_c.FPDFAnnot_IsChecked(document.formenv, widget)
+    )
 
 
 def render_contact_sheet(path: Path, pages: str | None = None) -> tuple[bytes, list[int]]:

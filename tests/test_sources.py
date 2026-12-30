@@ -8,7 +8,9 @@ import subprocess
 import sys
 import time
 import types
+import unicodedata
 import zipfile
+from pathlib import Path
 
 import httpx2
 import pytest
@@ -17,7 +19,7 @@ from mcp import Client
 
 from deepseek_vision import deepseek, server, sources
 from deepseek_vision.documents import Document, Part, Span
-from deepseek_vision.pdf import DocumentError
+from deepseek_vision.pdf import DocumentError, page_ranges
 
 pytestmark = pytest.mark.anyio
 
@@ -144,6 +146,10 @@ def test_office_files_are_told_apart_by_content(tmp_path):
         archive.writestr("ppt/presentation.xml", "x")
         archive.write(book, "ppt/embeddings/book.xlsx")
     assert sources._detect(tmp_path / "deck", "a.pptx") == "pptx"
+    # Word for the web numbers the main part.
+    assert sources._detect(make_zip(tmp_path / "text", "word/document2.xml"), "a.docx") == "docx"
+    with pytest.raises(DocumentError, match="labelled as xlsx, but its content is docx"):
+        sources._detect(tmp_path / "text", "a.xlsx")
 
 
 # --- local files --------------------------------------------------------------
@@ -308,6 +314,50 @@ async def test_folder_inventory(root):
     assert [entry["origin"] for entry in result["sources"]] == ["b.csv"]
     result = await call("discover_sources", source=".", max_pages=1)
     assert len(result["sources"]) == 1 and any("more files were not checked" in text for text in result["warnings"])
+
+
+async def test_patterns_match_folders_at_the_top_and_any_unicode_form(root):
+    composed, decomposed = (unicodedata.normalize(form, "Hợp đồng") for form in ("NFC", "NFD"))
+    names = ["reports/2026.txt", "a/reports/2025.txt", "private/x.txt", f"{decomposed}.txt"]
+    for name in names:
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / name).write_text("x")
+
+    async def listed(**patterns):
+        result = await call("discover_sources", source=".", max_depth=5, **patterns)
+        return {unicodedata.normalize("NFC", entry["origin"]) for entry in result["sources"]}
+
+    everything = {unicodedata.normalize("NFC", name) for name in names}
+    reports = {"reports/2026.txt", "a/reports/2025.txt"}
+    assert await listed(include=["*/reports/*"]) == reports
+    assert await listed(exclude=["*/reports/*"]) == everything - reports
+    assert await listed(include=["reports/*"]) == {"reports/2026.txt"}
+    for name in ("7up.txt", "a.txt"):
+        (root / name).write_text("x")
+    # Only "*/" may stand for the folder itself.
+    assert await listed(exclude=["[!0-9]*"]) == {"7up.txt"}
+    assert await listed(include=["??.txt"]) == set()
+    assert "a.txt" not in await listed(include=["[!a]*.txt"])
+    everything |= {"7up.txt", "a.txt"}
+    for form in (composed, decomposed):
+        assert await listed(include=[f"{form}*"]) == {f"{composed}.txt"}
+        assert await listed(exclude=[f"{form}*"]) == everything - {f"{composed}.txt"}
+
+
+async def test_a_link_to_itself_does_not_stop_the_search(root, monkeypatch):
+    (root / "a.txt").write_text("x")
+    (root / "loop.txt").symlink_to("loop.txt")
+    original = Path.resolve
+
+    def resolve(self, strict=False):  # as in Python 3.11 and 3.12
+        if self.name == "loop.txt":
+            raise RuntimeError("Symlink loop")
+        return original(self, strict)
+
+    monkeypatch.setattr(Path, "resolve", resolve)
+    assert [entry["origin"] for entry in (await call("discover_sources", source="."))["sources"]] == ["a.txt"]
+    with pytest.raises(DocumentError, match="could not be resolved"):
+        await call("read_source", path="loop.txt")
 
 
 async def test_mislabelled_pdf_is_not_ready(root):
@@ -579,13 +629,13 @@ async def test_read_source_continues_and_has_a_boundary(root, monkeypatch):
 
 
 def test_page_ranges():
-    assert server._page_ranges([1, 2, 3, 7, 9, 10]) == "1-3,7,9-10"
+    assert page_ranges([1, 2, 3, 7, 9, 10]) == "1-3,7,9-10"
 
 
 # --- the end -----------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("end", ["stdin", "sigterm"])
+@pytest.mark.parametrize("end", ["stdin", "sigterm", "sigint"])
 def test_downloads_are_removed_when_the_server_ends(tmp_path, end):
     code = "from deepseek_vision import server, sources; sources._store_folder(); server.main()"
     child = subprocess.Popen(
@@ -601,8 +651,11 @@ def test_downloads_are_removed_when_the_server_ends(tmp_path, end):
             time.sleep(0.05)
         time.sleep(1)
         assert list(tmp_path.glob("deepseek-vision-*"))
-        child.stdin.close() if end == "stdin" else child.send_signal(signal.SIGTERM)
-        child.wait(10)
+        if end == "stdin":
+            child.stdin.close()
+        else:
+            child.send_signal(getattr(signal, end.upper()))
+        assert child.wait(10) == {"stdin": 0, "sigterm": 143, "sigint": 130}[end]
     finally:
         child.kill()
     assert not list(tmp_path.glob("deepseek-vision-*"))

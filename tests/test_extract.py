@@ -3,12 +3,14 @@ import json
 import logging
 from decimal import Decimal
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx2
 import pytest
 
 from deepseek_vision import extract
 from deepseek_vision.deepseek import DeepSeekError
+from deepseek_vision.documents import Document, Part, Span
 from deepseek_vision.extract import extract_document, find_numbers, parse_number
 from deepseek_vision.pdf import DocumentError
 
@@ -503,3 +505,173 @@ async def test_nothing_sensitive_is_logged(run, caplog, capsys):
     output = caplog.text + "".join(capsys.readouterr())
     for secret in ("SECRETKEY", "Widgets", "1,250.50"):
         assert secret not in output
+
+
+# --- cells with a number format ------------------------------------------------
+
+
+@pytest.fixture
+def run_cells(monkeypatch):
+    """Run one calculation on hand-made cells of (text, number format, value if the model writes another one).
+
+    The last cell is the stated result. Every cell is a field too.
+    """
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-test-SECRETKEY")
+    monkeypatch.setenv("DEEPSEEK_MODEL", "test-model")
+
+    async def _run(operation, *cells):
+        text, spans, cited = "", [], []
+        for row, (value, code, *claimed) in enumerate(cells, 1):
+            text += f"Row{row} | "
+            spans.append(Span(len(text), len(text) + len(value), f"B{row}", {"number_format": code} if code else {}))
+            text += f"{value}\n"
+            cited.append(cite(claimed[0] if claimed else value, f"Row{row} | {value}"))
+        document = Document(1, {1: Part("sheet", text, spans)}, [])
+        source = SimpleNamespace(filename="a.xlsx", format="xlsx", provenance=dict)
+
+        async def open_document(*_):
+            return source, document
+
+        monkeypatch.setattr(extract, "open_document", open_document)
+        fields = {"fields": [{"name": "cell"} | cell for cell in cited]}
+        answer = json.dumps(calculation(operation, cited[:-1], cited[-1]) | fields)
+        reply = {"choices": [{"message": {"content": answer}, "finish_reason": "stop"}]}
+        transport = httpx2.MockTransport(lambda request: httpx2.Response(200, json=reply))
+        return await extract_document("a.xlsx", transport=transport)
+
+    return _run
+
+
+def status(result):
+    (checked,) = result["calculations"]
+    return checked["status"]
+
+
+DOLLARS = '"$"#,##0.00'
+ACCOUNTING_USD = '_("$"* #,##0.00_);_("$"* \\(#,##0.00\\);_("$"* "-"??_);_(@_)'
+ACCOUNTING_EUR = '_-* #,##0.00\\ [$€-407]_-;-* #,##0.00\\ [$€-407]_-;_-* "-"??\\ [$€-407]_-;_-@_-'
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("operation", "cells", "expected"),
+    [
+        ("sum", [("0.35", "0%"), ("0.25", "0%"), ("1", "0%")], "mismatch"),
+        ("sum", [("0.045", "0.00%"), ("0.075", "0.00%"), ("0.1", "0.00%")], "mismatch"),
+        ("sum", [("10", DOLLARS), ("240.3", DOLLARS), ("1", DOLLARS), ("251", DOLLARS)], "mismatch"),
+        ("product", [("3", None), ("3.5", DOLLARS), ("10", DOLLARS)], "mismatch"),
+        ("sum", [("10", None), ("240.7", None), ("251", '[Red][>100]0.00" kg; net";General')], "mismatch"),
+        # Totals made with ROUND()
+        ("product", [("3", None), ("1.1155", "0.00"), ("3.35", "0.00")], "match"),
+        ("sum", [("10.4", "#,##0"), ("20.4", "#,##0"), ("31", "#,##0")], "match"),
+        ("sum", [("10.4", None), ("20.4", None), ("31", None)], "match"),
+        ("sum", [("10.4", None), ("20.4", None), ("31", '0"."00;0.00')], "match"),  # the point is only text
+        ("sum", [("1200.4", None), ("1300.4", None), ("2501", '0.0,"K"')], "match"),  # shows thousands
+        # Right totals in accounting formats
+        ("sum", [("10", '_($* #,##0.00_)'), ("240.3", '_($* #,##0.00_)'), ("250.3", '_($* #,##0.00_)')], "match"),
+        ("sum", [("0.35", "0%"), ("0.65", "0%"), ("1", "0%")], "match"),
+        # A currency that only the format shows
+        ("sum", [("100", DOLLARS), ("200", "#,##0.00 [$EUR]"), ("300", DOLLARS)], "unverifiable"),
+        ("sum", [("100", "[$€-407]#,##0"), ("200", "$#,##0"), ("300", "0")], "unverifiable"),
+        ("sum", [("100", "_-* #,##0.00 [$€-407]_-"), ("200", "[$EUR] 0"), ("300", '0.00\\ "€"')], "match"),
+        ("sum", [("100", ACCOUNTING_USD), ("200", ACCOUNTING_EUR), ("300", ACCOUNTING_USD)], "unverifiable"),
+        ("sum", [("100", ACCOUNTING_USD), ("200", '"$"#,##0.00_);\\("$"#,##0.00\\)'), ("300", DOLLARS)], "match"),
+        ("sum", [("100", '"$"#,##0_);\\("$"#,##0\\)'), ("200", ACCOUNTING_EUR), ("300", None)], "unverifiable"),
+        ("sum", [("10", '$0.00 "per pound"'), ("20", '[$€-407]0.00 "per pound"'), ("30", None)], "unverifiable"),
+        ("sum", [("1000", '$#,##0.0,"K"'), ("2000", '[$€-407]#,##0.0,"K"'), ("3000", None)], "unverifiable"),
+        ("sum", [("40.4", "0.00E+00"), ("59.4", "0.00E+00"), ("100", "0.00E+00")], "match"),  # ROUND() again
+        ("sum", [("100", "[$-409]0.00"), ("200", "[$€-407] 0"), ("300", "[$-409]0")], "match"),  # -409 is a language
+    ],
+)  # fmt: skip
+async def test_a_total_is_judged_as_its_cell_shows_it(run_cells, operation, cells, expected):
+    assert status(await run_cells(operation, *cells)) == expected
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("operation", "values", "total", "wrong"),
+    [
+        ("product", ["224", "349.018518518518"], "78180.1481481481", "78180.1581481481"),
+        ("product", ["13.7", "0.333333333333333"], "4.56666666666667", "4.57666666666667"),
+        ("sum", ["0.333333333333333", "0.333333333333333"], "0.666666666666667", "0.676666666666667"),
+        ("difference", ["1000.66666666667", "0.333333333333333"], "1000.33333333333", "1000.34333333333"),
+    ],
+)
+async def test_computed_values_are_stored_with_15_digits(run_cells, operation, values, total, wrong):
+    cells = [(value, None) for value in values]
+    assert status(await run_cells(operation, *cells, (total, None))) == "match"
+    assert status(await run_cells(operation, *cells, (wrong, None))) == "mismatch"
+
+
+@pytest.mark.anyio
+async def test_a_claimed_currency_is_compared_with_the_one_of_the_cell(run_cells):
+    amounts = [("100", "$100"), ("50", "$50"), ("150", "$150")]
+    result = await run_cells("sum", *((text, "[$€-407]#,##0.00", claimed) for text, claimed in amounts))
+    assert status(result) == "unverifiable"
+    assert any("3 of 3 field values are not written literally" in warning for warning in result["warnings"])
+    result = await run_cells("sum", *((text, DOLLARS, claimed) for text, claimed in amounts))
+    assert status(result) == "match" and result["warnings"] == []
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("currency", "code", "fits"),
+    [
+        ("USD", '#,##0.00 "per pound"', True),
+        ("CAD", DOLLARS, True),
+        ("CAD", "[$CA$-1009]#,##0.00", True),
+        ("AUD", "[$A$-C09]#,##0.00", True),
+        ("CNY", "[$¥-804]#,##0.00", True),
+        ("RUB", "#,##0.00 [$₽-419]", True),
+        ("COP", DOLLARS, True),
+        ("EUR", DOLLARS, False),
+        ("VND", DOLLARS, False),
+        ("USD", '#,##0 "đ"', False),
+    ],
+)
+async def test_a_claimed_code_fits_a_cell_that_shows_its_sign(run_cells, currency, code, fits):
+    result = await run_cells("sum", *((text, code, f"{currency} {text}") for text in ("10", "20", "30")))
+    assert status(result) == ("match" if fits else "unverifiable")
+    assert any("not written literally" in warning for warning in result["warnings"]) is not fits
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("claims", "expected"),
+    [(["CAD 10", "$20", "30"], "match"), (["CAD 10", "USD 20", "30"], "unverifiable")],
+)
+async def test_the_claims_of_one_sum_must_fit_together(run_cells, claims, expected):
+    result = await run_cells("sum", *((claim.split()[-1].strip("$"), DOLLARS, claim) for claim in claims))
+    assert status(result) == expected
+
+
+@pytest.mark.parametrize(
+    ("text", "currency"), [("CA$10", "CAD"), ("$5 COP", "COP"), ("$5 AUD", "AUD"), ("¥5 CNY", "CNY"), ("$5 VND", None)]
+)
+def test_a_sign_with_a_country_or_a_code_names_the_currency(text, currency):
+    number = find_numbers(text)[0][2]
+    assert (number and number.currency) == currency
+
+
+@pytest.mark.parametrize(
+    "row",
+    ["($ | 1,234 | )", "(USD | 1,234 | )", "($ |  | 1,234 | )", "($\n1,234\n)", "-$ | 1,234", "- $ | 1,234",
+     "-USD | 1,234", "−€\n1,234"],
+)  # fmt: skip
+def test_a_sign_with_a_currency_in_the_cell_before_leaves_the_sign_open(row):
+    assert find_numbers(f"Net loss | {row}")[0][2] is None
+    assert find_numbers(row)[0][2] is None
+
+
+@pytest.mark.parametrize(
+    "row",
+    ["Cash - USD | 1,234", "Cash (USD) | 1,234", "Cash ($) | 1,234", "Fees | - | $ | 1,234", "Fees | $- | 1,234",
+     "Fees | - | 1,234", "Fees | $ - | 1,234", "- USD | 1,234", "- Pen | 1,234", "Items (all\n1,234", "(a) | 1,234",
+     "Amount (USD)\n1,234"],
+)  # fmt: skip
+def test_a_dash_or_bracket_of_a_label_is_no_sign(row):
+    assert find_numbers(row)[0][2].value == 1234
+
+
+def test_a_bracket_in_the_cell_before_leaves_the_sign_open():
+    assert [number for _, _, number in find_numbers("Loss ( | 1,234 | ) or ( | $ | 5 | )")] == [None, None]

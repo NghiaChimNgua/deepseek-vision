@@ -5,6 +5,8 @@ from __future__ import annotations
 import re
 import unicodedata
 from array import array
+from collections.abc import Iterator
+from contextlib import contextmanager
 from functools import lru_cache
 from typing import NamedTuple
 
@@ -36,16 +38,21 @@ _CODES_PATTERN = "|".join(CURRENCY_CODES)
 _SYMBOL = r"[$\u00a3\u00a5\u0e3f\u20a0-\u20cf]"
 _CURRENCY = rf"(?:[A-Z]{{0,3}}{_SYMBOL}|\b(?:{_CODES_PATTERN}|RM)(?![A-Za-z])|\bRs\.(?![A-Za-z]))"
 _SYMBOL_RE = re.compile(_SYMBOL)
-_AMOUNT_RE = re.compile(rf"(?:{_CURRENCY} ?)?\.?\d(?:[\d.,]*\d)?(?: ?{_CURRENCY})?")
+_AMOUNT_RE = re.compile(rf"(?:{_CURRENCY} ?)?\.?\d(?:[\d.,]{{0,64}}\d)?(?: ?{_CURRENCY})?")
 _SIGN_RE = re.compile(rf"(?P<sign>[-+])(?P<space> ?)(?:{_CURRENCY} ?)?$")
-_OPEN_BRACKET_RE = re.compile(rf"\( ?(?:{_CURRENCY} ?)?$")
-_CLOSE_BRACKET_RE = re.compile(rf" ?(?:{_CURRENCY} ?)?\)")
-_OPEN_AMOUNT_END_RE = re.compile(rf"(?P<open>\( ?){_AMOUNT_RE.pattern}$")
+# A bracket may stand in another cell than its amount, with empty cells between them: "(1,234 |  | )".
+_GAP = r"(?: ?\|){0,6} ?"
+_OPEN_BRACKET_RE = re.compile(rf"\({_GAP}(?:{_CURRENCY}{_GAP})?$")
+_CLOSE_BRACKET_RE = re.compile(rf"{_GAP}(?:{_CURRENCY}{_GAP})?\)")
+# What a quote may start with before the amount: "| 1,234" or "$ | 1,234".
+_CELLS_BEFORE_RE = re.compile(rf"(?:{_GAP}{_CURRENCY}(?= ?\|))?{_GAP}")
+_OPEN_AMOUNT_END_RE = re.compile(rf"(?P<open>\({_GAP})(?:{_CURRENCY}{_GAP})?{_AMOUNT_RE.pattern}$")
 _TRAILING_CURRENCY_RE = re.compile(rf" ?{_CURRENCY}")
 _ENDS_WITH_AMOUNT_RE = re.compile(rf"\d(?: ?{_CURRENCY})?$")
 _ENDS_WITH_CURRENCY_RE = re.compile(rf"{_CURRENCY} ?$")
 _ENDS_WITH_NUMBER_RE = re.compile(rf"\d ?(?:%|{_CURRENCY})? ?$")
 _SIGN_WINDOW = 16
+_MAX_CLUSTER = 32
 
 _CHAR_TRANSLATION = {
     # Curly single quotes
@@ -109,6 +116,8 @@ class _Normalized(NamedTuple):
 
 def _fold(cluster: str) -> str:
     """Apply NFKC, except where it would turn another character into digits or a sign ("10²" is not "102")."""
+    if len(cluster) > _MAX_CLUSTER:
+        return cluster  # normalizing a long run of marks takes quadratic time
     folded = unicodedata.normalize("NFKC", cluster)
     if cluster[0] in _SUPERSCRIPT_SIGNS or (
         not cluster[0].isdecimal() and any(ch.isdecimal() for ch in folded)
@@ -191,8 +200,18 @@ def _normalize(text: str) -> _Normalized:
     return _Normalized(normalized, starts, ends, _HYPHEN_RE.sub("", normalized))
 
 
-# Quotes arrive in batches for the same pages.
-_normalize_page = lru_cache(maxsize=2048)(_normalize)
+# Quotes arrive in batches for the same pages. Without a limit, because a document with more pages than that would
+# never find one again; page_cache empties it.
+_normalize_page = lru_cache(maxsize=None)(_normalize)
+
+
+@contextmanager
+def page_cache() -> Iterator[None]:
+    """Forget the page texts at the end. Calls that run at the same time only have to read their pages again."""
+    try:
+        yield
+    finally:
+        _normalize_page.cache_clear()
 
 
 @lru_cache(maxsize=8)
@@ -272,7 +291,8 @@ def _drops_sign(page: _Normalized, page_text: str, start: int, end: int) -> bool
         if open_end and not is_count(open_end.end("open"), end, open_end["open"], closing):
             return True
 
-    amount = _AMOUNT_RE.match(text, start)
+    begin = _CELLS_BEFORE_RE.match(text, start, end).end()
+    amount = _AMOUNT_RE.match(text, begin)
     if amount is None:
         return False
     window = max(0, start - _SIGN_WINDOW)
@@ -281,16 +301,17 @@ def _drops_sign(page: _Normalized, page_text: str, start: int, end: int) -> bool
 
     opening = _OPEN_BRACKET_RE.search(head)
     if opening:
-        if closing and _AMOUNT_RE.fullmatch(text, start, end):
-            if not is_count(start, end, opening[0], closing):
+        if closing and _AMOUNT_RE.fullmatch(text, begin, end):
+            if not is_count(begin, end, opening[0], closing):
                 return True
         closing_at_amount = _CLOSE_BRACKET_RE.match(text, amount.end())
         if closing_at_amount and closing_at_amount.end() <= end:
-            if not is_count(start, amount.end(), opening[0], closing_at_amount):
+            if not is_count(begin, amount.end(), opening[0], closing_at_amount):
                 return True
 
     sign = _SIGN_RE.search(head)
-    if sign is None:
+    # In a cell before the amount only an attached minus is a sign: "-$ | 5", but not "Cash - USD | 5" or "-| 5".
+    if sign is None or (begin > start and (sign["space"] or (text[start] == "|" and len(sign[0]) == 1))):
         return False
     at = window + sign.start("sign")
     before = text[max(0, at - _SIGN_WINDOW) : at]
