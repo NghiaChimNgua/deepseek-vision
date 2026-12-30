@@ -3676,7 +3676,10 @@ def test_audit_o3_xlsx_x005f_decoded_once_shared_inline_and_formula(tmp_path):
 
 
 def test_audit_o4_pptx_pie_label_percent_format_ignored_when_showval_zero(tmp_path):
-    """Office review O4 (f_pie): dLbls numFmt applies to values only when showVal is not 0."""
+    """Office review O4/O9 (f_pie/v4_pie): ignore percent-only dLbls numFmt (showVal=0 or missing+showPercent=1)."""
+    import re
+    import zipfile
+
     from pptx import Presentation
     from pptx.chart.data import CategoryChartData
     from pptx.enum.chart import XL_CHART_TYPE
@@ -3701,6 +3704,42 @@ def test_audit_o4_pptx_pie_label_percent_format_ignored_when_showval_zero(tmp_pa
     assert_valid_parts(parts)
     val_details = [s.detail for s in parts[0].spans if "(Sales)" in s.location]
     assert val_details == [{"number_format": '"$"0.0'}] * 3
+
+    def make_pie_with_dlbls(name: str, dlbls_xml: str):
+        prs_i = Presentation()
+        s_i = prs_i.slides.add_slide(prs_i.slide_layouts[6])
+        s_i.shapes.add_chart(XL_CHART_TYPE.PIE, Inches(1), Inches(1), Inches(6), Inches(4), cd)
+        raw_i = tmp_path / f"_raw_{name}"
+        prs_i.save(raw_i)
+        out_i = tmp_path / name
+        with zipfile.ZipFile(raw_i, "r") as zin, zipfile.ZipFile(out_i, "w", zipfile.ZIP_DEFLATED) as zout:
+            for item in zin.infolist():
+                b = zin.read(item.filename)
+                if re.match(r"ppt/charts/chart.*\.xml$", item.filename):
+                    b = re.sub(r"<c:cat>", lambda _m: dlbls_xml + "<c:cat>", b.decode("utf-8"), count=1).encode("utf-8")
+                zout.writestr(item.filename, b)
+        return out_i
+
+    # O9: Office 2007 form (showPercent="1" or valueless <c:showPercent/>, no c:showVal) -> ignore 0.0% label format
+    for fname, flags in (
+        ("pie_2007_val1.pptx", '<c:showCatName val="1"/><c:showPercent val="1"/>'),
+        ("pie_2007_noval.pptx", "<c:showPercent/>"),
+    ):
+        dlbls = f'<c:dLbls><c:numFmt formatCode="0.0%" sourceLinked="0"/>{flags}</c:dLbls>'
+        parts_i, _ = parse(make_pie_with_dlbls(fname, dlbls), "pptx")
+        assert_valid_parts(parts_i)
+        details_i = [s.detail for s in parts_i[0].spans if "(Sales)" in s.location]
+        assert details_i == [{"number_format": '"$"0.0'}] * 3, (fname, details_i)
+
+    # Control: showVal="1" together with showPercent="1" -> label format IS used
+    dlbls_both = (
+        '<c:dLbls><c:numFmt formatCode="#,##0.00" sourceLinked="0"/>'
+        '<c:showVal val="1"/><c:showPercent val="1"/></c:dLbls>'
+    )
+    parts_both, _ = parse(make_pie_with_dlbls("pie_both.pptx", dlbls_both), "pptx")
+    assert_valid_parts(parts_both)
+    details_both = [s.detail for s in parts_both[0].spans if "(Sales)" in s.location]
+    assert details_both == [{"number_format": "#,##0.00"}] * 3
 
 
 def test_audit_o5_docx_textbox_table_not_nested_and_nested_only_scan(tmp_path):

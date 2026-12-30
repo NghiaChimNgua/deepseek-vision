@@ -3589,15 +3589,20 @@ def _pptx_chart_categories(plot: object, epoch: dt.datetime) -> list[str]:
 
 
 def _pptx_dlbl_unlinked_format(container: etree._Element | None) -> str:
-    """Return c:numFmt/@formatCode when sourceLinked is false and label does not hide values (showVal=0)."""
+    """Return c:numFmt/@formatCode when sourceLinked is false and label shows values (not percent-only)."""
     if container is None:
         return ""
     num_fmt = _xml_child(container, "numFmt")
     if num_fmt is None:
         return ""
     shows_value = _xml_child(container, "showVal")
-    if shows_value is not None and (shows_value.get("val") or "1").lower() in ("0", "false"):
-        return ""
+    if shows_value is not None:
+        if (shows_value.get("val") or "1").lower() in ("0", "false"):
+            return ""
+    else:
+        shows_percent = _xml_child(container, "showPercent")
+        if shows_percent is not None and (shows_percent.get("val") or "1").lower() not in ("0", "false"):
+            return ""
     if (num_fmt.get("sourceLinked", "1") or "").lower() in ("0", "false"):
         return (num_fmt.get("formatCode") or "").strip()
     return ""
