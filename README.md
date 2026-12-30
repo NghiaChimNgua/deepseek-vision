@@ -264,3 +264,5 @@ Crawling was also tried by hand on public sites on 30 December 2026: reading and
 ## License
 
 MIT, see [LICENSE](LICENSE).
+
+The optional `web` extra installs Crawl4AI. This product includes software developed by UncleCode (https://x.com/unclecode) as part of the Crawl4AI project (https://github.com/unclecode/crawl4ai).
