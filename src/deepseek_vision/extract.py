@@ -4,6 +4,7 @@ import asyncio
 import re
 import unicodedata
 from bisect import bisect_left
+from collections.abc import Iterable
 from decimal import Context, Decimal, localcontext
 from functools import lru_cache
 from itertools import islice
@@ -255,8 +256,9 @@ def _check(items: dict[str, list], texts: dict[int, str], result: dict[str, Any]
             same = {place: number for place, number in candidates.items() if number.currency == claimed.currency}
             places |= same or candidates
         if located:
-            places = {place: _as_shown(number, located, *place) for place, number in places.items()}
-        if _mixed([*places.values(), claimed]):
+            claims = _PRINTED_CURRENCY.findall(_tidy([evidence.value]))
+            places = {place: _as_shown(number, claims, located, *place) for place, number in places.items()}
+        if None in places.values() or _mixed(list(places.values())):
             return output, None, set()
         best = max(places.values(), key=lambda number: number.currency or "")
         return output, best._replace(places=max(number.places for number in places.values())), set(places)
@@ -286,8 +288,11 @@ def _check(items: dict[str, list], texts: dict[int, str], result: dict[str, Any]
         values = [number for _, number, _ in cited if number]
         if stated_number is None or len(values) < len(cited):
             continue
+        claims = _PRINTED_CURRENCY.findall(_tidy([evidence.value for evidence in (*item.operands, item.result)]))
         if item.operation != "product" and (
-            _mixed([*values, stated_number]) or not _distinct([places for _, _, places in cited])
+            _mixed([*values, stated_number])
+            or len(_currencies(claims)) > 1  # "CAD 10" and "USD 20" both fit cells that show "$"
+            or not _distinct([places for _, _, places in cited])
         ):
             continue
         operation = item.operation
@@ -399,14 +404,24 @@ _CHANGES_VALUE = re.compile(
 )
 _CURRENCY_NAMES = {
     "$": "USD", "US$": "USD", "€": "EUR", "£": "GBP", "¥": "JPY", "₫": "VND", "đ": "VND", "đồng": "VND", "VNĐ": "VND",
-    "₹": "INR", "₩": "KRW", "฿": "THB", "₱": "PHP", "₪": "ILS", "RMB": "CNY",
+    "₹": "INR", "₩": "KRW", "฿": "THB", "₱": "PHP", "₪": "ILS", "RMB": "CNY", "₽": "RUB", "₴": "UAH", "₺": "TRY",
+    "₸": "KZT", "₦": "NGN", "₡": "CRC", "₲": "PYG", "₾": "GEL", "₼": "AZN", "₵": "GHS", "₭": "LAK", "₮": "MNT",
+    "CA$": "CAD", "C$": "CAD", "A$": "AUD", "AU$": "AUD", "NZ$": "NZD", "HK$": "HKD", "S$": "SGD", "NT$": "TWD",
+    "R$": "BRL", "MX$": "MXN", "CN¥": "CNY", "JP¥": "JPY",
 }  # fmt: skip
-_SHARED_SIGNS = {"$": re.compile(r"..D|MXN|[A-Z]+\$"), "¥": re.compile("JPY|CNY|RMB")}
+_SHARED_SIGNS = {
+    "$": re.compile(
+        r"[A-Z]+\$|(?:AU|BB|BM|BN|BS|BZ|CA|FJ|GY|HK|JM|KY|LR|NA|NZ|SB|SG|SR|TT|TW|US|XC)D|ARS|CLP|COP|CUP|DOP|MXN|UYU"
+    ),
+    "¥": re.compile("[A-Z]+¥|JPY|CNY|RMB"),
+}
 
-# Wider than what _read accepts: a currency anywhere in a quote may contradict the one that the model added.
+# The signs and codes that _read accepts, anywhere in a text.
+_PRINTED_CURRENCY = re.compile(rf"[A-Z]{{0,3}}[{_SIGNS}]|(?<![^\W\d_])(?:{_CODES}|đ|đồng)(?![^\W\d_])")
+# With words: a currency anywhere in a quote may contradict the one that the model added.
 _ANY_CURRENCY = re.compile(
-    rf"[A-Z]{{0,3}}[{_SIGNS}]|(?<![^\W\d_])(?:{_CODES}|đ|(?i:đồng|dong|euros?|dollars?|pounds?|sterling|yen|yuan|won"
-    r"|rupees?|pesos?|francs?|baht|ringgit|rm|rs|kr|zł|kč))(?![^\W\d_])"
+    rf"{_PRINTED_CURRENCY.pattern}|(?<![^\W\d_])(?i:đồng|dong|euros?|dollars?|pounds?|sterling|yen|yuan|won"
+    r"|rupees?|pesos?|francs?|baht|ringgit|rm|rs|kr|zł|kč)(?![^\W\d_])"
 )
 
 # In a number format: "text", \\x, _x and *x (a gap), [$€-407] (a currency and a language), and [Red], [>100] or [h].
@@ -491,12 +506,13 @@ def _read(text: str, run: re.Match) -> Number | None:
     return Number(-value if signs == ["-"] or bracketed else value, places, percent, next(iter(currencies), None))
 
 
-def _currencies(printed: set[str]) -> set[str]:
+def _currencies(printed: Iterable[str]) -> set[str]:
     """The different currencies that these signs and codes name."""
+    names = set(printed)
     for sign, codes in _SHARED_SIGNS.items():
-        if any(codes.fullmatch(name) for name in printed):
-            printed.discard(sign)  # "$5 AUD"
-    return {_CURRENCY_NAMES.get(name, name) for name in printed}
+        if any(codes.fullmatch(name) for name in names):
+            names.discard(sign)  # "$5 AUD"
+    return {_CURRENCY_NAMES.get(name, name) for name in names}
 
 
 def _tidy(lines: list[str]) -> str:
@@ -534,23 +550,27 @@ def _recompute(operation: str, values: list[Number], stated: Number) -> tuple[st
         return f"{computed:f}", difference <= tolerance, difference <= tolerance + slack
 
 
-def _as_shown(number: Number, document: Document, page: int, start: int) -> Number:
-    """The number with the decimals and the currency that the number format of its cell shows."""
+def _as_shown(number: Number, claims: list[str], document: Document, page: int, start: int) -> Number | None:
+    """The number with the decimals and the currency that its cell shows, or None if the claim names another one."""
     for place in locate(document, {"page": page, "start": start, "end": start + 1}):
-        places, currency = _read_format(place.get("number_format", ""))
-        number = number._replace(places=max(number.places, places), currency=number.currency or currency)
+        places, shown = _read_format(place.get("number_format", ""))
+        number = number._replace(places=max(number.places, places))
+        if shown and number.currency is None:
+            if len(_currencies([*claims, *shown])) > 1:  # "CAD" fits a cell that shows "$", but "EUR" does not
+                return None
+            number = number._replace(currency=_currencies(shown).pop())
     return number
 
 
 @lru_cache(maxsize=256)  # a short quote can fit very many cells
-def _read_format(code: str) -> tuple[int, str | None]:
-    """The decimals, two more for each %, and the currency in the part of a number format for positive numbers."""
+def _read_format(code: str) -> tuple[int, list[str]]:
+    """The decimals, two more for each %, and how the part of a number format for positive numbers marks its currency."""
     digits = _FORMAT_TEXT.sub("", code).partition(";")[0]
     decimals = _FORMAT_DECIMALS.search(digits)
     places = len(decimals[1]) - 3 * len(decimals[2]) if decimals else 0
     printed = _FORMAT_TEXT.sub(lambda text: text[1] or text[2] or text[3] or " ", code).partition(";")[0]
-    currencies = _currencies(set(_ANY_CURRENCY.findall(printed)))
-    return places + 2 * digits.count("%"), currencies.pop() if len(currencies) == 1 else None
+    marks = _PRINTED_CURRENCY.findall(printed)
+    return places + 2 * digits.count("%"), marks if len(_currencies(marks)) == 1 else []
 
 
 def _half_unit(number: Number) -> Decimal:

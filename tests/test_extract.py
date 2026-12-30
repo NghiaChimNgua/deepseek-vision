@@ -577,6 +577,7 @@ ACCOUNTING_EUR = '_-* #,##0.00\\ [$€-407]_-;-* #,##0.00\\ [$€-407]_-;_-* "-"
         ("sum", [("100", ACCOUNTING_USD), ("200", ACCOUNTING_EUR), ("300", ACCOUNTING_USD)], "unverifiable"),
         ("sum", [("100", ACCOUNTING_USD), ("200", '"$"#,##0.00_);\\("$"#,##0.00\\)'), ("300", DOLLARS)], "match"),
         ("sum", [("100", '"$"#,##0_);\\("$"#,##0\\)'), ("200", ACCOUNTING_EUR), ("300", None)], "unverifiable"),
+        ("sum", [("10", '$0.00 "per pound"'), ("20", '[$€-407]0.00 "per pound"'), ("30", None)], "unverifiable"),
         ("sum", [("1000", '$#,##0.0,"K"'), ("2000", '[$€-407]#,##0.0,"K"'), ("3000", None)], "unverifiable"),
         ("sum", [("40.4", "0.00E+00"), ("59.4", "0.00E+00"), ("100", "0.00E+00")], "match"),  # ROUND() again
         ("sum", [("100", "[$-409]0.00"), ("200", "[$€-407] 0"), ("300", "[$-409]0")], "match"),  # -409 is a language
@@ -610,6 +611,46 @@ async def test_a_claimed_currency_is_compared_with_the_one_of_the_cell(run_cells
     assert any("3 of 3 field values are not written literally" in warning for warning in result["warnings"])
     result = await run_cells("sum", *((text, DOLLARS, claimed) for text, claimed in amounts))
     assert status(result) == "match" and result["warnings"] == []
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("currency", "code", "fits"),
+    [
+        ("USD", '#,##0.00 "per pound"', True),
+        ("CAD", DOLLARS, True),
+        ("CAD", "[$CA$-1009]#,##0.00", True),
+        ("AUD", "[$A$-C09]#,##0.00", True),
+        ("CNY", "[$¥-804]#,##0.00", True),
+        ("RUB", "#,##0.00 [$₽-419]", True),
+        ("COP", DOLLARS, True),
+        ("EUR", DOLLARS, False),
+        ("VND", DOLLARS, False),
+        ("USD", '#,##0 "đ"', False),
+    ],
+)
+async def test_a_claimed_code_fits_a_cell_that_shows_its_sign(run_cells, currency, code, fits):
+    result = await run_cells("sum", *((text, code, f"{currency} {text}") for text in ("10", "20", "30")))
+    assert status(result) == ("match" if fits else "unverifiable")
+    assert any("not written literally" in warning for warning in result["warnings"]) is not fits
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("claims", "expected"),
+    [(["CAD 10", "$20", "30"], "match"), (["CAD 10", "USD 20", "30"], "unverifiable")],
+)
+async def test_the_claims_of_one_sum_must_fit_together(run_cells, claims, expected):
+    result = await run_cells("sum", *((claim.split()[-1].strip("$"), DOLLARS, claim) for claim in claims))
+    assert status(result) == expected
+
+
+@pytest.mark.parametrize(
+    ("text", "currency"), [("CA$10", "CAD"), ("$5 COP", "COP"), ("$5 AUD", "AUD"), ("¥5 CNY", "CNY"), ("$5 VND", None)]
+)
+def test_a_sign_with_a_country_or_a_code_names_the_currency(text, currency):
+    number = find_numbers(text)[0][2]
+    assert (number and number.currency) == currency
 
 
 @pytest.mark.parametrize(
