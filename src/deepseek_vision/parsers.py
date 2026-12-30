@@ -1003,17 +1003,28 @@ def _html_collect_inline(
     # touching characters are letters/digits (isalnum) and at least one is a digit; sup/sub/wbr keep their own rules.
     prev_closed_inline: str | None = None
     has_nested_row_break = False
+    line_start = 0  # nonws_count at the start of the current line; only rows of nested tables start a new one
 
     def emit(s: str, *, clear_touch: bool = True) -> None:
         nonlocal last_ch, nonws_count, prev_closed_inline
         if not s:
             return
+        if not preserve_ws:
+            s = _WS_RE.sub(" ", s)
         pieces.append(s)
         last_ch = s[-1]
         if any(not ch.isspace() for ch in s):
             nonws_count += 1
         if clear_touch:
             prev_closed_inline = None
+
+    def end_line() -> None:
+        nonlocal last_ch, prev_closed_inline, has_nested_row_break, line_start
+        if nonws_count > line_start:
+            pieces.append("\n")
+            last_ch, prev_closed_inline = "\n", None
+            has_nested_row_break = True
+            line_start = nonws_count
 
     def first_nonempty_char_after(idx: int) -> str:
         for i in range(idx + 1, len(pieces)):
@@ -1072,16 +1083,18 @@ def _html_collect_inline(
                 if len(pieces) > start_len:
                     emit(" ", clear_touch=True)
             elif kind == "row":
-                _, start_len, strike_nonws = meta  # type: ignore[misc]
+                _, strike_nonws = meta  # type: ignore[misc]
                 if strike_nonws is not None and nonws_count > strike_nonws:
                     state["strikethrough"] += 1
-                if len(pieces) > start_len:
-                    emit("\n", clear_touch=True)
-                    has_nested_row_break = True
-            elif kind == "strike_only":
-                _, start_nonws = meta  # type: ignore[misc]
+                end_line()
+            elif kind == "cell":
+                _, slot, start_nonws, start_line, is_strike_cell = meta  # type: ignore[misc]
                 if nonws_count > start_nonws:
-                    state["strikethrough"] += 1
+                    if line_start == start_line < start_nonws:
+                        pieces[slot] = " | "
+                    if is_strike_cell:
+                        state["strikethrough"] += 1
+                    emit(" ", clear_touch=True)
             continue
 
         if node is not root:
@@ -1125,17 +1138,14 @@ def _html_collect_inline(
                 prev_closed_inline = None
                 stack.append((2, node, ("sup", slot, need_caret)))
             elif tag == "tr":
-                if pieces and not last_ch == "\n":
-                    emit("\n", clear_touch=True)
-                    has_nested_row_break = True
-                stack.append((2, node, ("row", len(pieces), nonws_count if is_strike_node else None)))
+                end_line()
+                stack.append((2, node, ("row", nonws_count if is_strike_node else None)))
             elif tag in ("td", "th"):
-                if pieces and not pieces[-1].endswith(("\n", " | ")):
-                    emit(" | ", clear_touch=True)
-                if is_strike_node:
-                    stack.append((2, node, ("strike_only", nonws_count)))
+                stack.append((2, node, ("cell", len(pieces), nonws_count, line_start, is_strike_node)))
+                pieces.append("")  # becomes " | " if this line has text before and in this cell
+                last_ch, prev_closed_inline = " ", None
             elif tag not in _HTML_INLINE_TAGS or is_sb:
-                if pieces and last_ch not in (" ", "\n") and not pieces[-1].endswith(" | "):
+                if pieces and last_ch not in (" ", "\n"):
                     emit(" ", clear_touch=True)
                 stack.append((2, node, ("sep", len(pieces), nonws_count if is_strike_node else None)))
             else:

@@ -4002,3 +4002,91 @@ def test_audit_o8_pptx_no_false_hidden_or_autofield_dlbl_warnings(tmp_path):
     _, wc = parse(pc, "pptx")
     assert not any("hidden shape" in w for w in wc), wc
     assert any("1 image(s)" in w for w in wc), wc
+
+
+def test_audit_h6_indented_inner_table_keeps_columns_and_matches_compact(tmp_path):
+    """HTML review H6 (mail.py/ws.py): indented inner tables keep row columns and match compact form."""
+    head = (
+        "<!doctype html><html><body>\n<h1>Order 1001</h1>\n<table>\n  <thead>\n    <tr>\n"
+        "      <th>Product</th>\n      <th>Qty</th>\n      <th>Price</th>\n    </tr>\n  </thead>\n  <tbody>\n"
+    )
+    end = "  </tbody>\n</table>\n</body></html>"
+
+    def outer_row(cell_html: str, qty: int, price: str) -> str:
+        return (
+            f"    <tr>\n      <td>\n{cell_html}\n      </td>\n"
+            f"      <td>{qty}</td>\n      <td>{price}</td>\n    </tr>\n"
+        )
+
+    def one_col(*vals: str) -> str:
+        inner = "".join(f"          <tr>\n            <td>{v}</td>\n          </tr>\n" for v in vals)
+        return f"        <table>\n{inner}        </table>"
+
+    def pic_name(val: str) -> str:
+        return (
+            '        <table>\n          <tr>\n            <td><img src="p.png"></td>\n'
+            f"            <td>{val}</td>\n          </tr>\n        </table>"
+        )
+
+    # Shop e-mail with one-column inner table in product cell
+    mail_1 = (
+        head
+        + outer_row(one_col("Blue mug", "SKU 4711"), 2, "19.80")
+        + outer_row(one_col("Tea pot"), 1, "35.00")
+        + end
+    )
+    parts_1, warn_1 = parse(make_html(tmp_path / "mail_one.html", mail_1), "html")
+    assert_valid_parts(parts_1)
+    assert warn_1 == []
+    assert parts_1[0].text == "Order 1001\nProduct | Qty | Price\nBlue mug\nSKU 4711 | 2 | 19.80\nTea pot | 1 | 35.00"
+    by_val_1 = {parts_1[0].text[s.start : s.end]: s.location for s in parts_1[0].spans}
+    assert by_val_1["35.00"] == 'under "Order 1001", table 1, row 3, cell 3'
+
+    # Shop e-mail with picture+name inner table in product cell
+    mail_2 = (
+        head
+        + outer_row(pic_name("Blue mug"), 2, "19.80")
+        + outer_row(pic_name("Tea pot"), 1, "35.00")
+        + end
+    )
+    parts_2, warn_2 = parse(make_html(tmp_path / "mail_pic.html", mail_2), "html")
+    assert_valid_parts(parts_2)
+    assert parts_2[0].text == "Order 1001\nProduct | Qty | Price\nBlue mug | 2 | 19.80\nTea pot | 1 | 35.00"
+    by_val_2 = {parts_2[0].text[s.start : s.end]: s.location for s in parts_2[0].spans}
+    assert by_val_2["35.00"] == 'under "Order 1001", table 1, row 3, cell 3'
+    assert any("2 image(s)" in w for w in warn_2), warn_2
+
+    # Compact vs indented forms must produce identical text, locations, and warnings across 7 inner-table kinds
+    inner_cases = [
+        ("empty_first", "<table><tr><td></td><td>Express</td></tr></table>"),
+        ("checkbox_first", '<table><tr><td><input type="checkbox" checked></td><td>Express</td></tr></table>'),
+        ("picture_first", '<table><tr><td><img src="x.png"></td><td>Express</td></tr></table>'),
+        ("vis_hidden_first", '<table><tr><td style="visibility:hidden">x</td><td>Express</td></tr></table>'),
+        ("three_rows_one_col", "<table><tr><td>Line 1</td></tr><tr><td>Line 2</td></tr><tr><td>Line 3</td></tr></table>"),
+        ("two_text_cells", "<table><tr><td>Net</td><td>10</td></tr><tr><td>Tax</td><td>2</td></tr></table>"),
+        ("struck_cell", '<table><tr><td style="text-decoration:line-through">100</td></tr><tr><td>90</td></tr></table>'),
+    ]
+    for name, inner_compact in inner_cases:
+        inner_indented = (
+            inner_compact.replace("<table>", "\n      <table>\n")
+            .replace("<tr>", "        <tr>\n")
+            .replace("</tr>", "        </tr>\n")
+            .replace("<td", "          <td")
+            .replace("</td>", "</td>\n")
+            .replace("</table>", "      </table>\n    ")
+        )
+        compact_html = f"<table><tr><td>Order 1</td><td>{inner_compact}</td><td>5.00</td></tr></table>"
+        indented_html = (
+            f"<table>\n  <tr>\n    <td>Order 1</td>\n    <td>{inner_indented}</td>\n"
+            "    <td>5.00</td>\n  </tr>\n</table>"
+        )
+        pc_p, pc_w = parse(make_html(tmp_path / f"h6_c_{name}.html", compact_html), "html")
+        pi_p, pi_w = parse(make_html(tmp_path / f"h6_i_{name}.html", indented_html), "html")
+        assert_valid_parts(pc_p)
+        assert_valid_parts(pi_p)
+        assert pc_p == pi_p, (name, pc_p[0].text, pi_p[0].text)
+        assert pc_w == pi_w, (name, pc_w, pi_w)
+        if name in ("empty_first", "checkbox_first", "picture_first", "vis_hidden_first"):
+            assert pi_p[0].text == "Order 1 | Express | 5.00", (name, pi_p[0].text)
+        if name == "struck_cell":
+            assert pi_w == ["Found 1 struck-through text element(s) (<del>/<s>); their text was included."]
