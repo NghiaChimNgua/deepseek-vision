@@ -633,6 +633,38 @@ def test_nothing_survives_the_server(site, work, tmp_path, render_js):
     wait_until(lambda: not left_over(work) and not list(work.iterdir()), 8)
 
 
+def test_follow_parent_retries_when_a_log_is_written_during_cleanup(tmp_path):
+    """If the crawl writes its log while _follow_parent removes the work folder, cleanup retries."""
+    folder = tmp_path / "dv-crawl-race"
+    sub = folder / "sub"
+    sub.mkdir(parents=True)
+    code = (
+        "import os, sys\n"
+        "from pathlib import Path\n"
+        "from deepseek_vision import crawl_child\n"
+        "folder, sub = Path(sys.argv[1]), Path(sys.argv[2])\n"
+        "real_rmdir = os.rmdir\n"
+        "raced = False\n"
+        "def rmdir(path, *args, **kwargs):\n"
+        "    global raced\n"
+        "    if not raced and os.path.basename(os.fspath(path)) == sub.name:\n"
+        "        raced = True\n"
+        "        (sub / 'crawler.log').write_text('closed')\n"
+        "    return real_rmdir(path, *args, **kwargs)\n"
+        "os.rmdir = rmdir\n"
+        "crawl_child._follow_parent(str(folder))\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code, str(folder), str(sub)],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        timeout=15,
+    )
+    assert result.returncode == 1, result.stderr.decode(errors="replace")
+    assert not result.stderr
+    assert not folder.exists()
+
+
 @pytest.fixture
 def tls_site(loopback, monkeypatch, tmp_path):  # noqa: F811
     """The site with a certificate that nobody trusts."""
