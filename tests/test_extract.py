@@ -655,8 +655,9 @@ def test_a_sign_with_a_country_or_a_code_names_the_currency(text, currency):
 
 @pytest.mark.parametrize(
     "row",
-    ["($ | 1,234 | )", "(USD | 1,234 | )", "($ |  | 1,234 | )", "($\n1,234\n)", "-$ | 1,234", "- USD | 1,234", "−€\n1,234"],
-)
+    ["($ | 1,234 | )", "(USD | 1,234 | )", "($ |  | 1,234 | )", "($\n1,234\n)", "-$ | 1,234", "- $ | 1,234",
+     "-USD | 1,234", "−€\n1,234"],
+)  # fmt: skip
 def test_a_sign_with_a_currency_in_the_cell_before_leaves_the_sign_open(row):
     assert find_numbers(f"Net loss | {row}")[0][2] is None
     assert find_numbers(row)[0][2] is None
@@ -665,7 +666,8 @@ def test_a_sign_with_a_currency_in_the_cell_before_leaves_the_sign_open(row):
 @pytest.mark.parametrize(
     "row",
     ["Cash - USD | 1,234", "Cash (USD) | 1,234", "Cash ($) | 1,234", "Fees | - | $ | 1,234", "Fees | $- | 1,234",
-     "(a) | 1,234", "Amount (USD)\n1,234"],
+     "Fees | - | 1,234", "Fees | $ - | 1,234", "- USD | 1,234", "- Pen | 1,234", "Items (all\n1,234", "(a) | 1,234",
+     "Amount (USD)\n1,234"],
 )  # fmt: skip
 def test_a_dash_or_bracket_of_a_label_is_no_sign(row):
     assert find_numbers(row)[0][2].value == 1234

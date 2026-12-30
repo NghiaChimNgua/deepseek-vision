@@ -376,12 +376,11 @@ _AFTER = re.compile(
 # What may stand before a number: nothing, a column mark, or a space after a word or ordinary punctuation.
 _HARMLESS_BEFORE = re.compile(rf"(?:^|[:|=\"“]|\.\.|…|(?:[^\W_]|[:|=.…,;)\]%\"'”’&×*@+/•<>#†‡{_SIGNS}])\s|^\s)\Z")
 _SIGN_BEFORE = re.compile(
-    r"(?:^|\W)(?:cr|dr|db|minus|negative|âm)\.?\s\Z"  # "CR 5"
-    r"|(?:^|[\s(:|])[-—] ?[^\s\d]{1,4}\s\Z"  # "-Rs. 5": an unknown currency after a minus
+    r"(?i:(?:^|\W)(?:cr|dr|db|minus|negative|âm)\.?\s\Z)"  # "CR 5"
+    r"|(?:^|[\s(:|])[-—] ?[^\s\d|]{1,4}\s\Z"  # "-Rs. 5": an unknown currency after a minus ("- | 5": an empty cell)
     rf"|\((?: ?{_MARK})?(?: ?[|\n](?: ?{_MARK})?)+ ?\Z"  # an accounting bracket in a cell before: "($ | 5 | )"
-    rf"|(?:^|[|\n]) ?[-—] ?{_MARK}(?: ?[|\n])+ ?\Z"  # "-$ | 5"
-    r"|\d[.,'’]\n\Z",  # a number wrapped at its separator
-    re.IGNORECASE,
+    rf"|(?:^|[|\n]) ?[-—](?:{_MARK}| [A-Z]{{0,3}}[{_SIGNS}])(?: ?[|\n])+ ?\Z"  # "-$ | 5" ("- USD | 5": a list)
+    r"|\d[.,'’]\n\Z"  # a number wrapped at its separator
 )
 # What may stand after it: nothing, punctuation, a common unit, or a space or line break before harmless text.
 _HARMLESS_AFTER = re.compile(
