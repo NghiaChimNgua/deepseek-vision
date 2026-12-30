@@ -38,7 +38,7 @@ MAX_SLIDES = 500
 MAX_TABLE_COLSPAN = 1_000
 _MAX_COLSPAN_PAD = 100
 _MAX_XLSX_COL_GAP = 100
-_MAX_XLSX_SHEET_PAD = 5_000_000
+_MAX_XLSX_PAD = 3_000_000  # empty cells for wide gaps in the whole workbook: 9 of its 20 million characters
 _MAX_CHART_POINTS = 100_000
 
 _OLE2_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
@@ -3055,6 +3055,7 @@ def _parse_xlsx(path: Path) -> tuple[list[PartTuple], list[str]]:
             if isinstance(fid, int) and 0 <= fid < len(fonts) and getattr(fonts[fid], "strike", False):
                 struck_styles.add(s_idx)
 
+        pad_count = 0
         for sheet_name in wb.sheetnames:
             ws = wb[sheet_name]
             if not hasattr(ws, "_get_source"):
@@ -3068,13 +3069,12 @@ def _parse_xlsx(path: Path) -> tuple[list[PartTuple], list[str]]:
             sheet_row_nums: list[int] = []
             non_empty_cells = 0
             uncached_formulas = 0
-            sheet_pad_count = 0
             shortened_gap = False
             hidden_rows: list[int] = []
             hidden_col_ranges: list[str] = []
 
             def iter_sheet_blocks() -> Iterable[Block]:
-                nonlocal non_empty_cells, uncached_formulas, sheet_pad_count, shortened_gap, struck_cells
+                nonlocal non_empty_cells, uncached_formulas, pad_count, shortened_gap, struck_cells
                 with ws._get_source() as src:
                     parser = _DualSheetParser(
                         src,
@@ -3144,9 +3144,9 @@ def _parse_xlsx(path: Path) -> tuple[list[PartTuple], list[str]]:
                             if gap > 0:
                                 if gap <= 20:
                                     pad = gap
-                                elif gap <= _MAX_XLSX_COL_GAP and sheet_pad_count + gap <= _MAX_XLSX_SHEET_PAD:
+                                elif gap <= _MAX_XLSX_COL_GAP and pad_count + gap <= _MAX_XLSX_PAD:
                                     pad = gap
-                                    sheet_pad_count += pad
+                                    pad_count += pad
                                 else:
                                     pad = 0 if prev_col == 0 else 1
                                     shortened_gap = True
