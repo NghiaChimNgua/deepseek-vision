@@ -516,6 +516,30 @@ def test_a_child_that_fails(monkeypatch, work, tmp_path):
         asyncio.run(crawler.crawl("http://site.example/", tmp_path))
 
 
+def test_a_child_that_exits_before_the_request_is_written(monkeypatch, work, tmp_path):
+    real = subprocess.Popen
+
+    class ExitedEarly(real):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.wait()
+
+    code = (
+        "import os, subprocess, sys;"
+        "p = subprocess.Popen("
+        "[sys.executable, '-c', 'import time; time.sleep(5)', os.environ['TMPDIR']],"
+        " stdin=subprocess.DEVNULL, start_new_session=True);"
+        f"open({str(tmp_path / 'pid')!r}, 'w').write(str(p.pid));"
+        "os._exit(3)"
+    )
+    monkeypatch.setattr(crawler.subprocess, "Popen", ExitedEarly)
+    monkeypatch.setattr(crawler, "_CHILD", [sys.executable, "-c", code])
+    with pytest.raises(CrawlError, match="could not be completed"):
+        asyncio.run(crawler.crawl("http://site.example/", tmp_path))
+    assert not psutil.pid_exists(int((tmp_path / "pid").read_text()))
+    assert not crawler._LOCK.locked()
+
+
 def test_one_crawl_at_a_time(site, work, tmp_path, monkeypatch):
     running, most = 0, 0
     original = crawler._run
@@ -607,6 +631,38 @@ def test_nothing_survives_the_server(site, work, tmp_path, render_js):
     server.send_signal(signal.SIGKILL)
     server.wait()
     wait_until(lambda: not left_over(work) and not list(work.iterdir()), 8)
+
+
+def test_follow_parent_retries_when_a_log_is_written_during_cleanup(tmp_path):
+    """If the crawl writes its log while _follow_parent removes the work folder, cleanup retries."""
+    folder = tmp_path / "dv-crawl-race"
+    sub = folder / "sub"
+    sub.mkdir(parents=True)
+    code = (
+        "import os, sys\n"
+        "from pathlib import Path\n"
+        "from deepseek_vision import crawl_child\n"
+        "folder, sub = Path(sys.argv[1]), Path(sys.argv[2])\n"
+        "real_rmdir = os.rmdir\n"
+        "raced = False\n"
+        "def rmdir(path, *args, **kwargs):\n"
+        "    global raced\n"
+        "    if not raced and os.path.basename(os.fspath(path)) == sub.name:\n"
+        "        raced = True\n"
+        "        (sub / 'crawler.log').write_text('closed')\n"
+        "    return real_rmdir(path, *args, **kwargs)\n"
+        "os.rmdir = rmdir\n"
+        "crawl_child._follow_parent(str(folder))\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code, str(folder), str(sub)],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        timeout=15,
+    )
+    assert result.returncode == 1, result.stderr.decode(errors="replace")
+    assert not result.stderr
+    assert not folder.exists()
 
 
 @pytest.fixture

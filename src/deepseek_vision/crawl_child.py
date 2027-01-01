@@ -630,7 +630,11 @@ def _follow_parent(work: str) -> None:
     sys.stdin.buffer.read()
     _ending.acquire()
     _kill_descendants()
-    shutil.rmtree(work, ignore_errors=True)
+    for _ in range(50):  # the crawl still writes its log
+        shutil.rmtree(work, ignore_errors=True)
+        if not os.path.exists(work):
+            break
+        time.sleep(0.1)
     os._exit(1)
 
 
