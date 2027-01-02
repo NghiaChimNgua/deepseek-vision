@@ -7,6 +7,12 @@ path | folder | URL ─► find and identify ─► numbered parts of text ─�
                        (URL: Crawl4AI)      (PDF pages, slides, sheets, ...)       (page, cell, paragraph, source)
 ```
 
+Typical uses:
+
+- Extract the amounts, dates and clauses of an invoice, contract or financial statement, and see for each one whether its quote is really in the document.
+- Recalculate the totals that DeepSeek finds in a workbook or invoice, and report the ones that do not add up.
+- List the documents of a website or folder, and read them without DeepSeek.
+
 | Format | One "page" is | Locations of a quote |
 |---|---|---|
 | PDF | a page | page and character offsets |
@@ -21,8 +27,10 @@ path | folder | URL ─► find and identify ─► numbered parts of text ─�
 
 Requires Python 3.11 or newer and [uv](https://docs.astral.sh/uv/). The `web` extra needs Python 3.11 to 3.14; uv uses 3.13 here.
 
+Tested on Ubuntu 26.04 (`ubuntu-latest`) with Python 3.11.16 and 3.13, on every change, and by hand on macOS (Apple silicon) with Python 3.11, 3.12, 3.13 and 3.14. Windows was not tested, and some parts are likely to fail there.
+
 ```sh
-git clone https://github.com/NghiaChimNgua/deepseek-vision.git
+git clone https://github.com/leclercdriveroftheyear/deepseek-vision.git
 cd deepseek-vision
 uv sync                # local files
 uv sync --extra web    # local files and URLs (about 600 MB)
@@ -152,9 +160,9 @@ PDFs only. Returns one PNG with up to 20 labelled page thumbnails. Example: `{"p
 
 ### `render_page_zoom(path, page, dpi=200)`
 
-PDFs only. Returns one page as a PNG, at 72 to 400 dpi. A large page gets a lower resolution, because the image has at most 16 million pixels: about 290 dpi for A3 and 100 dpi for A0. Example: `{"path": "scan.pdf", "page": 3, "dpi": 300}`.
+PDFs only. Returns one page as a PNG, at 72 to 400 dpi. A large page gets a lower resolution, because the image has at most 16 million pixels, and 8,192 on each side: about 290 dpi for A3 and 100 dpi for A0. Example: `{"path": "scan.pdf", "page": 3, "dpi": 300}`.
 
-### `verify_quotes(path, quotes)`
+### `verify_quotes(path, quotes, include_context=False)`
 
 ```json
 {"path": "invoice.pdf", "quotes": [{"quote": "Total due $1,350.50", "page": 1}]}
@@ -167,6 +175,16 @@ PDFs only. Returns one page as a PNG, at 72 to 400 dpi. A large page gets a lowe
                "match_count": 1, "matches": [{"page": 1, "start": 45, "end": 64}]}]
 }
 ```
+
+With `include_context: true`, `verify_quotes` also shows the words around each match (up to 60 characters per side) and where it is:
+
+```json
+{"page": 1, "start": 48, "end": 75, "context_before": "Unless agreed otherwise, the Supplier shall not", "matched_text": "pay the fee\r\nwithin 30 days", "context_after": ".", "condition_warning": "In the same sentence, outside the quote: \"unless\" (before), \"not\" (before). Check whether it limits the quote.", "source_location": "page 1"}
+```
+
+`condition_warning` names a "not", "except", "unless", "excluding", "subject to" or "provided that" in the same sentence, outside the quote but within that context. It never changes the status. It is a hint, not proof: a PDF heading or table row that runs into the next line can cause a false one. `null` is no clearance: other words ("no", "without", "only"), other languages and words farther away are not checked.
+
+Limits: 200 contexts per call, shared evenly among the quotes (`context_count` tells how many each got, and a warning says if some are missing); `matched_text` is cut after 2,000 characters, with `matched_text_truncated`.
 
 ## Examples
 
@@ -183,7 +201,7 @@ PDFs only. Returns one page as a PNG, at 72 to 400 dpi. A large page gets a lowe
 Web pages are untrusted. Crawling runs in a separate process that does not get your API key or other environment variables, and every request, including redirects and what a page loads in the browser, goes through one filter:
 
 - Only `http` and `https`, on ports 80, 443, 8080 and 8443, and only to public addresses. Localhost, private networks and names that resolve to them are refused. The filter connects to the address it checked, so a name cannot change in between. `DEEPSEEK_VISION_PRIVATE_HOSTS` makes exceptions, and then every crawled page can reach those addresses too, so list only what you need.
-- No logins, no URLs with a password, and none of your cookies. With `render_js`, cookies that a site sets are kept until that crawl ends. The user agent is `deepseek-vision/0.2`, and `robots.txt` is respected. There is no attempt to get past bot protection.
+- No logins, no URLs with a password, and none of your cookies. With `render_js`, cookies that a site sets are kept until that crawl ends. The user agent is `deepseek-vision/` and the version, such as `deepseek-vision/0.2.0`, and `robots.txt` is respected. There is no attempt to get past bot protection.
 - The browser runs only for `render_js`, always with its sandbox; if the sandbox cannot start, you get an error.
 - Links to other hosts are not followed unless you name them in `allowed_domains`.
 
@@ -197,10 +215,10 @@ These controls are tested against local fixtures. They do not protect against an
 |---|---|
 | One crawl | depth 5, 100 pages and 100 documents, 1,000 linked documents listed, 300 s, 200 MB of downloads, 2 GB of memory with the browser, 3 pages at once; one crawl at a time |
 | One download | 50 MB; an HTML page 10 MB |
-| Downloads kept | 500 MB; then the oldest are removed |
+| Downloads and source IDs kept | 500 MB and 5,000 IDs; then the oldest are removed |
 | Folder search | depth 5, 100 files listed, 10,000 entries looked at |
 | File hash (`sha256`) | files up to 200 MB; larger ones have no hash |
-| Reading a file | 20 s and 1 GB of memory, in a separate process; one file at a time |
+| Reading a file | 20 s and 1 GB of memory (no memory limit on Windows), in a separate process; one file at a time |
 | Text | 200,000 characters per page or part, 20 million per document |
 | One part (other formats than PDF and slides) | ends after 150 rows or paragraphs, or 20,000 characters |
 | Other formats than PDF | 50 MB per file, 500,000 cells or paragraphs per call; Office files 5,000 members and 300 MB unpacked; 200,000 cells per worksheet; 500 slides |
@@ -228,14 +246,14 @@ Files over a limit are refused with an error, not truncated. The exceptions say 
 - With `render_js`, embedded frames and what a page loads are checked by the network filter only, not against `allowed_domains` or `robots.txt`.
 - Several crawl calls sent at once that together keep more than 500 MB can remove each other's downloads. You then get `Unknown or expired source ID`, never another file.
 - A file whose name or MIME type contradicts its content is refused.
-- A verified quote proves that the words are on the page. It does not prove that DeepSeek understood them, found everything, or kept a governing "not" or "except" just outside the quote. Text that is invisible on the page also counts.
+- A verified quote proves that the words are on the page. It does not prove that DeepSeek understood them, found everything, or kept a governing "not" or "except" just outside the quote. To see the words around a quote, call `verify_quotes` with `include_context`; its `condition_warning` is only a hint. Text that is invisible on the page also counts.
 - Only calculations that DeepSeek lists are checked. `trade_docs` asks DeepSeek to list each line amount (quantity × unit price) and each total. It is asked to leave out lines with a discount, free goods, or a price for another unit than the quantity, such as per 100, so those amounts are not checked. In a long invoice, the quantities, prices and amounts may appear only inside the calculations, not also as fields.
 - Field names and descriptions come from DeepSeek unchecked.
 - Each call reads one document. To compare related documents, such as an invoice and its packing list, extract each one, or merge them into one PDF first.
 - A quote cannot cross a page break, or the end of a numbered part. `verify_quotes` accepts at most 200 quotes per call and 2,000 characters per quote, and returns at most 20 matches per quote (with `match_count` giving the total).
 - Two-column pages can be read in mixed order, which breaks quotes that span lines. Check them with `render_page_zoom`.
 - A quote that leaves out a leading or trailing minus sign or accounting brackets of its amount is usually `not_found` (quote `($500.00)`, not `$500.00`). Deliberate exceptions are bracketed rates (`(8%)`), plain counts before a lowercase word (`thirty (30) days`), ranges (`10 - 100`), and list bullets (`- 500 units`).
-- Each PDF is read and rendered in a separate process that is stopped with an error after 20 seconds or 1 GB of memory. On Windows, only the time limit applies. Calls wait for each other, so parallel calls on slow files take longer. The limits do not protect against an unknown security hole in PDFium.
+- Each PDF is read and rendered in a separate process that is stopped with an error after 20 seconds or 1 GB of memory. On Windows, the memory limit is missing for every format, not only for PDFs; the time limit still applies. Calls wait for each other, so parallel calls on slow files take longer. The limits do not protect against an unknown security hole in PDFium.
 - A PDF is refused, never truncated, if one selected page has more than 200,000 characters of text, or all selected pages together more than 20 million. Leave out the long page or select fewer pages. `verify_quotes` always reads all pages, so there you must remove the page from the PDF or split the PDF.
 - Matching quotes runs in the server and has no time or memory limit of its own. In tests with PDFs of 13 and 20 million characters, checking one quote took 9 and 19 seconds, 200 quotes took 15 and 21 seconds, and the server used up to about 450 MB of memory. Hostile text within the limits can still take about a minute for one quote and 1.5 GB of memory. A text file full of characters that Unicode expands is worse: 3.2 million of them took 32 seconds.
 - A `match` covers only the numbers the model cited. A missing line item can cause a false `mismatch`.
@@ -256,6 +274,14 @@ uv sync --all-extras
 uv run --all-extras playwright install chromium
 uv run --all-extras pytest
 ```
+
+The evaluation runs the real tools on small sample documents:
+
+```sh
+uv run python evals/run.py
+```
+
+It measures text extraction, quote checking, number checking and warnings, not how well DeepSeek reads: the DeepSeek answers are simulated, and no request leaves your computer. See [evals/README.md](evals/README.md).
 
 The automated tests use mocked responses and websites on `127.0.0.1`; they never use the public internet and never call the DeepSeek API. Separately, all four modes were tried by hand against the live API (`deepseek-flash`, December 2026) with a few short synthetic PDFs. One public document each was also tried in `finance` (Apple financial statements), `contract` (UN general conditions, 4 pages) and `general` (a Federal Reserve statement) mode, and every extracted value was correct; `trade_docs` was tried only with synthetic PDFs. The finance instructions about stated units and about periods in names both worked in a live request on the Apple statements.
 
