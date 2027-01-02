@@ -5,10 +5,11 @@ from __future__ import annotations
 import re
 import unicodedata
 from array import array
+from bisect import bisect_left, bisect_right
 from collections.abc import Iterator
 from contextlib import contextmanager
 from functools import lru_cache
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 _SOFT_HYPHEN = "\u00ad"
 _EOL_HYPHENS = frozenset({"-", "\u2010", "\u2011"})
@@ -476,3 +477,129 @@ def verify_quote(
         "claimed_page": None,
         "matches": [],
     }
+
+
+# --- the words around a match -----------------------------------------------
+
+CONTEXT_CHARS = 60  # on each side
+MAX_MATCHED_CHARS = 2000
+
+
+def _split_word(word: str) -> str:
+    """A pattern for the word that also finds it split by a line-end hyphen."""
+    return f"{_EOL_MARK}?".join(word)
+
+
+# "not limited to" and "not only" do not limit what stands next to them, and "not-for-profit" is a name.
+_CONDITION_RE = re.compile(
+    rf"(?<![\w{_EOL_MARK}])(?:(?P<negation>(?:{_split_word('can')}{_EOL_MARK}? ?)?{_split_word('not')}"
+    rf"(?! only\b| limited to\b|-for-))"
+    rf"|(?P<other>{'|'.join(map(_split_word, ('except', 'unless', 'excluding', 'subject to', 'provided that')))}))"
+    rf"(?![\w{_EOL_MARK}])|(?<=[^\W\d_])(?P<short>n't)(?!\w)",
+    re.IGNORECASE,
+)
+_LOOKAHEAD = 16  # longer than any text that _CONDITION_RE looks for after a word
+_LIST_MARKER_RE = re.compile(
+    r"(?:[-*\u2022\u2023\u25aa\u25cf\u25e6\u00b7]|#{1,6}|\(?(?:\d{1,3}|[a-z]|[ivx]{2,5})[.)]) ", re.I
+)
+_INLINE_MARKER_RE = re.compile(r"\((?:\d{1,3}|[a-z]|[ivx]{2,5})\) ", re.I)
+_LAST_WORD_RE = re.compile(r"[^\W\d_]+(?:\.[^\W\d_]+)*$")
+_INITIALS_RE = re.compile(r"[^\W\d_](?:\.[^\W\d_])+")  # "e.g", "U.S"
+_ABBREVIATIONS = frozenset("approx art arts cf cl cls dr fig figs mr mrs ms para paras prof ref sec secs vs".split())
+_ABBREVIATIONS_BEFORE_NUMBER = frozenset("ch no nos p pp vol jan feb mar apr jun jul aug sep sept oct nov dec".split())
+
+
+def _sentence_break(page: _Normalized, page_text: str, index: int) -> str:
+    """ "." if a sentence, list item or cell ends at this character, ";" if a clause ends there, otherwise ""."""
+    text = page.text
+    if text[index] == "|":
+        return "."
+    if text[index] != " ":
+        return ""
+    # A cut gap can only hide a blank line, which adds a hint; it never hides a word.
+    gap = page_text[page.starts[index] : min(page.ends[index], page.starts[index] + 1000)]
+    line_breaks = len((gap + "x").splitlines()) - 1
+    if line_breaks > 1 or (line_breaks and _LIST_MARKER_RE.match(text, index + 1)):
+        return "."
+    before, following = text[max(0, index - 20) : index], text[index + 1 : index + 2]
+    if before.removesuffix(" and").removesuffix(" or").endswith(";"):
+        if _INLINE_MARKER_RE.match(text, index + 1):
+            return "."
+        if before.endswith(";"):
+            return ";"
+    before = before.rstrip("\"')]*_")
+    if before.endswith(("!", "?")):
+        return "."
+    if not before.endswith(".") or following.islower():
+        return ""
+    word = _LAST_WORD_RE.search(before[:-1])
+    if word and (
+        _INITIALS_RE.fullmatch(word[0])
+        or word[0].lower() in _ABBREVIATIONS
+        or (word[0].lower() in _ABBREVIATIONS_BEFORE_NUMBER and following.isdigit())
+    ):
+        return ""
+    return "."
+
+
+def _nearest_breaks(page: _Normalized, page_text: str, indexes: range, default: int) -> tuple[int, int]:
+    """The first sentence end among the indexes, and the first clause or sentence end."""
+    clause = None
+    for index in indexes:
+        kind = _sentence_break(page, page_text, index)
+        if kind and clause is None:
+            clause = index
+        if kind == ".":
+            return index, clause
+    return default, default if clause is None else clause
+
+
+def match_context(page_text: str, start: int, end: int, low: int = 0, high: int | None = None) -> dict[str, Any]:
+    """The words around a match of ``verify_quote``, and a hint if one of them may limit the quote.
+
+    The hint only looks between ``low`` and ``high``, the cell or paragraph of the match, and only at listed words
+    in the same sentence. It does not know what the text means.
+    """
+    page = _normalize_page(page_text)
+    text = page.text
+    first, last = bisect_left(page.starts, start), bisect_right(page.ends, end)
+
+    left, right = max(0, first - CONTEXT_CHARS), min(len(text), last + CONTEXT_CHARS)
+    if left and text[left - 1] != " ":  # do not start inside a word, unless there is nothing else
+        space = text.find(" ", left, first - 1)
+        left = left if space < 0 else space + 1
+    if right < len(text) and text[right] != " ":
+        space = text.rfind(" ", last + 1, right)
+        right = right if space < 0 else space
+
+    scan_from = max(left, bisect_left(page.starts, low))
+    scan_to = right if high is None else min(right, bisect_left(page.starts, high))
+    sentence_from, clause_from = _nearest_breaks(page, page_text, range(first - 1, scan_from - 1, -1), scan_from - 1)
+    sentence_to, clause_to = _nearest_breaks(page, page_text, range(last, scan_to), scan_to)
+
+    quoted: set[str] = set()
+    near: dict[tuple[str, str], None] = {}  # ordered, without repetition
+    for found in _CONDITION_RE.finditer(text, sentence_from + 1, min(len(text), sentence_to + _LOOKAHEAD)):
+        name = found["other"].replace(_EOL_MARK, "").lower() if found["other"] else "not"
+        if found.start() >= first and found.end() <= last:
+            quoted.add(name)
+        elif found.end() <= sentence_to and (
+            name != "not" or (found.start() > clause_from and found.end() <= clause_to)
+        ):
+            near[name, "before" if found.start() < first else "after"] = None
+    words = ", ".join(f'"{name}" ({side})' for name, side in near if name not in quoted)
+
+    def shown(part: str) -> str:
+        return part.replace(_EOL_MARK, "-").replace(_EOL_DIGIT_MARK, "-").strip()
+
+    context = {
+        "context_before": shown(text[left:first]),
+        "matched_text": page_text[start : min(end, start + MAX_MATCHED_CHARS)],
+        "context_after": shown(text[last:right]),
+        "condition_warning": f"In the same sentence, outside the quote: {words}. Check whether it limits the quote."
+        if words
+        else None,
+    }
+    if end - start > MAX_MATCHED_CHARS:
+        context["matched_text_truncated"] = True
+    return context

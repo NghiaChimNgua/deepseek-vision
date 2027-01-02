@@ -6,6 +6,7 @@ import secrets
 import signal
 from collections.abc import Iterator
 from contextlib import contextmanager
+from importlib.metadata import version
 from pathlib import Path
 from typing import Any
 
@@ -16,13 +17,14 @@ from pydantic import BaseModel, ConfigDict
 
 from . import extract, pdf, sources
 from .deepseek import DeepSeekError
-from .documents import Document, part_labels, verify
+from .documents import Document, context, part_labels, verify
 from .pdf import DocumentError, extract_pages, page_ranges, resolve_document
 from .quotes import page_cache
 
 MAX_QUOTE_CHARS = 2000
 MAX_QUOTES_PER_CALL = 200
 MAX_MATCHES_PER_QUOTE = 20
+MAX_CONTEXTS_PER_CALL = 200
 MAX_READ_CHARS = 50_000
 
 
@@ -44,6 +46,7 @@ class _StrictServer(MCPServer):
 
 mcp = _StrictServer(
     "deepseek-vision",
+    version=version("deepseek-vision"),
     instructions="Finds, reads and extracts evidence from documents: PDF, DOCX, XLSX, PPTX, HTML, CSV, Markdown "
     "and text files under DEEPSEEK_VISION_ROOT, and http(s) URLs. discover_sources lists the documents of a website "
     "or folder; every other tool takes a path, a URL or a source ID from that list. Page numbers start at 1; in formats without "
@@ -83,7 +86,8 @@ async def extract_document(path: str, mode: extract.Mode = "general", pages: str
     converted, but workbook cells and slide charts are read as stored, such as 0.075 for a cell that shows 7.5%;
     number_format in locations tells how they are shown. Finance mode reports a stated unit, such as "in millions",
     in its own field. Verified means the words are on the page, not that their meaning, or a "not" or "except" just
-    outside the quote, was kept. Field names and descriptions come from the model unchecked. Pages without text are listed in pages_without_text;
+    outside the quote, was kept; verify_quotes with include_context shows the words around a quote, without cost.
+    Field names and descriptions come from the model unchecked. Pages without text are listed in pages_without_text;
     view those with the render tools.
     Reads one document per call: to compare related PDFs, merge them into one PDF first. For formats without pages,
     "page" is the number of a part (see parts), and locations names the cell, paragraph, row or line of each quote.
@@ -138,8 +142,18 @@ def _verify_capped(item: Quote, texts: dict[int, str], located: Document | None)
     return capped
 
 
+def _add_contexts(results: list[dict[str, Any]], document: Document, format: str) -> bool:
+    """Add the words around the first matches of each quote; True if some matches had to go without."""
+    share = MAX_CONTEXTS_PER_CALL // max(1, len(results))
+    for item in results:
+        shown, rest = item["matches"][:share], item["matches"][share:]
+        item["matches"] = [match | context(document, match, format) for match in shown] + rest
+        item["context_count"] = len(shown)
+    return any(item["context_count"] < len(item["matches"]) for item in results)
+
+
 @mcp.tool()
-async def verify_quotes(path: str, quotes: list[Quote]) -> dict[str, Any]:
+async def verify_quotes(path: str, quotes: list[Quote], include_context: bool = False) -> dict[str, Any]:
     """Check that exact quotes appear in a document's text, optionally on a given page. Runs locally.
 
     Matching ignores differences in whitespace, quote marks, dashes and line-end hyphenation, but never in words or
@@ -153,6 +167,13 @@ async def verify_quotes(path: str, quotes: list[Quote]) -> dict[str, Any]:
     path: file path (absolute or relative to the document root), http(s) URL, or source ID from discover_sources.
     quotes: list of {"quote": text, "page": optional page number}. At most 200 quotes per call and 2,000 characters
         each, from one page.
+    include_context: also show, for the first context_count matches of each quote, up to 60 characters on each side
+        (context_before, context_after; spaces, quote marks and dashes simplified), the original matched_text (cut
+        after 2,000 characters, with matched_text_truncated) and its source_location. A call shows at most 200
+        contexts, shared evenly among the quotes. condition_warning names a "not", "except", "unless", "excluding",
+        "subject to" or "provided that" in the same sentence within that context. It is a hint, not proof: it can be
+        wrong where a PDF heading or table row runs into the next line. null is no clearance: other words ("no",
+        "without", "only"), other languages and words farther away are not checked. Read the context yourself.
     """
     with _safe_errors():
         if len(quotes) > MAX_QUOTES_PER_CALL:
@@ -177,13 +198,20 @@ async def verify_quotes(path: str, quotes: list[Quote]) -> dict[str, Any]:
 
         @page_cache()
         def check() -> dict[str, Any]:
+            results = [_verify_capped(item, texts, located) for item in quotes]
+            warnings = document.warnings
+            if include_context and _add_contexts(results, document, source.format):
+                warnings = [
+                    *warnings,
+                    "Some matches are listed without context (see context_count). Check fewer quotes per call to see it.",
+                ]
             return {
                 "document": source.filename,
                 "source": source.provenance(),
                 "page_count": document.count,
                 "pages_without_text": [page for page, text in texts.items() if not text],
-                "results": [_verify_capped(item, texts, located) for item in quotes],
-                "warnings": document.warnings,
+                "results": results,
+                "warnings": warnings,
             }
 
         result = await asyncio.to_thread(check)
