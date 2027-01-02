@@ -1,0 +1,64 @@
+name: OCR Feasibility (macOS)
+
+on:
+  pull_request:
+    paths:
+      - pyproject.toml
+      - uv.lock
+      - evals/ocr_feasibility/**
+      - .github/workflows/ocr-feasibility.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  macos-ocr:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-26]
+        python-version: ["3.11", "3.13"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.12.18"
+          python-version: ${{ matrix.python-version }}
+          enable-cache: false
+      - name: Install project with ocr extra (wheels only for PyObjC)
+        run: |
+          mkdir -p ocr-feasibility-out
+          python3 -c '
+          import json, subprocess, time
+          cmd = [
+              "uv", "sync", "--locked", "--extra", "ocr",
+              "--no-build-package", "pyobjc-core",
+              "--no-build-package", "pyobjc-framework-cocoa",
+              "--no-build-package", "pyobjc-framework-coreml",
+              "--no-build-package", "pyobjc-framework-quartz",
+              "--no-build-package", "pyobjc-framework-vision",
+          ]
+          t0 = time.perf_counter()
+          p = subprocess.run(cmd)
+          dt = round(time.perf_counter() - t0, 3)
+          with open("ocr-feasibility-out/install_meta.json", "w", encoding="utf-8") as f:
+              json.dump({"ok": p.returncode == 0, "seconds": dt, "wheels_only_pyobjc": True, "cmd": cmd}, f, indent=2)
+          raise SystemExit(p.returncode)
+          '
+      - name: Run Apple Vision OCR feasibility probe
+        run: |
+          uv run --locked --extra ocr python evals/ocr_feasibility/probe.py \
+            --out-dir ocr-feasibility-out \
+            --install-meta ocr-feasibility-out/install_meta.json \
+            --summary-file "$GITHUB_STEP_SUMMARY"
+      - name: Upload feasibility results
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ocr-feasibility-${{ matrix.os }}-py${{ matrix.python-version }}
+          path: ocr-feasibility-out/

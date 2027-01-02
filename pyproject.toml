@@ -27,6 +27,7 @@ dependencies = [
 
 [project.optional-dependencies]
 web = ["crawl4ai>=0.9.7,<0.10"]
+ocr = ["pyobjc-framework-Vision>=13; sys_platform == 'darwin' and platform_machine == 'arm64'"]
 
 [project.urls]
 Repository = "https://github.com/leclercdriveroftheyear/deepseek-vision"
