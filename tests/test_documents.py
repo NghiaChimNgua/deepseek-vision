@@ -188,6 +188,10 @@ def test_context_names_the_cell_and_warns_only_within_it():
     assert context("paid") == ("A1", True)
     assert context("tax") == ("C1", True)
 
+    text = "The fee is not\nOnly for VIPs"
+    document = Document(1, {1: Part("s", text, [Span(0, 14, "paragraph 1", {}), Span(15, 28, "paragraph 2", {})])}, [])
+    assert context("The fee", "docx") == ("paragraph 1", True)
+
 
 def test_context_in_line_formats_crosses_lines_but_not_paragraphs():
     text = "The supplier shall not\npay the fee.\n\nFreight"
