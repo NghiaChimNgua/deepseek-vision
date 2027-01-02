@@ -166,7 +166,8 @@ async def verify_quotes(path: str, quotes: list[Quote], include_context: bool = 
 
     path: file path (absolute or relative to the document root), http(s) URL, or source ID from discover_sources.
     quotes: list of {"quote": text, "page": optional page number}. At most 200 quotes per call and 2,000 characters
-        each, from one page.
+        each, from one page. A page that the document does not have affects only that quote: it is wrong_page, or
+        not_found if its words are nowhere.
     include_context: also show, for the first context_count matches of each quote, up to 60 characters on each side
         (context_before, context_after; spaces, quote marks and dashes simplified), the original matched_text (cut
         after 2,000 characters, with matched_text_truncated) and its source_location. A call shows at most 200
@@ -189,11 +190,6 @@ async def verify_quotes(path: str, quotes: list[Quote], include_context: bool = 
                 )
         source, document = await sources.open_document(path, None, resolve_document, extract_pages)
         texts = {page: part.text for page, part in document.parts.items()}
-        for number, item in enumerate(quotes, 1):
-            if item.page is not None and not 1 <= item.page <= document.count:
-                raise DocumentError(
-                    f"Quote {number} names page {item.page}, but the document has {document.count} pages."
-                )
         located = None if source.format == "pdf" else document
 
         @page_cache()
