@@ -6,7 +6,7 @@
   "provenance": {
     "kind": "synthetic",
     "license": "MIT",
-    "note": "Invented expense and warranty policy TXT; context expectations written from /tmp/v020/quote-interface.md."
+    "note": "Invented expense and warranty policy plain-text document written for this evaluation suite."
   },
   "document": "policy.txt",
   "tool": "verify_quotes",

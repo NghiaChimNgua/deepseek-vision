@@ -6,7 +6,7 @@
   "provenance": {
     "kind": "synthetic",
     "license": "MIT",
-    "note": "Invented hosting service terms TXT; context expectations written from /tmp/v020/quote-interface.md."
+    "note": "Invented managed hosting service terms plain-text document written for this evaluation suite."
   },
   "document": "terms.txt",
   "tool": "verify_quotes",
