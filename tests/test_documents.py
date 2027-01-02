@@ -173,6 +173,33 @@ def test_locate():
     assert locate(document, {"page": 1, "start": 6, "end": 9}) == [{"page": 1, "location": "B1", "formula": "=A1"}]
 
 
+def test_context_names_the_cell_and_warns_only_within_it():
+    text = "not paid | the fee | except tax\nunless waived"
+    spans = [Span(0, 8, "A1", {}), Span(11, 18, "B1", {}), Span(21, 31, "C1", {}), Span(32, 45, "A2", {})]
+    document = Document(1, {1: Part("s", text, spans)}, [])
+
+    def context(quote, format="xlsx"):
+        (match,) = documents.verify(quote, {1: text}, 1, document)["matches"]
+        found = documents.context(document, match, format)
+        return found["source_location"], found["condition_warning"] is not None
+
+    assert context("the fee") == ("B1", False)
+    assert context("fee | except") == ("B1 to C1", False)
+    assert context("paid") == ("A1", True)
+    assert context("tax") == ("C1", True)
+
+
+def test_context_in_line_formats_crosses_lines_but_not_paragraphs():
+    text = "The supplier shall not\npay the fee.\n\nFreight"
+    spans = [Span(0, 22, "line 1", {}), Span(23, 35, "line 2", {}), Span(37, 44, "line 4", {})]
+    document = Document(1, {1: Part("lines 1-4", text, spans)}, [])
+    for format, warned in (("txt", True), ("md", True), ("docx", False)):
+        found = documents.context(document, {"page": 1, "start": 23, "end": 34}, format)
+        assert found["source_location"] == "line 2"
+        assert (found["condition_warning"] is not None) == warned
+    assert documents.context(document, {"page": 1, "start": 37, "end": 44}, "txt")["condition_warning"] is None
+
+
 def test_importing_the_server_loads_no_crawler_or_parser():
     code = "import sys, deepseek_vision.server; print({'crawl4ai', 'openpyxl', 'docx', 'pptx', 'lxml'} & sys.modules.keys())"
     environment = {name: value for name, value in os.environ.items() if not name.startswith("DEEPSEEK")}

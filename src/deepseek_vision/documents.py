@@ -5,13 +5,13 @@ Other formats than PDF are parsed only in a child process, which is this module 
 
 import re
 import sys
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any, NamedTuple
 
 from .pdf import MAX_PAGE_CHARS, MAX_TEXT_CHARS, DocumentError, child_main, extract_pages, parse_pages, run_child
-from .quotes import verify_quote
+from .quotes import match_context, verify_quote
 
 # Every span becomes objects in the server, outside the limits of the child process.
 MAX_SPANS = 500_000
@@ -67,15 +67,29 @@ def pdf_document(count: int, texts: dict[int, str], warnings: Iterable[str] = ()
 
 def locate(document: Document, match: dict[str, int]) -> list[dict[str, Any]]:
     """Where a match of ``verify_quote`` is, as precisely as the format allows; [] for PDF."""
-    spans = document.parts[match["page"]].spans
-    first = bisect_right(spans, match["start"], key=lambda span: span.end)
     places = []
-    for span in spans[first:]:
-        if span.start >= match["end"]:
-            break
+    for span in _spans_of(document, match):
         detail = {name: span.detail[name] for name in ("formula", "number_format") if name in span.detail}
         places.append({"page": match["page"], "location": span.location} | detail)
     return places
+
+
+def _spans_of(document: Document, match: dict[str, int]) -> list[Span]:
+    spans = document.parts[match["page"]].spans
+    first = bisect_right(spans, match["start"], key=lambda span: span.end)
+    return spans[first : bisect_left(spans, match["end"], first, key=lambda span: span.start)]
+
+
+def context(document: Document, match: dict[str, int], format: str) -> dict[str, Any]:
+    """``match_context`` within the cells or paragraphs of a match, and where the match is."""
+    text, spans = document.parts[match["page"]].text, _spans_of(document, match)
+    low, high = 0, None
+    if spans and format not in ("md", "txt"):  # a line may end inside a sentence
+        low, high = min(spans[0].start, match["start"]), max(spans[-1].end, match["end"])
+    names = list(dict.fromkeys(span.location for span in (*spans[:1], *spans[-1:])))
+    return match_context(text, match["start"], match["end"], low, high) | {
+        "source_location": " to ".join(names) or f"page {match['page']}"
+    }
 
 
 def verify(quote: str, texts: dict[int, str], page: int | None, located: Document | None) -> dict[str, Any]:
