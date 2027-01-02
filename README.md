@@ -7,6 +7,12 @@ path | folder | URL ─► find and identify ─► numbered parts of text ─�
                        (URL: Crawl4AI)      (PDF pages, slides, sheets, ...)       (page, cell, paragraph, source)
 ```
 
+Typical uses:
+
+- Extract the amounts, dates and clauses of an invoice, contract or financial statement, and see for each one whether its quote is really in the document.
+- Recalculate the totals that DeepSeek finds in a workbook or invoice, and report the ones that do not add up.
+- List the documents of a website or folder, and read them without DeepSeek.
+
 | Format | One "page" is | Locations of a quote |
 |---|---|---|
 | PDF | a page | page and character offsets |
@@ -21,8 +27,10 @@ path | folder | URL ─► find and identify ─► numbered parts of text ─�
 
 Requires Python 3.11 or newer and [uv](https://docs.astral.sh/uv/). The `web` extra needs Python 3.11 to 3.14; uv uses 3.13 here.
 
+Tested on Ubuntu with Python 3.11 (`ubuntu-latest`, on every change) and, by hand, on macOS with Python 3.11 and 3.13. Windows and other Python versions were not tested.
+
 ```sh
-git clone https://github.com/NghiaChimNgua/deepseek-vision.git
+git clone https://github.com/leclercdriveroftheyear/deepseek-vision.git
 cd deepseek-vision
 uv sync                # local files
 uv sync --extra web    # local files and URLs (about 600 MB)
@@ -152,7 +160,7 @@ PDFs only. Returns one PNG with up to 20 labelled page thumbnails. Example: `{"p
 
 ### `render_page_zoom(path, page, dpi=200)`
 
-PDFs only. Returns one page as a PNG, at 72 to 400 dpi. A large page gets a lower resolution, because the image has at most 16 million pixels: about 290 dpi for A3 and 100 dpi for A0. Example: `{"path": "scan.pdf", "page": 3, "dpi": 300}`.
+PDFs only. Returns one page as a PNG, at 72 to 400 dpi. A large page gets a lower resolution, because the image has at most 16 million pixels, and 8,192 on each side: about 290 dpi for A3 and 100 dpi for A0. Example: `{"path": "scan.pdf", "page": 3, "dpi": 300}`.
 
 ### `verify_quotes(path, quotes)`
 
@@ -183,7 +191,7 @@ PDFs only. Returns one page as a PNG, at 72 to 400 dpi. A large page gets a lowe
 Web pages are untrusted. Crawling runs in a separate process that does not get your API key or other environment variables, and every request, including redirects and what a page loads in the browser, goes through one filter:
 
 - Only `http` and `https`, on ports 80, 443, 8080 and 8443, and only to public addresses. Localhost, private networks and names that resolve to them are refused. The filter connects to the address it checked, so a name cannot change in between. `DEEPSEEK_VISION_PRIVATE_HOSTS` makes exceptions, and then every crawled page can reach those addresses too, so list only what you need.
-- No logins, no URLs with a password, and none of your cookies. With `render_js`, cookies that a site sets are kept until that crawl ends. The user agent is `deepseek-vision/0.2`, and `robots.txt` is respected. There is no attempt to get past bot protection.
+- No logins, no URLs with a password, and none of your cookies. With `render_js`, cookies that a site sets are kept until that crawl ends. The user agent is `deepseek-vision/` and the version, such as `deepseek-vision/0.2.0`, and `robots.txt` is respected. There is no attempt to get past bot protection.
 - The browser runs only for `render_js`, always with its sandbox; if the sandbox cannot start, you get an error.
 - Links to other hosts are not followed unless you name them in `allowed_domains`.
 
@@ -197,7 +205,7 @@ These controls are tested against local fixtures. They do not protect against an
 |---|---|
 | One crawl | depth 5, 100 pages and 100 documents, 1,000 linked documents listed, 300 s, 200 MB of downloads, 2 GB of memory with the browser, 3 pages at once; one crawl at a time |
 | One download | 50 MB; an HTML page 10 MB |
-| Downloads kept | 500 MB; then the oldest are removed |
+| Downloads and source IDs kept | 500 MB and 5,000 IDs; then the oldest are removed |
 | Folder search | depth 5, 100 files listed, 10,000 entries looked at |
 | File hash (`sha256`) | files up to 200 MB; larger ones have no hash |
 | Reading a file | 20 s and 1 GB of memory, in a separate process; one file at a time |
