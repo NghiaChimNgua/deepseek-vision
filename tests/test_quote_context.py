@@ -1440,3 +1440,122 @@ async def test_without_include_context_matches_base_commit(root):
                 assert not (forbidden_result_keys & item.keys())
                 for m in item["matches"]:
                     assert not (forbidden_match_keys & m.keys())
+
+
+# ---------------------------------------------------------------------------
+# 13. Regression tests for QA findings selected for fixing (F1–F8)
+# ---------------------------------------------------------------------------
+
+
+async def test_regression_f1_contraction_split_by_line_end_hyphen(root):
+    """F1: contractions split across a line-end hyphen ('does-\\nn't', 'would-\\nn't') must warn."""
+    office_fixtures.make_txt(
+        root / "reg_f1.txt",
+        "The Supplier does-\nn't pay the fee.\n\nThe Buyer would-\nn't waive damages.\n",
+    )
+    res = await verify("reg_f1.txt", ["pay the fee", "waive damages"], include_context=True)
+    m1, m2 = res["results"][0]["matches"][0], res["results"][1]["matches"][0]
+    assert_context_shape(m1)
+    assert_context_shape(m2)
+    assert "does-n't" in m1["context_before"]
+    assert "would-n't" in m2["context_before"]
+    assert_warns(m1, tokens=NEGATION_TOKENS, position="before")
+    assert_warns(m2, tokens=NEGATION_TOKENS, position="before")
+
+
+async def test_regression_f2_lookahead_does_not_cross_paragraph_boundary(root):
+    """F2: 'Only' or 'Limited to' starting the next paragraph must not suppress 'not' in the current paragraph."""
+    office_fixtures.make_txt(
+        root / "reg_f2.txt",
+        "This fee is not\n\nOnly for VIPs.\n\nThis charge is not\n\nLimited to Europe.\n",
+    )
+    res_txt = await verify("reg_f2.txt", ["This fee", "This charge"], include_context=True)
+    for item in res_txt["results"]:
+        m = item["matches"][0]
+        assert_context_shape(m)
+        assert_warns(m, tokens=NEGATION_TOKENS, position="after")
+
+    make_docx_simple(root / "reg_f2.docx", paragraphs=["This fee is not", "Only certified vendors apply."])
+    res_docx = await verify("reg_f2.docx", ["This fee"], include_context=True)
+    m_docx = res_docx["results"][0]["matches"][0]
+    assert_context_shape(m_docx)
+    assert_warns(m_docx, tokens=NEGATION_TOKENS, position="after")
+
+    office_fixtures.make_html(
+        root / "reg_f2.html",
+        "<html><body><p>This fee is not</p><p>Only for VIPs</p></body></html>",
+    )
+    res_html = await verify("reg_f2.html", ["This fee"], include_context=True)
+    m_html = res_html["results"][0]["matches"][0]
+    assert_context_shape(m_html)
+    assert_warns(m_html, tokens=NEGATION_TOKENS, position="after")
+
+
+async def test_regression_f3_wrapped_three_digit_number_not_list_marker(root):
+    """F3: a wrapped sentence ending in a 3-digit number + period ('\\n500. ') is not a list marker."""
+    office_fixtures.make_txt(root / "reg_f3.txt", "The Buyer shall not pay more than\n500. Payment is monthly.\n")
+    res = await verify("reg_f3.txt", ["500"], include_context=True)
+    m = res["results"][0]["matches"][0]
+    assert_context_shape(m)
+    assert_warns(m, tokens=NEGATION_TOKENS, position="before")
+
+
+async def test_regression_f4_cannot_only_warns(root):
+    """F4: 'cannot' always warns, even before 'only' (unlike 'not only ... but also')."""
+    office_fixtures.make_txt(root / "reg_f4.txt", "The Supplier cannot only deliver partial orders.\n")
+    res = await verify("reg_f4.txt", ["deliver partial orders"], include_context=True)
+    m = res["results"][0]["matches"][0]
+    assert_context_shape(m)
+    assert_warns(m, tokens=NEGATION_TOKENS, position="before")
+
+
+async def test_regression_f5_not_for_sale_and_not_for_resale_warn(root):
+    """F5: only 'not-for-profit' is skipped; 'not-for-sale' and 'not-for-resale' still warn."""
+    office_fixtures.make_txt(
+        root / "reg_f5.txt",
+        "These items are not-for-sale in Europe.\n\nThese items are not-for-resale in Europe.\n",
+    )
+    res = await verify("reg_f5.txt", ["in Europe"], include_context=True)
+    m_sale, m_resale = res["results"][0]["matches"]
+    assert_context_shape(m_sale)
+    assert_context_shape(m_resale)
+    assert_warns(m_sale, tokens=NEGATION_TOKENS, position="before")
+    assert_warns(m_resale, tokens=NEGATION_TOKENS, position="before")
+
+
+async def test_regression_f6_can_not_counts_as_not(root):
+    """F6: 'can not' counts as 'not', so quoting 'not pay the fee' does not falsely warn 'not (before)'."""
+    office_fixtures.make_txt(root / "reg_f6.txt", "The Buyer can not pay the fee.\n")
+    res = await verify("reg_f6.txt", ["not pay the fee", "pay the fee"], include_context=True)
+    m_with_not = res["results"][0]["matches"][0]
+    m_without_not = res["results"][1]["matches"][0]
+    assert_context_shape(m_with_not)
+    assert_context_shape(m_without_not)
+    assert m_with_not["condition_warning"] is None
+    assert_warns(m_without_not, tokens=NEGATION_TOKENS, position="before")
+
+
+async def test_regression_f7_uppercase_semicolon_and_or_inline_marker(root):
+    """F7: uppercase '; AND (b)' and '; OR (b)' end the sentence just like lowercase '; and (b)'."""
+    office_fixtures.make_txt(
+        root / "reg_f7.txt",
+        "The fee is $500; AND (b) except for rush orders.\n\nThe fee is $500; OR (b) unless waived.\n",
+    )
+    res = await verify("reg_f7.txt", ["The fee is $500"], include_context=True)
+    m_and, m_or = res["results"][0]["matches"]
+    assert_context_shape(m_and)
+    assert_context_shape(m_or)
+    assert m_and["condition_warning"] is None
+    assert m_or["condition_warning"] is None
+
+
+async def test_regression_f8_bullet_without_space_breaks_list_item(root):
+    """F8: bullet '•' without a trailing space still separates list items."""
+    office_fixtures.make_txt(
+        root / "reg_f8.txt",
+        "\u2022Not refundable\n\u2022Standard freight included\n\u2022Except rush\n",
+    )
+    res = await verify("reg_f8.txt", ["Standard freight included"], include_context=True)
+    m = res["results"][0]["matches"][0]
+    assert_context_shape(m)
+    assert m["condition_warning"] is None
