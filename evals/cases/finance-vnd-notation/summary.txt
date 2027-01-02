@@ -1,0 +1,12 @@
+BẢNG TỔNG HỢP CHI PHÍ QUÝ 4/2026
+Đơn vị: Công ty TNHH Bình Minh
+
+Mục A - Chi phí giao nhận (định dạng dấu phẩy hàng nghìn):
+Chi phí vận chuyển: 1,500,000 đồng
+Phí đóng gói: 750,000 đ
+Tổng cộng mục A: 2,250,000 VND
+
+Mục B - Chi phí bảo trì (định dạng dấu chấm hàng nghìn):
+Dịch vụ bảo trì: 1.500.000 đ
+Phụ tùng thay thế: 500.000 đ
+Tổng cộng mục B: 2.000.000 đ

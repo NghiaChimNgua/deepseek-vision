@@ -1,0 +1,36 @@
+{
+  "schema_version": 1,
+  "id": "html-nested-table",
+  "title": "Nested and indented HTML table unwraps outer layout shell and keeps interior empty cells as '|  |'",
+  "category": "html",
+  "provenance": {
+    "kind": "synthetic",
+    "license": "MIT",
+    "note": "Invented HTML operations report with a nested data table inside a layout table, indented sub-rows, and an empty interior cell."
+  },
+  "document": "report.html",
+  "tool": "read_source",
+  "pages": null,
+  "expect": {
+    "page_count": 1,
+    "pages": [
+      1
+    ],
+    "pages_without_text": [],
+    "parts": {
+      "1": "blocks 1-9"
+    },
+    "text_in_order": [
+      "Regional Operations Report",
+      "Summary",
+      "Unaudited quarterly dispatch counts by warehouse.",
+      "Warehouse Breakdown",
+      "Site | Q1 Units | Q2 Units",
+      "North Region | 1,200 | 1,450",
+      "Warehouse A |  | 950",
+      "Warehouse B | 1,200 | 500",
+      "Total Dispatched | 1,200 | 1,450"
+    ],
+    "warnings": []
+  }
+}

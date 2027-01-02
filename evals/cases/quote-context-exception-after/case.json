@@ -1,0 +1,75 @@
+{
+  "schema_version": 1,
+  "id": "quote-context-exception-after",
+  "title": "verify_quotes with include_context flags 'unless' and 'except' immediately following verified quotes",
+  "category": "quote_context",
+  "provenance": {
+    "kind": "synthetic",
+    "license": "MIT",
+    "note": "Invented expense and warranty policy TXT; context expectations written from /tmp/v020/quote-interface.md."
+  },
+  "document": "policy.txt",
+  "tool": "verify_quotes",
+  "quotes": [
+    {
+      "quote": "All seminar registration fees are refundable in full",
+      "page": 1
+    },
+    {
+      "quote": "Approved travel receipts are reimbursed within 10 business days",
+      "page": 1
+    },
+    {
+      "quote": "Standard warranty covers all hardware components for 24 months",
+      "page": 1
+    }
+  ],
+  "include_context": true,
+  "expect": {
+    "page_count": 1,
+    "results": [
+      {
+        "status": "verified",
+        "match_count": 1,
+        "context_count": 1,
+        "matches": [
+          {
+            "page": 1,
+            "context_before": "EXPENSE POLICY (2026)",
+            "matched_text": "All seminar registration fees are refundable in full",
+            "source_location": "line 3",
+            "condition_warning": "In the same sentence, outside the quote: \"unless\" (after). Check whether it limits the quote."
+          }
+        ]
+      },
+      {
+        "status": "verified",
+        "match_count": 1,
+        "context_count": 1,
+        "matches": [
+          {
+            "page": 1,
+            "matched_text": "Approved travel receipts are reimbursed within 10 business days",
+            "source_location": "line 4",
+            "condition_warning": null
+          }
+        ]
+      },
+      {
+        "status": "verified",
+        "match_count": 1,
+        "context_count": 1,
+        "matches": [
+          {
+            "page": 1,
+            "matched_text": "Standard warranty covers all hardware components for 24 months",
+            "context_after": ", except batteries and consumable seals.",
+            "source_location": "line 5",
+            "condition_warning": "In the same sentence, outside the quote: \"except\" (after). Check whether it limits the quote."
+          }
+        ]
+      }
+    ],
+    "warnings": []
+  }
+}
