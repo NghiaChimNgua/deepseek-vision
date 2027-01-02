@@ -182,7 +182,7 @@ With `include_context: true`, `verify_quotes` also shows the words around each m
 {"page": 1, "start": 48, "end": 75, "context_before": "Unless agreed otherwise, the Supplier shall not", "matched_text": "pay the fee\r\nwithin 30 days", "context_after": ".", "condition_warning": "In the same sentence, outside the quote: \"unless\" (before), \"not\" (before). Check whether it limits the quote.", "source_location": "page 1"}
 ```
 
-`condition_warning` names a "not", "except", "unless", "excluding", "subject to" or "provided that" in the same sentence, outside the quote but within that context. It never changes the status. It is a hint, not proof: a PDF heading or table row that runs into the next line can cause a false one. `null` is no clearance: other words ("no", "without", "only"), other languages and words farther away are not checked.
+`condition_warning` names a "not", "except", "unless", "excluding", "subject to" or "provided that" in the same sentence, outside the quote but within that context. It never changes the status. It is a hint, not proof: a PDF heading or table row that runs into the next line can cause a false one. `null` is no clearance: a listed word that the quote itself contains, other words ("no", "without", "only"), other languages and words farther away are not checked.
 
 Limits: 200 contexts per call, shared evenly among the quotes (`context_count` tells how many each got, and a warning says if some are missing); `matched_text` is cut after 2,000 characters, with `matched_text_truncated`.
 

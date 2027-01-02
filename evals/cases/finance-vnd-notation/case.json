@@ -6,7 +6,7 @@
   "provenance": {
     "kind": "synthetic",
     "license": "MIT",
-    "note": "Invented Vietnamese expense summary; dot-thousands amounts (1.500.000 đ) being unverifiable is a documented README limitation."
+    "note": "Invented Vietnamese expense summary; dot-thousands amounts (1.500.000 đ) being unverifiable is a documented README limitation. The sums of section C mix đồng or đ with USD, so they are unverifiable only if both marks are read as a currency."
   },
   "document": "summary.txt",
   "tool": "extract_document",
@@ -87,6 +87,48 @@
           "page": 1,
           "quote": "Tổng cộng mục B: 2.000.000 đ"
         }
+      },
+      {
+        "name": "consulting_and_software",
+        "operation": "sum",
+        "operands": [
+          {
+            "value": "900,000",
+            "page": 1,
+            "quote": "Phí tư vấn: 900,000 đồng"
+          },
+          {
+            "value": "100",
+            "page": 1,
+            "quote": "Phí phần mềm: 100 USD"
+          }
+        ],
+        "result": {
+          "value": "900,100",
+          "page": 1,
+          "quote": "Cộng phí tư vấn và phần mềm: 900,100"
+        }
+      },
+      {
+        "name": "inspection_and_translation",
+        "operation": "sum",
+        "operands": [
+          {
+            "value": "400,000",
+            "page": 1,
+            "quote": "Phí kiểm định: 400,000 đ"
+          },
+          {
+            "value": "50",
+            "page": 1,
+            "quote": "Phí dịch thuật: 50 USD"
+          }
+        ],
+        "result": {
+          "value": "400,050",
+          "page": 1,
+          "quote": "Cộng phí kiểm định và dịch thuật: 400,050"
+        }
       }
     ],
     "discrepancies": []
@@ -129,6 +171,18 @@
       },
       {
         "name": "Tổng cộng mục B",
+        "operation": "sum",
+        "computed": null,
+        "status": "unverifiable"
+      },
+      {
+        "name": "consulting_and_software",
+        "operation": "sum",
+        "computed": null,
+        "status": "unverifiable"
+      },
+      {
+        "name": "inspection_and_translation",
         "operation": "sum",
         "computed": null,
         "status": "unverifiable"

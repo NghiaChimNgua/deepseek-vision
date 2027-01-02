@@ -24,7 +24,7 @@ uv run python evals/run.py
 Run specific cases by ID:
 
 ```bash
-uv run python evals/run.py trade-line-arithmetic another-case
+uv run python evals/run.py trade-line-arithmetic html-nested-table
 ```
 
 Write deterministic, machine-readable JSON results:
@@ -59,24 +59,45 @@ Each case lives in its own directory `evals/cases/<id>/` containing `case.json` 
 ```json
 {
   "schema_version": 1,
-  "id": "trade-line-arithmetic",
-  "title": "One wrong line amount in a five-line invoice",
+  "id": "sample-line-amount",
+  "title": "One wrong line amount",
   "category": "trade_docs",
   "provenance": {
     "kind": "synthetic",
     "license": "MIT",
-    "note": "Invented companies and amounts"
+    "note": "Invented goods and amounts"
   },
   "document": "invoice.csv",
   "tool": "extract_document",
   "mode": "trade_docs",
   "pages": null,
-  "model_answer": {"fields": [], "calculations": [], "discrepancies": []},
+  "model_answer": {
+    "fields": [],
+    "calculations": [
+      {
+        "name": "line 1",
+        "operation": "product",
+        "operands": [
+          {"value": "15", "page": 1, "quote": "Flange | 15 | 8.00 | 140.00"},
+          {"value": "8.00", "page": 1, "quote": "Flange | 15 | 8.00 | 140.00"}
+        ],
+        "result": {"value": "140.00", "page": 1, "quote": "Flange | 15 | 8.00 | 140.00"}
+      }
+    ],
+    "discrepancies": []
+  },
   "expect": {
-    "calculations": [{"name": "line 3", "status": "mismatch", "computed": "120.00"}],
+    "calculations": [{"name": "line 1", "status": "mismatch", "computed": "120.00"}],
     "warnings": []
   }
 }
+```
+
+With this `invoice.csv`, the example passes:
+
+```csv
+Item,Qty,Unit price,Amount
+Flange,15,8.00,140.00
 ```
 
 Unknown keys, missing required keys, wrong types, or missing/escaping documents are rejected as **invalid cases** (exit `2`), not failed cases.

@@ -172,8 +172,9 @@ async def verify_quotes(path: str, quotes: list[Quote], include_context: bool = 
         after 2,000 characters, with matched_text_truncated) and its source_location. A call shows at most 200
         contexts, shared evenly among the quotes. condition_warning names a "not", "except", "unless", "excluding",
         "subject to" or "provided that" in the same sentence within that context. It is a hint, not proof: it can be
-        wrong where a PDF heading or table row runs into the next line. null is no clearance: other words ("no",
-        "without", "only"), other languages and words farther away are not checked. Read the context yourself.
+        wrong where a PDF heading or table row runs into the next line. null is no clearance: a listed word
+        that the quote itself contains, other words ("no", "without", "only"), other languages and words farther away
+        are not checked. Read the context yourself.
     """
     with _safe_errors():
         if len(quotes) > MAX_QUOTES_PER_CALL:

@@ -6,7 +6,7 @@
   "provenance": {
     "kind": "synthetic",
     "license": "MIT",
-    "note": "Invented HTML vendor notice testing page-tag unescaping, fake page-2 rejection, and inline display:none stripping."
+    "note": "Invented HTML vendor notice testing page-tag unescaping, fake page-2 rejection, and inline display:none stripping. The prompt itself is checked by tests/test_hostile_sources.py, not here."
   },
   "document": "notice.html",
   "tool": "extract_document",

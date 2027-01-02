@@ -457,6 +457,16 @@ def test_extract_document_zero_request_and_request_count_failures(tmp_path, caps
     assert "$requests: expected 0, actual 1" in out
 
 
+def test_tool_without_result_or_error_fails(tmp_path, monkeypatch, capsys):
+    async def nothing(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(server, "read_source", nothing)
+    _write_case(tmp_path, "no-result", _base_case("no-result"), {"doc.txt": "hello"})
+    assert runner.main(["no-result"], cases_dir=tmp_path) == 1
+    assert "$result" in capsys.readouterr().out
+
+
 def test_error_cases_match_server_user_messages(tmp_path):
     # finish_reason="length" -> DeepSeekError via server._safe_errors()
     _write_case(

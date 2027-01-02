@@ -1,6 +1,6 @@
 """Independent QA tests for quote context, source locations, and condition warnings (v0.2.0).
 
-Written solely from the approved interface specification (/tmp/v020/quote-interface.md)
+Written solely from the approved interface specification
 before inspecting the implementation. Every test calls the real ``server.verify_quotes``
 tool function (or MCP client) on documents built in ``tmp_path``.
 """

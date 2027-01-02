@@ -280,7 +280,9 @@ async def run_case(case: dict[str, Any], cases_dir: Path) -> dict[str, Any]:
                 diffs.append({"path": "error", "expected": expect["error"], "actual": _scrub(error)})
         elif error is not None:
             diffs.append({"path": "error", "expected": None, "actual": _scrub(error)})
-        elif result is not None:
+        elif result is None:
+            diffs.append({"path": "$result", "expected": "a result or an error", "actual": None})
+        else:
             diffs.extend(compare_expect(expect, result))
 
     return {"id": case["id"], "category": case["category"], "tool": tool, "passed": not diffs, "differences": diffs}
