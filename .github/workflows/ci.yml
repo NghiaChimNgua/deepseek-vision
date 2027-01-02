@@ -12,6 +12,11 @@ jobs:
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        # 3.11 is the lowest version that pyproject.toml supports; 3.13 is .python-version.
+        python-version: ["3.11", "3.13"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -19,8 +24,12 @@ jobs:
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: "0.12.18"
-          python-version: "3.11" # the lowest version that pyproject.toml supports
+          python-version: ${{ matrix.python-version }}
           enable-cache: false
+      # Pinned because Ruff 0.16+ turns on additional default rules; settings live in pyproject.toml.
+      - run: |
+          uvx ruff@0.15.0 check .
+          uvx ruff@0.15.0 format --check .
       - run: uv sync --locked --all-extras
       # For the test of a page that needs JavaScript
       - run: uv run --locked --all-extras playwright install --with-deps chromium
