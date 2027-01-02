@@ -27,7 +27,7 @@ Typical uses:
 
 Requires Python 3.11 or newer and [uv](https://docs.astral.sh/uv/). The `web` extra needs Python 3.11 to 3.14; uv uses 3.13 here.
 
-Tested on Ubuntu with Python 3.11 and 3.13 (`ubuntu-latest`, on every change) and, by hand, on macOS (Apple silicon) with Python 3.11, 3.12, 3.13 and 3.14. Windows was not tested.
+Tested on Ubuntu 26.04 (`ubuntu-latest`) with Python 3.11.16 and 3.13, on every change, and by hand on macOS (Apple silicon) with Python 3.11, 3.12, 3.13 and 3.14. Windows was not tested, and some parts are likely to fail there.
 
 ```sh
 git clone https://github.com/leclercdriveroftheyear/deepseek-vision.git
@@ -218,7 +218,7 @@ These controls are tested against local fixtures. They do not protect against an
 | Downloads and source IDs kept | 500 MB and 5,000 IDs; then the oldest are removed |
 | Folder search | depth 5, 100 files listed, 10,000 entries looked at |
 | File hash (`sha256`) | files up to 200 MB; larger ones have no hash |
-| Reading a file | 20 s and 1 GB of memory, in a separate process; one file at a time |
+| Reading a file | 20 s and 1 GB of memory (no memory limit on Windows), in a separate process; one file at a time |
 | Text | 200,000 characters per page or part, 20 million per document |
 | One part (other formats than PDF and slides) | ends after 150 rows or paragraphs, or 20,000 characters |
 | Other formats than PDF | 50 MB per file, 500,000 cells or paragraphs per call; Office files 5,000 members and 300 MB unpacked; 200,000 cells per worksheet; 500 slides |
@@ -253,7 +253,7 @@ Files over a limit are refused with an error, not truncated. The exceptions say 
 - A quote cannot cross a page break, or the end of a numbered part. `verify_quotes` accepts at most 200 quotes per call and 2,000 characters per quote, and returns at most 20 matches per quote (with `match_count` giving the total).
 - Two-column pages can be read in mixed order, which breaks quotes that span lines. Check them with `render_page_zoom`.
 - A quote that leaves out a leading or trailing minus sign or accounting brackets of its amount is usually `not_found` (quote `($500.00)`, not `$500.00`). Deliberate exceptions are bracketed rates (`(8%)`), plain counts before a lowercase word (`thirty (30) days`), ranges (`10 - 100`), and list bullets (`- 500 units`).
-- Each PDF is read and rendered in a separate process that is stopped with an error after 20 seconds or 1 GB of memory. On Windows, only the time limit applies. Calls wait for each other, so parallel calls on slow files take longer. The limits do not protect against an unknown security hole in PDFium.
+- Each PDF is read and rendered in a separate process that is stopped with an error after 20 seconds or 1 GB of memory. On Windows, the memory limit is missing for every format, not only for PDFs; the time limit still applies. Calls wait for each other, so parallel calls on slow files take longer. The limits do not protect against an unknown security hole in PDFium.
 - A PDF is refused, never truncated, if one selected page has more than 200,000 characters of text, or all selected pages together more than 20 million. Leave out the long page or select fewer pages. `verify_quotes` always reads all pages, so there you must remove the page from the PDF or split the PDF.
 - Matching quotes runs in the server and has no time or memory limit of its own. In tests with PDFs of 13 and 20 million characters, checking one quote took 9 and 19 seconds, 200 quotes took 15 and 21 seconds, and the server used up to about 450 MB of memory. Hostile text within the limits can still take about a minute for one quote and 1.5 GB of memory. A text file full of characters that Unicode expands is worse: 3.2 million of them took 32 seconds.
 - A `match` covers only the numbers the model cited. A missing line item can cause a false `mismatch`.
