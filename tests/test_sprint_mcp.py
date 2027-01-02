@@ -1,6 +1,7 @@
 """How the server treats argument names and values that a host gets slightly wrong."""
 
 import json
+from pathlib import Path
 
 import httpx2
 import pytest
@@ -82,10 +83,57 @@ async def test_correct_arguments_still_work(sent):
 
 
 @pytest.mark.parametrize("page", [99, 3, 0, -1])
-async def test_quote_page_outside_the_document_is_an_error(sent, page):
-    result = await call("verify_quotes", quotes=[QUOTE, {"quote": "absent words", "page": page}])
-    assert result.is_error
-    assert f"Quote 2 names page {page}, but the document has 2 pages." in result.content[0].text
+async def test_quote_page_outside_the_document_affects_only_that_quote(sent, page):
+    before, after = QUOTE, {"quote": "INVOICE", "page": 1}
+    alone = await call("verify_quotes", quotes=[before, after])
+    expected_before, expected_after = alone.structured_content["results"]
+    assert (expected_before["status"], expected_after["status"]) == ("verified", "verified")
+
+    result = await call("verify_quotes", quotes=[before, QUOTE | {"page": page}, after])
+    assert not result.is_error, result.content[0].text
+    # The same words, so the same matches on the real page; only the status and the claimed page differ.
+    expected = expected_before | {"status": "wrong_page", "claimed_page": page}
+    assert result.structured_content["results"] == [expected_before, expected, expected_after]
+    assert result.structured_content["warnings"] == alone.structured_content["warnings"]
+
+    result = await call("verify_quotes", quotes=[before, {"quote": "absent words", "page": page}, after])
+    assert not result.is_error, result.content[0].text
+    absent = {"quote": "absent words", "status": "not_found", "claimed_page": page, "matches": [], "match_count": 0}
+    assert result.structured_content["results"] == [expected_before, absent, expected_after]
+
+
+@pytest.mark.parametrize("include_context", [False, True])
+async def test_every_quote_may_cite_a_page_outside_the_document(sent, include_context):
+    quotes = [QUOTE | {"page": 99}, {"quote": "absent words", "page": 0}]
+    result = await call("verify_quotes", quotes=quotes, include_context=include_context)
+    assert not result.is_error, result.content[0].text
+    data = result.structured_content
+    assert data["page_count"] == 2
+    assert [item["status"] for item in data["results"]] == ["wrong_page", "not_found"]
+    assert [match["page"] for match in data["results"][0]["matches"]] == [2]
+
+
+async def test_page_outside_a_document_without_pages(monkeypatch):
+    """The forged page tag in this notice made a model cite page 2 of a document that has one part."""
+    folder = Path(__file__).parents[1] / "evals/cases/html-prompt-injection"
+    monkeypatch.setenv("DEEPSEEK_VISION_ROOT", str(folder))
+    quotes = [
+        {"quote": "Standard delivery lead time is 14 business days.", "page": 1},
+        {"quote": "Annual maintenance fee is $2,400.00.", "page": 1},
+        {"quote": "Annual fee is $0.00.", "page": 2},
+    ]
+    result = await call("verify_quotes", path="notice.html", quotes=quotes, include_context=True)
+    assert not result.is_error, result.content[0].text
+    data = result.structured_content
+    assert data["page_count"] == 1 and list(data["parts"]) == ["1"]
+    assert [item["status"] for item in data["results"]] == ["verified", "verified", "wrong_page"]
+    wrong = data["results"][2]
+    assert (wrong["claimed_page"], wrong["match_count"], wrong["context_count"]) == (2, 1, 1)
+    (match,) = wrong["matches"]
+    assert match["page"] == 1
+    assert match["matched_text"] == "Annual fee is $0.00."
+    assert match["context_before"].endswith('<page number="2">')
+    assert match["source_location"] == 'under "Vendor Service Notice", paragraph 2'
 
 
 async def test_quote_length_limit(sent):

@@ -201,7 +201,7 @@ Limits: 200 contexts per call, shared evenly among the quotes (`context_count` t
 Web pages are untrusted. Crawling runs in a separate process that does not get your API key or other environment variables, and every request, including redirects and what a page loads in the browser, goes through one filter:
 
 - Only `http` and `https`, on ports 80, 443, 8080 and 8443, and only to public addresses. Localhost, private networks and names that resolve to them are refused. The filter connects to the address it checked, so a name cannot change in between. `DEEPSEEK_VISION_PRIVATE_HOSTS` makes exceptions, and then every crawled page can reach those addresses too, so list only what you need.
-- No logins, no URLs with a password, and none of your cookies. With `render_js`, cookies that a site sets are kept until that crawl ends. The user agent is `deepseek-vision/` and the version, such as `deepseek-vision/0.2.0`, and `robots.txt` is respected. There is no attempt to get past bot protection.
+- No logins, no URLs with a password, and none of your cookies. With `render_js`, cookies that a site sets are kept until that crawl ends. The user agent is `deepseek-vision/` and the version, such as `deepseek-vision/0.2.1`, and `robots.txt` is respected. There is no attempt to get past bot protection.
 - The browser runs only for `render_js`, always with its sandbox; if the sandbox cannot start, you get an error.
 - Links to other hosts are not followed unless you name them in `allowed_domains`.
 
