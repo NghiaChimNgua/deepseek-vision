@@ -1,5 +1,6 @@
 import importlib.util
 import json
+import logging
 import os
 import re
 import subprocess
@@ -542,6 +543,40 @@ def test_include_context_forwarding_and_unsupported_handling(tmp_path, monkeypat
 def test_cli_subprocess_wrong_usage_exits_2():
     done = subprocess.run([sys.executable, str(RUN_PATH), "--not-a-flag"], capture_output=True, text=True, timeout=30)
     assert done.returncode == 2
+
+
+def test_runner_does_not_log_deepseek_api_address(tmp_path, caplog, capsys):
+    _write_case(
+        tmp_path,
+        "silent-http",
+        _base_case(
+            "silent-http",
+            tool="extract_document",
+            mode="general",
+            model_answer={"fields": [], "calculations": [], "discrepancies": []},
+            expect={"fields": [], "warnings": []},
+        ),
+        {"doc.txt": "Total $10"},
+    )
+    with caplog.at_level(logging.INFO):
+        assert runner.main(["silent-http"], cases_dir=tmp_path) == 0
+    captured = capsys.readouterr()
+    assert "api.deepseek.com" not in caplog.text
+    assert "api.deepseek.com" not in captured.out
+    assert "api.deepseek.com" not in captured.err
+
+    # Also verify via a fresh subprocess with root INFO logging enabled (like CLI runs after mcp import).
+    script = (
+        f"import importlib.util, logging; from pathlib import Path; "
+        f"logging.basicConfig(level=logging.INFO); "
+        f"spec = importlib.util.spec_from_file_location('r', {str(RUN_PATH)!r}); "
+        f"m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m); "
+        f"raise SystemExit(m.main(['silent-http'], cases_dir=Path({str(tmp_path)!r})))"
+    )
+    done = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=30)
+    assert done.returncode == 0
+    assert "api.deepseek.com" not in done.stdout
+    assert "api.deepseek.com" not in done.stderr
 
 
 # --- CI coverage of all golden cases in evals/cases -------------------------

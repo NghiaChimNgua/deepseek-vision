@@ -1,6 +1,6 @@
 # Offline Evaluations
 
-`evals/run.py` runs golden cases in `evals/cases/` against the real tool functions of `deepseek-vision` (`extract.extract_document`, `server.verify_quotes`, and `server.read_source`) without contacting the network or the live DeepSeek API.
+`evals/run.py` runs golden cases in `evals/cases/` against the real tool functions of `deepseek-vision` (`extract.extract_document`, `server.verify_quotes`, and `server.read_source`). Every DeepSeek answer is simulated in-process and no request leaves the computer.
 
 ## What this measures (and does not measure)
 
@@ -11,7 +11,7 @@
 - Warnings and user-facing error messages (as seen by an MCP host through `server._safe_errors()`).
 
 **What it does NOT measure:**
-- **How well DeepSeek reads documents.** For `extract_document` cases, `model_answer` is a hand-written simulated DeepSeek response delivered through `httpx2.MockTransport`. This runner does not evaluate prompt quality, model accuracy, or live API behavior, and it intentionally has no live mode.
+- **How well DeepSeek reads documents.** For `extract_document` cases, the DeepSeek answer (`model_answer`) is simulated by hand and delivered in-process through `httpx2.MockTransport` — no request leaves the computer and no money is spent. This runner does not evaluate prompt quality, model accuracy, or live API behavior, and it intentionally has no live mode.
 
 ## How to run
 

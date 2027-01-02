@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import inspect
 import json
+import logging
 import os
 import re
 import sys
@@ -65,90 +65,77 @@ def _scrub(value: Any) -> Any:
 def validate_case(case_dir: Path) -> dict[str, Any]:
     """Load and strictly validate ``case_dir / 'case.json'`` against schema version 1."""
     cid, root = case_dir.name, case_dir.resolve()
+
+    def check(condition: bool, message: str) -> None:
+        _require(condition, f"{cid}: {message}")
+
     case_file = case_dir / "case.json"
-    _require(case_file.is_file() and case_file.resolve().is_relative_to(root), f"{cid}: missing case.json")
+    check(case_file.is_file() and case_file.resolve().is_relative_to(root), "missing case.json")
     try:
         data = json.loads(case_file.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise InvalidCaseError(f"{cid}: invalid JSON in case.json ({exc})") from None
-    _require(isinstance(data, dict), f"{cid}: case.json must be a JSON object")
+    check(isinstance(data, dict), "case.json must be a JSON object")
 
     tool = data.get("tool")
-    _require(isinstance(tool, str) and tool in TOOL_KEYS, f"{cid}: tool must be one of {', '.join(sorted(TOOL_KEYS))}")
+    check(isinstance(tool, str) and tool in TOOL_KEYS, f"tool must be one of {', '.join(sorted(TOOL_KEYS))}")
     tool_req, tool_opt = TOOL_KEYS[tool]
     _check_keys(f"{cid}:", data, BASE_KEYS | tool_req, BASE_KEYS | tool_req | tool_opt)
 
-    _require(
-        type(data["schema_version"]) is int and data["schema_version"] == SCHEMA_VERSION,
-        f"{cid}: schema_version must be {SCHEMA_VERSION}",
-    )
-    _require(_nonempty_str(data["id"]) and data["id"] == cid, f"{cid}: id must equal folder name {cid!r}")
+    check(type(data["schema_version"]) is int and data["schema_version"] == SCHEMA_VERSION, "schema_version must be 1")
+    check(data["id"] == cid, f"id must equal folder name {cid!r}")
     for field in ("title", "category"):
-        _require(_nonempty_str(data[field]), f"{cid}: {field} must be a non-empty string")
+        check(_nonempty_str(data[field]), f"{field} must be a non-empty string")
 
     prov = data["provenance"]
-    _require(isinstance(prov, dict), f"{cid}: provenance must be an object")
+    check(isinstance(prov, dict), "provenance must be an object")
     _check_keys(f"{cid}: provenance", prov, PROVENANCE_REQUIRED, PROVENANCE_ALLOWED)
     for key, val in prov.items():
-        _require(_nonempty_str(val), f"{cid}: provenance.{key} must be a non-empty string")
+        check(_nonempty_str(val), f"provenance.{key} must be a non-empty string")
 
     doc = data["document"]
-    _require(
-        _nonempty_str(doc) and "://" not in doc and "\x00" not in doc and "\\" not in doc,
-        f"{cid}: invalid document path",
-    )
+    check(_nonempty_str(doc) and "://" not in doc and "\x00" not in doc and "\\" not in doc, "invalid document path")
     doc_rel = Path(doc)
-    _require(not doc_rel.is_absolute() and ".." not in doc_rel.parts, f"{cid}: document must stay inside case folder")
+    check(not doc_rel.is_absolute() and ".." not in doc_rel.parts, "document must stay inside case folder")
     doc_path = (case_dir / doc_rel).resolve(strict=False)
-    _require(
-        doc_path.is_relative_to(root) and doc_path.is_file(),
-        f"{cid}: document file not found inside case folder: {doc}",
-    )
+    check(doc_path.is_relative_to(root) and doc_path.is_file(), f"document file not found inside case folder: {doc}")
 
-    if "pages" in data and data["pages"] is not None:
-        _require(isinstance(data["pages"], str), f"{cid}: pages must be a string or null")
+    if data.get("pages") is not None:
+        check(isinstance(data["pages"], str), "pages must be a string or null")
 
     if tool == "extract_document":
-        _require(isinstance(data["mode"], str) and data["mode"] in VALID_MODES, f"{cid}: invalid mode")
-        _require(
-            data["model_answer"] is None or isinstance(data["model_answer"], (dict, str)),
-            f"{cid}: model_answer must be object, string, or null",
-        )
+        check(isinstance(data["mode"], str) and data["mode"] in VALID_MODES, "invalid mode")
+        ans = data["model_answer"]
+        check(ans is None or isinstance(ans, (dict, str)), "model_answer must be object, string, or null")
         if "finish_reason" in data:
-            _require(_nonempty_str(data["finish_reason"]), f"{cid}: finish_reason must be a non-empty string")
+            check(_nonempty_str(data["finish_reason"]), "finish_reason must be a non-empty string")
     elif tool == "verify_quotes":
-        _require(isinstance(data["quotes"], list), f"{cid}: quotes must be a list")
+        check(isinstance(data["quotes"], list), "quotes must be a list")
         for idx, item in enumerate(data["quotes"]):
-            _require(
-                isinstance(item, dict) and set(item) <= {"quote", "page"} and "quote" in item,
-                f"{cid}: invalid quotes[{idx}] keys",
-            )
-            _require(isinstance(item["quote"], str), f"{cid}: quotes[{idx}].quote must be a string")
-            if "page" in item and item["page"] is not None:
-                _require(type(item["page"]) is int, f"{cid}: quotes[{idx}].page must be an integer or null")
+            check(isinstance(item, dict), f"quotes[{idx}] must be an object")
+            _check_keys(f"{cid}: quotes[{idx}]", item, frozenset({"quote"}), frozenset({"quote", "page"}))
+            check(isinstance(item["quote"], str), f"quotes[{idx}].quote must be a string")
+            if item.get("page") is not None:
+                check(type(item["page"]) is int, f"quotes[{idx}].page must be an integer or null")
         if "include_context" in data:
-            _require(type(data["include_context"]) is bool, f"{cid}: include_context must be a boolean")
+            check(type(data["include_context"]) is bool, "include_context must be a boolean")
 
     expect = data["expect"]
-    _require(isinstance(expect, dict) and bool(expect), f"{cid}: expect must be a non-empty object")
+    check(isinstance(expect, dict) and bool(expect), "expect must be a non-empty object")
     if "error" in expect:
-        _require(
-            set(expect) == {"error"} and _nonempty_str(expect["error"]),
-            f"{cid}: expect.error must be a non-empty string alone",
+        check(
+            set(expect) == {"error"} and _nonempty_str(expect["error"]), "expect.error must be a non-empty string alone"
         )
     else:
-        _require("warnings" in expect, f"{cid}: expect.warnings is required unless expect.error is set")
+        check("warnings" in expect, "expect.warnings is required unless expect.error is set")
         warnings = expect["warnings"]
-        _require(
-            isinstance(warnings, list) and all(_nonempty_str(w) for w in warnings),
-            f"{cid}: expect.warnings must be a list of non-empty strings",
-        )
+        check(isinstance(warnings, list) and all(_nonempty_str(w) for w in warnings), "expect.warnings must be strings")
         if "text_in_order" in expect:
-            _require(tool == "read_source", f"{cid}: expect.text_in_order is only valid for read_source")
+            check(tool == "read_source", "expect.text_in_order is only valid for read_source")
             tio = expect["text_in_order"]
-            _require(
+            check(
                 isinstance(tio, list) and bool(tio) and all(_nonempty_str(s) for s in tio),
-                f"{cid}: expect.text_in_order must be a non-empty list of strings",
+                "invalid expect.text_in_order",
             )
     return data
 
@@ -157,21 +144,15 @@ def discover_cases(cases_dir: Path, case_ids: list[str] | None = None) -> list[d
     """Find and validate selected (or all) cases under ``cases_dir``."""
     _require(cases_dir.is_dir(), f"Cases directory not found: {cases_dir.name}")
     if case_ids:
-        dirs, seen = [], set()
-        for cid in case_ids:
+        dirs = []
+        for cid in dict.fromkeys(case_ids):
             _require(
-                _nonempty_str(cid)
-                and Path(cid).name == cid
-                and cid not in (".", "..")
-                and "/" not in cid
-                and "\\" not in cid,
+                _nonempty_str(cid) and Path(cid).name == cid and cid != ".." and "\\" not in cid,
                 f"Invalid case id: {cid!r}",
             )
             target = cases_dir / cid
             _require(target.is_dir(), f"Case not found: {cid}")
-            if cid not in seen:
-                seen.add(cid)
-                dirs.append(target)
+            dirs.append(target)
     else:
         dirs = sorted(entry for entry in cases_dir.iterdir() if entry.is_dir() and not entry.name.startswith("."))
         _require(bool(dirs), f"No evaluation cases found in {cases_dir.name}")
@@ -181,61 +162,64 @@ def discover_cases(cases_dir: Path, case_ids: list[str] | None = None) -> list[d
 def compare_expect(expect: dict[str, Any], actual: dict[str, Any]) -> list[dict[str, Any]]:
     """Compare a non-error ``expect`` object against a tool result dict."""
     diffs: list[dict[str, Any]] = []
+
+    def add(path: str, expected: Any, got: Any) -> None:
+        diffs.append({"path": path, "expected": expected, "actual": _scrub(got)})
+
+    def walk(path: str, expected: Any, got: Any) -> None:
+        if isinstance(expected, dict):
+            if not isinstance(got, dict):
+                add(path, expected, got)
+                return
+            for key, exp_val in expected.items():
+                subpath = f"{path}.{key}"
+                add(subpath, exp_val, _MISSING) if key not in got else walk(subpath, exp_val, got[key])
+        elif isinstance(expected, list):
+            if not isinstance(got, list) or len(got) != len(expected):
+                add(path, expected, got)
+                return
+            for idx, (exp_item, act_item) in enumerate(zip(expected, got)):
+                walk(f"{path}[{idx}]", exp_item, act_item)
+        elif (type(expected) is bool) != (type(got) is bool) or expected != got:
+            add(path, expected, got)
+
     for key, exp_val in expect.items():
         if key == "warnings":
             act_warnings = actual.get("warnings", _MISSING)
             if not isinstance(act_warnings, list) or len(act_warnings) != len(exp_val):
-                diffs.append({"path": "warnings", "expected": exp_val, "actual": _scrub(act_warnings)})
+                add("warnings", exp_val, act_warnings)
             else:
                 for idx, (e_text, a_text) in enumerate(zip(exp_val, act_warnings)):
                     if not isinstance(a_text, str) or e_text not in a_text:
-                        diffs.append({"path": f"warnings[{idx}]", "expected": e_text, "actual": _scrub(a_text)})
+                        add(f"warnings[{idx}]", e_text, a_text)
         elif key == "text_in_order":
             text = actual.get("text")
             if not isinstance(text, str):
-                diffs.append({"path": "text_in_order", "expected": exp_val, "actual": _scrub(text)})
+                add("text_in_order", exp_val, text)
                 continue
             pos = 0
             for idx, needle in enumerate(exp_val):
                 found = text.find(needle, pos)
                 if found == -1:
                     note = "not found after previous match" if text.find(needle) != -1 else "not found in text"
-                    diffs.append({"path": f"text_in_order[{idx}]", "expected": needle, "actual": note})
+                    add(f"text_in_order[{idx}]", needle, note)
                     break
                 pos = found + len(needle)
         elif key not in actual:
-            diffs.append({"path": key, "expected": exp_val, "actual": _MISSING})
+            add(key, exp_val, _MISSING)
         else:
-            _diff(key, exp_val, actual[key], diffs)
+            walk(key, exp_val, actual[key])
     return diffs
-
-
-def _diff(path: str, expected: Any, actual: Any, diffs: list[dict[str, Any]]) -> None:
-    if isinstance(expected, dict):
-        if not isinstance(actual, dict):
-            diffs.append({"path": path, "expected": expected, "actual": _scrub(actual)})
-            return
-        for key, exp_val in expected.items():
-            subpath = f"{path}.{key}"
-            if key not in actual:
-                diffs.append({"path": subpath, "expected": exp_val, "actual": _MISSING})
-            else:
-                _diff(subpath, exp_val, actual[key], diffs)
-    elif isinstance(expected, list):
-        if not isinstance(actual, list) or len(actual) != len(expected):
-            diffs.append({"path": path, "expected": expected, "actual": _scrub(actual)})
-            return
-        for idx, (exp_item, act_item) in enumerate(zip(expected, actual)):
-            _diff(f"{path}[{idx}]", exp_item, act_item, diffs)
-    elif (type(expected) is bool) != (type(actual) is bool) or expected != actual:
-        diffs.append({"path": path, "expected": expected, "actual": _scrub(actual)})
 
 
 @contextmanager
 def _isolated_env(cases_dir: Path, tool: str) -> Iterator[None]:
     keys = ("DEEPSEEK_VISION_ROOT", "DEEPSEEK_API_KEY", "DEEPSEEK_MODEL")
     saved = {key: os.environ.get(key) for key in keys}
+    http_logger = logging.getLogger("httpx2")
+    saved_level = http_logger.level
     try:
+        http_logger.setLevel(logging.WARNING)
         os.environ["DEEPSEEK_VISION_ROOT"] = str(cases_dir.resolve())
         if tool == "extract_document":
             os.environ["DEEPSEEK_API_KEY"] = "sk-eval-offline-dummy"
@@ -245,6 +229,7 @@ def _isolated_env(cases_dir: Path, tool: str) -> Iterator[None]:
             os.environ.pop("DEEPSEEK_MODEL", None)
         yield
     finally:
+        http_logger.setLevel(saved_level)
         for key, val in saved.items():
             os.environ.pop(key, None) if val is None else os.environ.__setitem__(key, val)
 
@@ -273,14 +258,11 @@ async def run_case(case: dict[str, Any], cases_dir: Path) -> dict[str, Any]:
                     )
             elif tool == "verify_quotes":
                 quotes = [server.Quote(**item) for item in case["quotes"]]
-                kwargs: dict[str, Any] = {}
-                if "include_context" in case:
-                    if "include_context" not in inspect.signature(server.verify_quotes).parameters:
-                        diffs.append({"path": "include_context", "expected": "supported", "actual": "unsupported"})
-                    else:
-                        kwargs["include_context"] = case["include_context"]
-                if not diffs:
+                kwargs = {"include_context": case["include_context"]} if "include_context" in case else {}
+                try:
                     result = await server.verify_quotes(rel_path, quotes, **kwargs)
+                except TypeError as exc:
+                    diffs.append({"path": "error", "expected": None, "actual": f"TypeError: {exc}"})
             elif tool == "read_source":
                 result = await server.read_source(rel_path, case.get("pages"))
         except ToolError as exc:
