@@ -27,7 +27,7 @@ Typical uses:
 
 Requires Python 3.11 or newer and [uv](https://docs.astral.sh/uv/). The `web` extra needs Python 3.11 to 3.14; uv uses 3.13 here.
 
-Tested on Ubuntu with Python 3.11 (`ubuntu-latest`, on every change) and, by hand, on macOS with Python 3.11 and 3.13. Windows and other Python versions were not tested.
+Tested on Ubuntu with Python 3.11 and 3.13 (`ubuntu-latest`, on every change) and, by hand, on macOS (Apple silicon) with Python 3.11, 3.12, 3.13 and 3.14. Windows was not tested.
 
 ```sh
 git clone https://github.com/leclercdriveroftheyear/deepseek-vision.git
@@ -162,7 +162,7 @@ PDFs only. Returns one PNG with up to 20 labelled page thumbnails. Example: `{"p
 
 PDFs only. Returns one page as a PNG, at 72 to 400 dpi. A large page gets a lower resolution, because the image has at most 16 million pixels, and 8,192 on each side: about 290 dpi for A3 and 100 dpi for A0. Example: `{"path": "scan.pdf", "page": 3, "dpi": 300}`.
 
-### `verify_quotes(path, quotes)`
+### `verify_quotes(path, quotes, include_context=False)`
 
 ```json
 {"path": "invoice.pdf", "quotes": [{"quote": "Total due $1,350.50", "page": 1}]}
@@ -175,6 +175,16 @@ PDFs only. Returns one page as a PNG, at 72 to 400 dpi. A large page gets a lowe
                "match_count": 1, "matches": [{"page": 1, "start": 45, "end": 64}]}]
 }
 ```
+
+With `include_context: true`, `verify_quotes` also shows the words around each match (up to 60 characters per side) and where it is:
+
+```json
+{"page": 1, "start": 48, "end": 75, "context_before": "Unless agreed otherwise, the Supplier shall not", "matched_text": "pay the fee\r\nwithin 30 days", "context_after": ".", "condition_warning": "In the same sentence, outside the quote: \"unless\" (before), \"not\" (before). Check whether it limits the quote.", "source_location": "page 1"}
+```
+
+`condition_warning` names a "not", "except", "unless", "excluding", "subject to" or "provided that" in the same sentence, outside the quote but within that context. It never changes the status. It is a hint, not proof: a PDF heading or table row that runs into the next line can cause a false one. `null` is no clearance: other words ("no", "without", "only"), other languages and words farther away are not checked.
+
+Limits: 200 contexts per call, shared evenly among the quotes (`context_count` tells how many each got, and a warning says if some are missing); `matched_text` is cut after 2,000 characters, with `matched_text_truncated`.
 
 ## Examples
 
@@ -236,7 +246,7 @@ Files over a limit are refused with an error, not truncated. The exceptions say 
 - With `render_js`, embedded frames and what a page loads are checked by the network filter only, not against `allowed_domains` or `robots.txt`.
 - Several crawl calls sent at once that together keep more than 500 MB can remove each other's downloads. You then get `Unknown or expired source ID`, never another file.
 - A file whose name or MIME type contradicts its content is refused.
-- A verified quote proves that the words are on the page. It does not prove that DeepSeek understood them, found everything, or kept a governing "not" or "except" just outside the quote. Text that is invisible on the page also counts.
+- A verified quote proves that the words are on the page. It does not prove that DeepSeek understood them, found everything, or kept a governing "not" or "except" just outside the quote. To see the words around a quote, call `verify_quotes` with `include_context`; its `condition_warning` is only a hint. Text that is invisible on the page also counts.
 - Only calculations that DeepSeek lists are checked. `trade_docs` asks DeepSeek to list each line amount (quantity × unit price) and each total. It is asked to leave out lines with a discount, free goods, or a price for another unit than the quantity, such as per 100, so those amounts are not checked. In a long invoice, the quantities, prices and amounts may appear only inside the calculations, not also as fields.
 - Field names and descriptions come from DeepSeek unchecked.
 - Each call reads one document. To compare related documents, such as an invoice and its packing list, extract each one, or merge them into one PDF first.
@@ -264,6 +274,14 @@ uv sync --all-extras
 uv run --all-extras playwright install chromium
 uv run --all-extras pytest
 ```
+
+The evaluation runs the real tools on small sample documents:
+
+```sh
+uv run python evals/run.py
+```
+
+It measures text extraction, quote checking, number checking and warnings, not how well DeepSeek reads: the DeepSeek answers are simulated, and no request leaves your computer. See [evals/README.md](evals/README.md).
 
 The automated tests use mocked responses and websites on `127.0.0.1`; they never use the public internet and never call the DeepSeek API. Separately, all four modes were tried by hand against the live API (`deepseek-flash`, December 2026) with a few short synthetic PDFs. One public document each was also tried in `finance` (Apple financial statements), `contract` (UN general conditions, 4 pages) and `general` (a Federal Reserve statement) mode, and every extracted value was correct; `trade_docs` was tried only with synthetic PDFs. The finance instructions about stated units and about periods in names both worked in a live request on the Apple statements.
 
