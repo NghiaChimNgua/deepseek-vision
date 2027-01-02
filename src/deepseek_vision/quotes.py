@@ -491,16 +491,16 @@ def _split_word(word: str) -> str:
 
 
 # "not limited to" and "not only" do not limit what stands next to them, and "not-for-profit" is a name.
+# "cannot" always counts: "cannot only" forbids something.
 _CONDITION_RE = re.compile(
-    rf"(?<![\w{_EOL_MARK}])(?:(?P<negation>(?:{_split_word('can')}{_EOL_MARK}? ?)?{_split_word('not')}"
-    rf"(?! only\b| limited to\b|-for-))"
+    rf"(?<![\w{_EOL_MARK}])(?:{_split_word('cannot')}|{_split_word('not')}(?! only\b| limited to\b|-for-profit\b)"
     rf"|(?P<other>{'|'.join(map(_split_word, ('except', 'unless', 'excluding', 'subject to', 'provided that')))}))"
-    rf"(?![\w{_EOL_MARK}])|(?<=[^\W\d_])(?P<short>n't)(?!\w)",
+    rf"(?![\w{_EOL_MARK}])|(?<=[^\W\d_]|{_EOL_MARK})n't(?!\w)",
     re.IGNORECASE,
 )
 _LOOKAHEAD = 16  # longer than any text that _CONDITION_RE looks for after a word
 _LIST_MARKER_RE = re.compile(
-    r"(?:[-*\u2022\u2023\u25aa\u25cf\u25e6\u00b7]|#{1,6}|\(?(?:\d{1,3}|[a-z]|[ivx]{2,5})[.)]) ", re.I
+    r"[\u2022\u2023\u25aa\u25cf\u25e6\u00b7]|(?:[-*]|#{1,6}|\(?(?:\d{1,2}|[a-z]|[ivx]{2,5})[.)]) ", re.I
 )
 _INLINE_MARKER_RE = re.compile(r"\((?:\d{1,3}|[a-z]|[ivx]{2,5})\) ", re.I)
 _LAST_WORD_RE = re.compile(r"[^\W\d_]+(?:\.[^\W\d_]+)*$")
@@ -521,7 +521,7 @@ def _sentence_break(page: _Normalized, page_text: str, index: int) -> str:
     line_breaks = len((gap + "x").splitlines()) - 1
     if line_breaks > 1 or (line_breaks and _LIST_MARKER_RE.match(text, index + 1)):
         return "."
-    before, following = text[max(0, index - 20) : index], text[index + 1 : index + 2]
+    before, following = text[max(0, index - 20) : index].lower(), text[index + 1 : index + 2]
     if before.removesuffix(" and").removesuffix(" or").endswith(";"):
         if _INLINE_MARKER_RE.match(text, index + 1):
             return "."
@@ -535,8 +535,8 @@ def _sentence_break(page: _Normalized, page_text: str, index: int) -> str:
     word = _LAST_WORD_RE.search(before[:-1])
     if word and (
         _INITIALS_RE.fullmatch(word[0])
-        or word[0].lower() in _ABBREVIATIONS
-        or (word[0].lower() in _ABBREVIATIONS_BEFORE_NUMBER and following.isdigit())
+        or word[0] in _ABBREVIATIONS
+        or (word[0] in _ABBREVIATIONS_BEFORE_NUMBER and following.isdigit())
     ):
         return ""
     return "."
@@ -573,13 +573,18 @@ def match_context(page_text: str, start: int, end: int, low: int = 0, high: int 
         right = right if space < 0 else space
 
     scan_from = max(left, bisect_left(page.starts, low))
-    scan_to = right if high is None else min(right, bisect_left(page.starts, high))
+    limit = len(text) if high is None else bisect_left(page.starts, high)
+    scan_to = min(right, limit)
     sentence_from, clause_from = _nearest_breaks(page, page_text, range(first - 1, scan_from - 1, -1), scan_from - 1)
     sentence_to, clause_to = _nearest_breaks(page, page_text, range(last, scan_to), scan_to)
+    reach = sentence_to
+    if sentence_to == scan_to:  # cut by the window: "not" may go on as "not only" behind it
+        reach = min(limit, scan_to + _LOOKAHEAD)
+        reach, _ = _nearest_breaks(page, page_text, range(scan_to, reach), reach)
 
     quoted: set[str] = set()
     near: dict[tuple[str, str], None] = {}  # ordered, without repetition
-    for found in _CONDITION_RE.finditer(text, sentence_from + 1, min(len(text), sentence_to + _LOOKAHEAD)):
+    for found in _CONDITION_RE.finditer(text, sentence_from + 1, reach):
         name = found["other"].replace(_EOL_MARK, "").lower() if found["other"] else "not"
         if found.start() >= first and found.end() <= last:
             quoted.add(name)
