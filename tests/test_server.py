@@ -3,12 +3,14 @@ import json
 import os
 import subprocess
 import sys
+from importlib.metadata import version
 
 import httpx2
 import pytest
 from mcp import Client, StdioServerParameters
 
 from deepseek_vision import deepseek, extract, quotes, server
+from deepseek_vision.documents import Document, Part, Span
 from deepseek_vision.pdf import DocumentError
 
 TOOLS = {"extract_document", "render_contact_sheet", "render_page_zoom", "verify_quotes", "discover_sources", "read_source"}
@@ -180,3 +182,91 @@ async def test_page_texts_are_forgotten_after_a_call(document, monkeypatch):
     result = await extract.extract_document("a.pdf", transport=transport)
     assert result["fields"][0]["quote_status"] == "verified"
     assert quotes._normalize_page.cache_info().currsize == 0
+
+
+async def test_server_reports_its_version():
+    async with Client(server.mcp) as client:
+        assert client.server_info.version == version("deepseek-vision") != ""
+
+
+async def test_verify_quotes_without_context_is_unchanged(document):
+    quotes = [{"quote": "due 100", "page": 1}, {"quote": "due 100", "page": 2}]
+    data = (await call("verify_quotes", path="a.pdf", quotes=quotes)).structured_content
+    match = {"page": 1, "start": 6, "end": 13}
+    data.pop("source")
+    assert data == {
+        "document": "a.pdf",
+        "page_count": 2,
+        "pages_without_text": [2],
+        "results": [
+            {"quote": "due 100", "status": "verified", "claimed_page": 1, "matches": [match], "match_count": 1},
+            {"quote": "due 100", "status": "wrong_page", "claimed_page": 2, "matches": [match], "match_count": 1},
+        ],
+        "warnings": [],
+    }
+
+
+async def test_verify_quotes_with_context(document, monkeypatch):
+    text = "The fee is not due."
+    monkeypatch.setattr(server, "extract_pages", lambda path, pages=None: (1, {1: text}))
+    plain = (await call("verify_quotes", path="a.pdf", quotes=[{"quote": "due"}, {"quote": "x"}])).structured_content
+    result = await call("verify_quotes", path="a.pdf", quotes=[{"quote": "due"}, {"quote": "x"}], include_context=True)
+    found, absent = result.structured_content["results"]
+    assert found["matches"] == [
+        {
+            "page": 1,
+            "start": 15,
+            "end": 18,
+            "context_before": "The fee is not",
+            "matched_text": "due",
+            "context_after": ".",
+            "condition_warning": 'In the same sentence, outside the quote: "not" (before). '
+            "Check whether it limits the quote.",
+            "source_location": "page 1",
+        }
+    ]
+    assert found["status"] == plain["results"][0]["status"] == "verified"
+    assert found["context_count"] == 1
+    assert absent == plain["results"][1] | {"context_count": 0}
+    assert result.structured_content["warnings"] == []
+    empty = await call("verify_quotes", path="a.pdf", quotes=[], include_context=True)
+    assert empty.structured_content["results"] == []
+
+
+async def test_contexts_are_shared_and_missing_ones_are_reported(document, monkeypatch):
+    monkeypatch.setattr(server, "extract_pages", lambda path, pages=None: (1, {1: "fee " * 30}))
+    for count, share in ((1, 20), (10, 20), (11, 18), (200, 1)):
+        result = await call("verify_quotes", path="a.pdf", quotes=[{"quote": "fee"}] * count, include_context=True)
+        data = result.structured_content
+        for item in data["results"]:
+            assert item["context_count"] == share
+            assert ["matched_text" in match for match in item["matches"]] == [True] * share + [False] * (20 - share)
+            assert item["match_count"] == 30
+        assert len(data["warnings"]) == (share < 20)
+
+
+async def test_response_with_context_stays_bounded(document, monkeypatch):
+    """Long original text, long names and characters that JSON writes as six."""
+    quote = "\x01" * 1999 + "b"
+    spans = [Span(0, 1000, "\x7f" * 200, {}), Span(1000, 2000, "\x7e" * 200, {})]
+    part = Part("s", quote + " " + "\x02" * 100, spans)
+
+    async def opened(*_):
+        return Source(), Document(1, {1: part}, [])
+
+    class Source:
+        format, filename = "xlsx", "a.xlsx"
+
+        def provenance(self):
+            return {}
+
+    monkeypatch.setattr(server.sources, "open_document", opened)
+    sizes = []
+    for include_context in (False, True):
+        result = await call(
+            "verify_quotes", path="a.xlsx", quotes=[{"quote": quote}] * 200, include_context=include_context
+        )
+        assert not result.is_error, text_of(result)
+        assert result.structured_content["results"][0]["match_count"] == 1
+        sizes.append(len(json.dumps(result.structured_content)))
+    assert sizes[1] - sizes[0] < 3_200_000
