@@ -1,0 +1,217 @@
+{
+  "schema_version": 1,
+  "id": "trade-line-arithmetic",
+  "title": "One wrong line product in a five-line commercial invoice CSV whose column total still matches",
+  "category": "trade_docs",
+  "provenance": {
+    "kind": "synthetic",
+    "license": "MIT",
+    "note": "Invented five-line commercial invoice CSV with a planted arithmetic error on line 3 (15 x 8.00 = 120.00 printed as 140.00)."
+  },
+  "document": "invoice.csv",
+  "tool": "extract_document",
+  "mode": "trade_docs",
+  "pages": null,
+  "model_answer": {
+    "fields": [
+      {
+        "name": "line_3_description",
+        "value": "Stainless Flange DN25",
+        "page": 1,
+        "quote": "3 | 7307.21 | Stainless Flange DN25 | 15 | pcs | 8.00 | 140.00"
+      },
+      {
+        "name": "invoice_total",
+        "value": "1140.00",
+        "page": 1,
+        "quote": "Total |  |  |  |  |  | 1140.00"
+      }
+    ],
+    "calculations": [
+      {
+        "name": "line 1",
+        "operation": "product",
+        "operands": [
+          {
+            "value": "40",
+            "page": 1,
+            "quote": "1 | 8481.80 | Brass Ball Valve 25mm | 40 | pcs | 12.50 | 500.00"
+          },
+          {
+            "value": "12.50",
+            "page": 1,
+            "quote": "1 | 8481.80 | Brass Ball Valve 25mm | 40 | pcs | 12.50 | 500.00"
+          }
+        ],
+        "result": {
+          "value": "500.00",
+          "page": 1,
+          "quote": "1 | 8481.80 | Brass Ball Valve 25mm | 40 | pcs | 12.50 | 500.00"
+        }
+      },
+      {
+        "name": "line 2",
+        "operation": "product",
+        "operands": [
+          {
+            "value": "100",
+            "page": 1,
+            "quote": "2 | 8481.90 | EPDM Seal Kit | 100 | pcs | 2.40 | 240.00"
+          },
+          {
+            "value": "2.40",
+            "page": 1,
+            "quote": "2 | 8481.90 | EPDM Seal Kit | 100 | pcs | 2.40 | 240.00"
+          }
+        ],
+        "result": {
+          "value": "240.00",
+          "page": 1,
+          "quote": "2 | 8481.90 | EPDM Seal Kit | 100 | pcs | 2.40 | 240.00"
+        }
+      },
+      {
+        "name": "line 3",
+        "operation": "product",
+        "operands": [
+          {
+            "value": "15",
+            "page": 1,
+            "quote": "3 | 7307.21 | Stainless Flange DN25 | 15 | pcs | 8.00 | 140.00"
+          },
+          {
+            "value": "8.00",
+            "page": 1,
+            "quote": "3 | 7307.21 | Stainless Flange DN25 | 15 | pcs | 8.00 | 140.00"
+          }
+        ],
+        "result": {
+          "value": "140.00",
+          "page": 1,
+          "quote": "3 | 7307.21 | Stainless Flange DN25 | 15 | pcs | 8.00 | 140.00"
+        }
+      },
+      {
+        "name": "line 4",
+        "operation": "product",
+        "operands": [
+          {
+            "value": "25",
+            "page": 1,
+            "quote": "4 | 7318.15 | Hex Bolt Set M10 | 25 | sets | 6.20 | 155.00"
+          },
+          {
+            "value": "6.20",
+            "page": 1,
+            "quote": "4 | 7318.15 | Hex Bolt Set M10 | 25 | sets | 6.20 | 155.00"
+          }
+        ],
+        "result": {
+          "value": "155.00",
+          "page": 1,
+          "quote": "4 | 7318.15 | Hex Bolt Set M10 | 25 | sets | 6.20 | 155.00"
+        }
+      },
+      {
+        "name": "line 5",
+        "operation": "product",
+        "operands": [
+          {
+            "value": "60",
+            "page": 1,
+            "quote": "5 | 8484.10 | Graphite Gasket Ring | 60 | pcs | 1.75 | 105.00"
+          },
+          {
+            "value": "1.75",
+            "page": 1,
+            "quote": "5 | 8484.10 | Graphite Gasket Ring | 60 | pcs | 1.75 | 105.00"
+          }
+        ],
+        "result": {
+          "value": "105.00",
+          "page": 1,
+          "quote": "5 | 8484.10 | Graphite Gasket Ring | 60 | pcs | 1.75 | 105.00"
+        }
+      },
+      {
+        "name": "invoice total",
+        "operation": "sum",
+        "operands": [
+          {
+            "value": "500.00",
+            "page": 1,
+            "quote": "1 | 8481.80 | Brass Ball Valve 25mm | 40 | pcs | 12.50 | 500.00"
+          },
+          {
+            "value": "240.00",
+            "page": 1,
+            "quote": "2 | 8481.90 | EPDM Seal Kit | 100 | pcs | 2.40 | 240.00"
+          },
+          {
+            "value": "140.00",
+            "page": 1,
+            "quote": "3 | 7307.21 | Stainless Flange DN25 | 15 | pcs | 8.00 | 140.00"
+          },
+          {
+            "value": "155.00",
+            "page": 1,
+            "quote": "4 | 7318.15 | Hex Bolt Set M10 | 25 | sets | 6.20 | 155.00"
+          },
+          {
+            "value": "105.00",
+            "page": 1,
+            "quote": "5 | 8484.10 | Graphite Gasket Ring | 60 | pcs | 1.75 | 105.00"
+          }
+        ],
+        "result": {
+          "value": "1140.00",
+          "page": 1,
+          "quote": "Total |  |  |  |  |  | 1140.00"
+        }
+      }
+    ],
+    "discrepancies": []
+  },
+  "expect": {
+    "page_count": 1,
+    "calculations": [
+      {
+        "name": "line 1",
+        "computed": "500.00",
+        "status": "match"
+      },
+      {
+        "name": "line 2",
+        "computed": "240.00",
+        "status": "match"
+      },
+      {
+        "name": "line 3",
+        "computed": "120.00",
+        "status": "mismatch"
+      },
+      {
+        "name": "line 4",
+        "computed": "155.00",
+        "status": "match"
+      },
+      {
+        "name": "line 5",
+        "computed": "105.00",
+        "status": "match"
+      },
+      {
+        "name": "invoice total",
+        "computed": "1140.00",
+        "status": "match"
+      }
+    ],
+    "discrepancies": [
+      {
+        "source": "computed",
+        "description": "line 3: the document states 140.00, but the product of the cited values is 120.00"
+      }
+    ],
+    "warnings": []
+  }
+}
