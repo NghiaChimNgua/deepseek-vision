@@ -74,7 +74,9 @@ async def test_guard_stops_an_unmocked_client(configured):
 )
 async def test_unusable_proxy_and_certificate_settings(configured, monkeypatch, name, value):
     monkeypatch.setenv(name, value)
-    with pytest.raises(DeepSeekError, match="^The proxy or certificate settings in the MCP server's environment cannot"):
+    with pytest.raises(
+        DeepSeekError, match="^The proxy or certificate settings in the MCP server's environment cannot"
+    ):
         await complete_json("Return json.", DOCUMENT)
 
 
@@ -188,7 +190,9 @@ async def test_empty_content(configured, content):
 
 
 async def test_truncated_output(configured):
-    with pytest.raises(DeepSeekError, match="Request fewer pages per call; if it was a single page, split the document."):
+    with pytest.raises(
+        DeepSeekError, match="Request fewer pages per call; if it was a single page, split the document."
+    ):
         await call(reply('{"fields": [', "length"))
 
 

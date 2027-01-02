@@ -13,7 +13,14 @@ from deepseek_vision import deepseek, extract, quotes, server
 from deepseek_vision.documents import Document, Part, Span
 from deepseek_vision.pdf import DocumentError
 
-TOOLS = {"extract_document", "render_contact_sheet", "render_page_zoom", "verify_quotes", "discover_sources", "read_source"}
+TOOLS = {
+    "extract_document",
+    "render_contact_sheet",
+    "render_page_zoom",
+    "verify_quotes",
+    "discover_sources",
+    "read_source",
+}
 PNG = b"\x89PNG fake"
 
 pytestmark = pytest.mark.anyio

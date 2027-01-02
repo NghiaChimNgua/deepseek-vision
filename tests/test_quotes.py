@@ -49,10 +49,7 @@ def test_verify_quote_all_statuses() -> None:
     assert res_wrong["claimed_page"] == 1
     assert len(res_wrong["matches"]) == 1
     assert res_wrong["matches"][0]["page"] == 2
-    assert (
-        pages[2][res_wrong["matches"][0]["start"] : res_wrong["matches"][0]["end"]]
-        == "45 days"
-    )
+    assert pages[2][res_wrong["matches"][0]["start"] : res_wrong["matches"][0]["end"]] == "45 days"
 
     # wrong_page even when claimed page has empty text, if found elsewhere
     res_wrong_from_empty = verify_quote("45 days", pages, page=3)
@@ -121,7 +118,7 @@ def test_offsets_into_original_text_with_normalizations() -> None:
 
     # Curly single and double quotes
     p_quotes = "Provider\u2019s \u201cNet 30\u201d \u2018standard\u2019 clause"
-    res_q = verify_quote('Provider\'s "Net 30" \'standard\' clause', {1: p_quotes})
+    res_q = verify_quote("Provider's \"Net 30\" 'standard' clause", {1: p_quotes})
     assert res_q["status"] == "verified"
     m = res_q["matches"][0]
     assert p_quotes[m["start"] : m["end"]] == p_quotes
@@ -581,7 +578,10 @@ def test_accounting_brackets_may_stand_in_other_cells(loss: str) -> None:
 @pytest.mark.parametrize(
     ("loss", "quotes"),
     [
-        ("( | $ | 1,234 | )", ["$ | 1,234 | )", "$ | 1,234", "| $ | 1,234 | )", "| 1,234 | )", "| 1,234", "( | $ | 1,234"]),
+        (
+            "( | $ | 1,234 | )",
+            ["$ | 1,234 | )", "$ | 1,234", "| $ | 1,234 | )", "| 1,234 | )", "| 1,234", "( | $ | 1,234"],
+        ),
         ("($ | 1,234 | )", ["($ | 1,234", "$ | 1,234 | )", "$ | 1,234", "| 1,234 | )", "| 1,234"]),
         ("(USD | 1,234 | )", ["USD | 1,234 | )", "USD | 1,234", "(USD | 1,234"]),
         ("( | 1,234 | )", ["| 1,234 | )", "| 1,234"]),
@@ -633,7 +633,9 @@ def test_hostile_text_does_not_take_quadratic_time(page: str, quote: str) -> Non
 
 
 def test_accents_are_still_folded() -> None:
-    assert verify_quote("H\u1ee3p \u0111\u1ed3ng", {1: "Ho\u031b\u0323p \u0111o\u0302\u0300ng"}, 1)["status"] == "verified"
+    assert (
+        verify_quote("H\u1ee3p \u0111\u1ed3ng", {1: "Ho\u031b\u0323p \u0111o\u0302\u0300ng"}, 1)["status"] == "verified"
+    )
 
 
 def test_every_page_stays_known_until_the_end_of_the_call() -> None:

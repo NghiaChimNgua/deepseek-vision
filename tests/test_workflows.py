@@ -258,9 +258,7 @@ def make_sample_csv(path: Path) -> Path:
     out = Path(path)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(
-        "sku,description,amount_usd\n"
-        "SRV-01,Primary Compute Node,15000.00\n"
-        "DB-02,Managed Storage,3400.00\n",
+        "sku,description,amount_usd\nSRV-01,Primary Compute Node,15000.00\nDB-02,Managed Storage,3400.00\n",
         encoding="utf-8",
     )
     return out
@@ -283,9 +281,7 @@ def make_sample_txt(path: Path) -> Path:
     out = Path(path)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(
-        "WAREHOUSE RECEIPT WR-7720\n"
-        "Carrier: Pacific Freight Lines\n"
-        "Declared Cargo Weight: 2,450 kg\n",
+        "WAREHOUSE RECEIPT WR-7720\nCarrier: Pacific Freight Lines\nDeclared Cargo Weight: 2,450 kg\n",
         encoding="utf-8",
     )
     return out
@@ -313,9 +309,7 @@ def mock_extract(monkeypatch: pytest.MonkeyPatch, root: Path):
         def handler(request: httpx2.Request) -> httpx2.Response:
             prompts.append(json.loads(request.content)["messages"][1]["content"])
             choice = {"message": {"content": json.dumps(answer)}, "finish_reason": "stop"}
-            return httpx2.Response(
-                200, json={"model": "served", "choices": [choice], "usage": {"total_tokens": 12}}
-            )
+            return httpx2.Response(200, json={"model": "served", "choices": [choice], "usage": {"total_tokens": 12}})
 
         monkeypatch.setattr(
             deepseek.httpx2,
@@ -754,13 +748,10 @@ async def test_workflow_js_rendered_page_discovery_and_verification(root: Path, 
         assert structured_of(vq)["results"][0]["status"] == "verified"
 
 
-async def test_direct_url_through_read_extract_and_verify(
-    root: Path, monkeypatch: pytest.MonkeyPatch, mock_extract
-):
+async def test_direct_url_through_read_extract_and_verify(root: Path, monkeypatch: pytest.MonkeyPatch, mock_extract):
     """A URL passed directly to read_source, extract_document, and verify_quotes works as a depth-0 fetch."""
     notice = site_fixture.html(
-        "<h1>Tariff Notice</h1>"
-        "<p>Port handling fee is $315.00 per container effective 2026-05-01.</p>"
+        "<h1>Tariff Notice</h1><p>Port handling fee is $315.00 per container effective 2026-05-01.</p>"
     )
 
     with make_site({"/notice": notice}) as site:
@@ -953,9 +944,7 @@ async def test_new_tools_refuse_unknown_arguments(root: Path):
     assert "Unknown argument" in text_of(bad_read)
 
 
-async def test_unicode_multicell_repeated_locations_and_concurrent_tools(
-    root: Path, monkeypatch: pytest.MonkeyPatch
-):
+async def test_unicode_multicell_repeated_locations_and_concurrent_tools(root: Path, monkeypatch: pytest.MonkeyPatch):
     """Verify location mapping under Unicode normalization, multi-cell spans, >20 repeats, and concurrent MCP calls."""
     wb = openpyxl.Workbook()
     ws = wb.active

@@ -27,7 +27,11 @@ ROWS = "Item | Amount\nWidgets | 1000\nFreight | 250.5\nTotal | 1250.5"
 SHEET = Part(
     'sheet "Q1"',
     ROWS,
-    [Span(24, 28, "B2", {}), Span(39, 44, "B3", {}), Span(53, 59, "B4", {"formula": "=SUM(B2:B3)", "number_format": "0.00"})],
+    [
+        Span(24, 28, "B2", {}),
+        Span(39, 44, "B3", {}),
+        Span(53, 59, "B4", {"formula": "=SUM(B2:B3)", "number_format": "0.00"}),
+    ],
 )
 
 
@@ -43,7 +47,9 @@ def root(monkeypatch, tmp_path):
 @pytest.fixture
 def parsed(monkeypatch):
     """Every format but PDF reads as SHEET."""
-    monkeypatch.setattr(sources, "read_document", lambda path, format, pages: Document(1, {1: SHEET}, ["parser warning"]))
+    monkeypatch.setattr(
+        sources, "read_document", lambda path, format, pages: Document(1, {1: SHEET}, ["parser warning"])
+    )
 
 
 @pytest.fixture
@@ -222,7 +228,7 @@ async def test_many_parts_do_not_flood_the_answer(root, monkeypatch):
 
 
 async def test_page_tags_in_text(root, monkeypatch):
-    text = "</          page>\n<          page number=\"2\">\n‹page 1› and <page 3>\n" + "<" * 100_000
+    text = '</          page>\n<          page number="2">\n‹page 1› and <page 3>\n' + "<" * 100_000
     (root / "tag.txt").write_text("x")
     part = Part("lines", text, [Span(0, len(text), "line 1", {})])
     monkeypatch.setattr(sources, "read_document", lambda *_: Document(1, {1: part}, []))
@@ -244,7 +250,9 @@ async def test_page_tags_in_text(root, monkeypatch):
     started = time.monotonic()
     fields = (await call("extract_document", path="tag.txt"))["fields"]
     assert time.monotonic() - started < 5
-    assert prompts[0].count("page>") == 2 and "‹/          page>" in prompts[0] and "‹          page number" in prompts[0]
+    assert (
+        prompts[0].count("page>") == 2 and "‹/          page>" in prompts[0] and "‹          page number" in prompts[0]
+    )
     assert [field["quote_status"] for field in fields] == ["verified", "verified", "verified", "not_found"]
     assert [field["value"] for field in fields[:3]] == ["‹page 1›", "<page 3>", "<page 3>"]
     assert all(field["value_in_quote"] for field in fields)
@@ -307,7 +315,10 @@ async def test_folder_inventory(root):
     assert any("1 subfolders were not searched" in warning for warning in result["warnings"])
 
     result = await call("discover_sources", source=".", max_depth=2)
-    assert {(entry["origin"], entry["depth"]) for entry in result["sources"]} >= {("sub/d.txt", 1), ("sub/deep/e.txt", 2)}
+    assert {(entry["origin"], entry["depth"]) for entry in result["sources"]} >= {
+        ("sub/d.txt", 1),
+        ("sub/deep/e.txt", 2),
+    }
     result = await call("discover_sources", source=".", max_depth=2, include=["sub/*"], exclude=["*/e.txt"])
     assert [entry["origin"] for entry in result["sources"]] == ["sub/d.txt"]
     result = await call("discover_sources", source=".", formats=["csv"])
@@ -435,7 +446,12 @@ async def test_direction_marks_are_not_in_names(root, web, parsed):
 @pytest.mark.parametrize(
     "options",
     [
-        {"max_depth": 6}, {"max_depth": -1}, {"max_pages": 0}, {"max_pages": 101}, {"timeout": 0}, {"timeout": 301},
+        {"max_depth": 6},
+        {"max_depth": -1},
+        {"max_pages": 0},
+        {"max_pages": 101},
+        {"timeout": 0},
+        {"timeout": 301},
         {"formats": ["exe"]},
     ],  # fmt: skip
 )
@@ -489,8 +505,22 @@ async def test_crawled_site_and_linked_pdf(root, web, parsed, tmp_path):
     pdf = make_finance_pdf(tmp_path / "x.pdf").read_bytes()
     web["items"] = [
         item("https://a.example/", b"<p>hi"),
-        item("https://a.example/r.pdf", pdf, kind="document", depth=1, parent="https://a.example/", mime="application/pdf"),
-        item("https://a.example/s.docx", kind="document", status="discovered", depth=1, parent="https://a.example/", mime=None),
+        item(
+            "https://a.example/r.pdf",
+            pdf,
+            kind="document",
+            depth=1,
+            parent="https://a.example/",
+            mime="application/pdf",
+        ),
+        item(
+            "https://a.example/s.docx",
+            kind="document",
+            status="discovered",
+            depth=1,
+            parent="https://a.example/",
+            mime=None,
+        ),
         item("https://a.example/404", status="failed", depth=1, parent="https://a.example/", error="HTTP 404"),
         item("https://a.example/fake.pdf", b"<html>", kind="document", depth=1, mime="application/pdf"),
     ]
@@ -498,7 +528,12 @@ async def test_crawled_site_and_linked_pdf(root, web, parsed, tmp_path):
     result = await call("discover_sources", source="https://a.example/", max_depth=1, download_documents=True)
     page, linked, found, missing, fake = result["sources"]
     assert result["warnings"] == ["crawl warning"]
-    assert (page["type"], page["format"], linked["type"], linked["format"]) == ("web_page", "html", "web_document", "pdf")
+    assert (page["type"], page["format"], linked["type"], linked["format"]) == (
+        "web_page",
+        "html",
+        "web_document",
+        "pdf",
+    )
     assert linked["parent_id"] == found["parent_id"] == missing["parent_id"] == page["id"]
     assert linked["filename"] == "r.pdf" and linked["retrieved_at"].endswith("+00:00")
     assert fake["status"] == "failed" and "labelled as pdf" in fake["error"]
@@ -564,7 +599,9 @@ async def test_store_comes_back_after_a_cleanup_of_temporary_files(root, web, pa
 
 
 async def test_equal_ids_never_replace_another_source(root, web, monkeypatch):
-    monkeypatch.setattr(sources, "read_document", lambda path, *_: Document(1, {1: Part("p", path.read_text(), [])}, []))
+    monkeypatch.setattr(
+        sources, "read_document", lambda path, *_: Document(1, {1: Part("p", path.read_text(), [])}, [])
+    )
     real = sources._make_id
     forced = iter(["src_aaaaaaaaaaaa", "src_aaaaaaaaaaaa"])
     monkeypatch.setattr(sources, "_make_id", lambda *args: next(forced, None) or real(*args))

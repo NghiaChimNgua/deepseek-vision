@@ -120,9 +120,7 @@ def _fold(cluster: str) -> str:
     if len(cluster) > _MAX_CLUSTER:
         return cluster  # normalizing a long run of marks takes quadratic time
     folded = unicodedata.normalize("NFKC", cluster)
-    if cluster[0] in _SUPERSCRIPT_SIGNS or (
-        not cluster[0].isdecimal() and any(ch.isdecimal() for ch in folded)
-    ):
+    if cluster[0] in _SUPERSCRIPT_SIGNS or (not cluster[0].isdecimal() and any(ch.isdecimal() for ch in folded)):
         return cluster
     return folded
 
@@ -281,9 +279,7 @@ def _drops_sign(page: _Normalized, page_text: str, start: int, end: int) -> bool
         following = text[tail : tail + 2]
         if following[:1] == _EOL_DIGIT_MARK:
             return True  # "500-" at a line end: a trailing minus or a joining hyphen?
-        if following[:1] == "-" and not (
-            _is_word_char(following[1:]) or _SYMBOL_RE.match(following[1:])
-        ):
+        if following[:1] == "-" and not (_is_word_char(following[1:]) or _SYMBOL_RE.match(following[1:])):
             return True
 
     closing = _CLOSE_BRACKET_RE.match(text, end)
@@ -355,12 +351,7 @@ def _has_valid_boundaries(page: _Normalized, page_text: str, start: int, end: in
             if prev == "," and start >= 2 and text[start - 2].isdigit():
                 return False
 
-        if (
-            first in (".", ",")
-            and start + 1 < end
-            and text[start + 1].isdigit()
-            and prev.isdigit()
-        ):
+        if first in (".", ",") and start + 1 < end and text[start + 1].isdigit() and prev.isdigit():
             return False
 
     if end < len(text):
@@ -374,20 +365,13 @@ def _has_valid_boundaries(page: _Normalized, page_text: str, start: int, end: in
             if nxt in (".", ",") and end + 1 < len(text) and text[end + 1].isdigit():
                 return False
 
-        if (
-            last in (".", ",")
-            and end - 2 >= start
-            and text[end - 2].isdigit()
-            and nxt.isdigit()
-        ):
+        if last in (".", ",") and end - 2 >= start and text[end - 2].isdigit() and nxt.isdigit():
             return False
 
     return not _drops_sign(page, page_text, start, end)
 
 
-def _find_matches_on_page(
-    quote: _Normalized, page_num: int, page_text: str
-) -> list[dict[str, int]]:
+def _find_matches_on_page(quote: _Normalized, page_num: int, page_text: str) -> list[dict[str, int]]:
     page = _normalize_page(page_text)
     matches: list[dict[str, int]] = []
     if quote.bare not in page.bare:
@@ -397,18 +381,14 @@ def _find_matches_on_page(
     while found := pattern.search(page.text, pos):
         start, end = found.span()
         if _has_valid_boundaries(page, page_text, start, end):
-            matches.append(
-                {"page": page_num, "start": page.starts[start], "end": page.ends[end - 1]}
-            )
+            matches.append({"page": page_num, "start": page.starts[start], "end": page.ends[end - 1]})
             pos = end
         else:
             pos = start + 1
     return matches
 
 
-def verify_quote(
-    quote: str, pages: dict[int, str], page: int | None = None
-) -> dict[str, object]:
+def verify_quote(quote: str, pages: dict[int, str], page: int | None = None) -> dict[str, object]:
     """Verify a verbatim quote against extracted page texts.
 
     Returns ``{"quote": str, "status": ..., "claimed_page": int | None, "matches": [...]}``

@@ -51,7 +51,9 @@ def test_parts_spans_and_warnings_arrive(tmp_path, parser):
     parser(f"return {PARTS}")
     document = read_document(tmp_path / "x.csv", "csv")
     assert document == Document(
-        3, {1: Part("a", "x", []), 2: Part("b", "y 1", [Span(2, 3, "B1", {"formula": "=1"})]), 3: Part("c", "", [])}, ["careful"]
+        3,
+        {1: Part("a", "x", []), 2: Part("b", "y 1", [Span(2, 3, "B1", {"formula": "=1"})]), 3: Part("c", "", [])},
+        ["careful"],
     )
 
 

@@ -178,8 +178,7 @@ async def verify_quotes(path: str, quotes: list[Quote], include_context: bool = 
     with _safe_errors():
         if len(quotes) > MAX_QUOTES_PER_CALL:
             raise DocumentError(
-                f"Received {len(quotes)} quotes; the limit is {MAX_QUOTES_PER_CALL} per call. "
-                "Split them across calls."
+                f"Received {len(quotes)} quotes; the limit is {MAX_QUOTES_PER_CALL} per call. Split them across calls."
             )
         for number, item in enumerate(quotes, 1):
             if len(item.quote) > MAX_QUOTE_CHARS:

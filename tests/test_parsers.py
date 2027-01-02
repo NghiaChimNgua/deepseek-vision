@@ -243,7 +243,7 @@ def test_csv_delimiter_sniffing_and_header_locations(tmp_path, delim, rows_text)
 
 def test_csv_unicode_quoted_and_empty_cells(tmp_path):
     content = (
-        f'Tên,Mô tả,Biểu tượng\n'
+        f"Tên,Mô tả,Biểu tượng\n"
         f'"{UNICODE_VIETNAMESE}","{UNICODE_COMBINING}","{UNICODE_EMOJI}"\n'
         f'"A | B",,"multi\nline"\n'
     )
@@ -1095,13 +1095,12 @@ def test_docx_sdt_tables_equations_symbols_endnotes_numbering_sup_strike_vanish_
 
     d.element.body.append(
         parse_xml(
-            f'<w:customXml {w_decl} w:element="clause">'
-            f"<w:p><w:r><w:t>CUSTOM_XML_TEXT</w:t></w:r></w:p></w:customXml>"
+            f'<w:customXml {w_decl} w:element="clause"><w:p><w:r><w:t>CUSTOM_XML_TEXT</w:t></w:r></w:p></w:customXml>'
         )
     )
     d.element.body.append(
         parse_xml(
-            f'<w:altChunk {w_decl} '
+            f"<w:altChunk {w_decl} "
             f'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" r:id="rId99"/>'
         )
     )
@@ -1158,7 +1157,7 @@ def test_docx_sdt_tables_equations_symbols_endnotes_numbering_sup_strike_vanish_
     # Inject word/endnotes.xml and relationship
     endnotes_xml = (
         f'<?xml version="1.0" encoding="UTF-8"?>'
-        f'<w:endnotes {w_decl}>'
+        f"<w:endnotes {w_decl}>"
         f'<w:endnote w:type="separator" w:id="-1"><w:p><w:r><w:t>---</w:t></w:r></w:p></w:endnote>'
         f'<w:endnote w:id="1"><w:p><w:r><w:t>Endnote legal caveat</w:t></w:r></w:p></w:endnote>'
         f"</w:endnotes>"
@@ -1257,16 +1256,14 @@ def test_xlsx_empty_cells_comments_charts_textboxes_durations_big_ints_and_dtd_b
     p2 = tmp_path / "extra_tb.xlsx"
     tb_xml = (
         b'<xdr:twoCellAnchor xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing">'
-        b"<xdr:sp><xdr:txBody><a:p xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\">"
+        b'<xdr:sp><xdr:txBody><a:p xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
         b"<a:r><a:t>BOX_TEXT</a:t></a:r></a:p></xdr:txBody></xdr:sp></xdr:twoCellAnchor>"
     )
     with zipfile.ZipFile(p, "r") as zin, zipfile.ZipFile(p2, "w", compression=zipfile.ZIP_DEFLATED) as zout:
         for item in zin.infolist():
             data = zin.read(item.filename)
             if item.filename == "xl/drawings/drawing1.xml":
-                data = data.replace(b"</xdr:wsDr>", tb_xml + b"</xdr:wsDr>").replace(
-                    b"</wsDr>", tb_xml + b"</wsDr>"
-                )
+                data = data.replace(b"</xdr:wsDr>", tb_xml + b"</xdr:wsDr>").replace(b"</wsDr>", tb_xml + b"</wsDr>")
             zout.writestr(item, data)
 
     parts, warnings = parse(p2, "xlsx")
@@ -1694,8 +1691,7 @@ def test_xlsx_literal_17_digit_int_and_docx_linear_time_superscripts(tmp_path):
     d.save(p_doc)
     w_ns = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
     sup_runs = (
-        '<w:r><w:t>1</w:t></w:r>'
-        '<w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>2</w:t></w:r>'
+        '<w:r><w:t>1</w:t></w:r><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>2</w:t></w:r>'
     ) * 20_000
     doc_xml = f'<w:document xmlns:w="{w_ns}"><w:body><w:p>{sup_runs}</w:p></w:body></w:document>'.encode()
     p_many = tmp_path / "many_sup2.docx"
@@ -1731,8 +1727,7 @@ def test_pptx_alternate_content_preserves_order_and_inside_groups(tmp_path):
         el = shape._element
         parent = el.getparent()
         alt = etree.fromstring(
-            f'<mc:AlternateContent xmlns:mc="{mc_ns}">'
-            '<mc:Choice Requires="a14"/><mc:Fallback/></mc:AlternateContent>'
+            f'<mc:AlternateContent xmlns:mc="{mc_ns}"><mc:Choice Requires="a14"/><mc:Fallback/></mc:AlternateContent>'
         )
         parent.replace(el, alt)
         alt[0].append(el)
@@ -1869,9 +1864,7 @@ def test_xlsx_richtext_superscripts_subscripts_and_stored_large_floats(tmp_path)
         for item in zin.infolist():
             data = zin.read(item.filename)
             if item.filename == "xl/worksheets/sheet1.xml":
-                data = data.replace(b"<v>111</v>", b"<v>1234567890123456.7</v>").replace(
-                    b"<v>222</v>", b"<v>1e400</v>"
-                )
+                data = data.replace(b"<v>111</v>", b"<v>1234567890123456.7</v>").replace(b"<v>222</v>", b"<v>1e400</v>")
             zout.writestr(item.filename, data)
 
     parts, _ = parse(p, "xlsx")
@@ -2030,7 +2023,7 @@ def test_audit_g1_01_pptx_vertical_merge_keeps_empty_slot(tmp_path):
     t2 = s2.shapes.add_table(3, 4, Inches(1), Inches(1), Inches(6), Inches(2)).table
     for r in range(3):
         for c in range(4):
-            t2.cell(r, c).text = "" if (r in (0, 1) and c in (0, 1) and (r, c) != (0, 0)) else f"r{r+1}c{c+1}"
+            t2.cell(r, c).text = "" if (r in (0, 1) and c in (0, 1) and (r, c) != (0, 0)) else f"r{r + 1}c{c + 1}"
     t2.cell(0, 0).merge(t2.cell(1, 1))
 
     p = tmp_path / "merge.pptx"
@@ -2064,8 +2057,8 @@ def test_audit_g1_02_docx_footnotes_endnotes_word_numbering_and_zero_id(tmp_path
         extra_notes = ""
         if include_extra:
             extra_refs = (
-                f'<w:r><w:footnoteReference w:customMarkFollows="1" w:id="9"/></w:r>'
-                f'<w:r><w:endnoteReference w:id="0"/></w:r>'
+                '<w:r><w:footnoteReference w:customMarkFollows="1" w:id="9"/></w:r>'
+                '<w:r><w:endnoteReference w:id="0"/></w:r>'
             )
             extra_notes = (
                 '<w:footnote w:type="continuationNotice" w:id="8">'
@@ -2481,7 +2474,7 @@ def test_audit_g1_11_long_table_splits_at_150_blocks(tmp_path):
     """Audit item 11 (v_n4): end a part after 150 blocks or 20,000 chars, whichever comes first."""
     assert parsers.MAX_PART_TARGET_BLOCKS == 150
     rows_csv = ["Item,Description,Qty,Unit price,Amount"] + [
-        f"SKU-{1000+i},Steel bracket {i},{10+i%5},1.25,{(10+i%5)*1.25:.2f}" for i in range(400)
+        f"SKU-{1000 + i},Steel bracket {i},{10 + i % 5},1.25,{(10 + i % 5) * 1.25:.2f}" for i in range(400)
     ]
     p_csv = make_csv(tmp_path / "inv400.csv", "\n".join(rows_csv) + "\n")
     parts_csv, _ = parse(p_csv, "csv")
@@ -2517,7 +2510,7 @@ def test_audit_g2_12_html_real_nested_tables_in_cells(tmp_path):
     )
     layout_nbsp = make_html(
         tmp_path / "layout_nbsp.html",
-        f'<html><body><table><tr><td>{item.replace("<td></td>", "<td>&nbsp;</td>")}</td></tr></table></body></html>',
+        f"<html><body><table><tr><td>{item.replace('<td></td>', '<td>&nbsp;</td>')}</td></tr></table></body></html>",
     )
     parts_plain, _ = parse(plain, "html")
     for p_lay in (layout, layout_nbsp):
@@ -2670,12 +2663,14 @@ def test_audit_g3_14_docx_objects_watermarks_and_xlsx_smartart(tmp_path):
     # Chart (including AlternateContent with cx:chart Choice and c:chart Fallback -> counted once)
     chart_body = (
         "<w:p><w:r><w:t>Revenue</w:t></w:r></w:p>"
-        "<w:p>" + inline_obj("http://schemas.openxmlformats.org/drawingml/2006/chart", '<c:chart r:id="r1"/>') + "</w:p>"
+        "<w:p>"
+        + inline_obj("http://schemas.openxmlformats.org/drawingml/2006/chart", '<c:chart r:id="r1"/>')
+        + "</w:p>"
         "<w:p><w:r><mc:AlternateContent>"
         '<mc:Choice Requires="cx1"><w:drawing><wp:inline><a:graphic>'
         '<a:graphicData uri="http://schemas.microsoft.com/office/drawing/2014/chartex"><cx:chart r:id="r2"/>'
         "</a:graphicData></a:graphic></wp:inline></w:drawing></mc:Choice>"
-        '<mc:Fallback><w:drawing><wp:inline><a:graphic>'
+        "<mc:Fallback><w:drawing><wp:inline><a:graphic>"
         '<a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:chart r:id="r3"/>'
         "</a:graphicData></a:graphic></wp:inline></w:drawing></mc:Fallback>"
         "</mc:AlternateContent></w:r></w:p>"
@@ -2714,7 +2709,7 @@ def test_audit_g3_14_docx_objects_watermarks_and_xlsx_smartart(tmp_path):
     xdr = "http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing"
     drawing_xml = (
         f'<xdr:wsDr xmlns:xdr="{xdr}" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
-        '<xdr:twoCellAnchor><xdr:graphicFrame><a:graphic>'
+        "<xdr:twoCellAnchor><xdr:graphicFrame><a:graphic>"
         '<a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/diagram">'
         '<dgm:relIds xmlns:dgm="http://schemas.openxmlformats.org/drawingml/2006/diagram" '
         'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" r:dm="rId1"/>'
@@ -2799,7 +2794,7 @@ def test_audit_g3_16_docx_style_inherited_formatting_vanish_strike_vertalign(tmp
         '<w:basedOn w:val="HidP"/></w:style>'
     )
     body = (
-        '<w:p><w:r><w:t>Revenue 2026: 1,250</w:t></w:r>'
+        "<w:p><w:r><w:t>Revenue 2026: 1,250</w:t></w:r>"
         '<w:r><w:rPr><w:rStyle w:val="FootnoteReference"/></w:rPr><w:t>1</w:t></w:r>'
         "<w:r><w:t> thousand</w:t></w:r></w:p>"
         '<w:p><w:r><w:rPr><w:rStyle w:val="Old"/></w:rPr><w:t>Price USD 100</w:t></w:r>'
@@ -2931,9 +2926,8 @@ def test_audit_g3_18_pptx_equations_a14m_and_alternate_content(tmp_path):
     extra = (
         "<mc:AlternateContent>"
         f'<mc:Choice Requires="a14">{sp(9, eq_para)}</mc:Choice>'
-        f'<mc:Fallback>{sp(9, "<a:p><a:r><a:t>FALLBACK_DUPLICATE</a:t></a:r></a:p>")}</mc:Fallback>'
-        "</mc:AlternateContent>"
-        + sp(10, f"<a:p><a:r><a:t>10</a:t></a:r>{eq_num}<a:r><a:t>5</a:t></a:r></a:p>")
+        f"<mc:Fallback>{sp(9, '<a:p><a:r><a:t>FALLBACK_DUPLICATE</a:t></a:r></a:p>')}</mc:Fallback>"
+        "</mc:AlternateContent>" + sp(10, f"<a:p><a:r><a:t>10</a:t></a:r>{eq_num}<a:r><a:t>5</a:t></a:r></a:p>")
     )
     dst = tmp_path / "eq.pptx"
     with zipfile.ZipFile(raw, "r") as zin, zipfile.ZipFile(dst, "w", compression=zipfile.ZIP_DEFLATED) as zout:
@@ -3162,8 +3156,7 @@ def test_audit_g4_24_pptx_charts_3d_axes_dispunits_bubble_and_dlbl(tmp_path):
     assert "Fiscal year" in parts_du[0].text
     assert "USD million" not in parts_du[0].text
     assert (
-        "1 chart(s) show their values in display units such as thousands or millions; "
-        "the full stored values are given."
+        "1 chart(s) show their values in display units such as thousands or millions; the full stored values are given."
     ) in warn_du, warn_du
 
     # e) Bubble chart sizes row after values
@@ -3196,9 +3189,7 @@ def test_audit_g4_21_html_outdated_charset_label_with_valid_utf8(tmp_path):
         parts, warnings = parse(p, "html")
         assert_valid_parts(parts)
         assert parts[0].text == vn_text
-        assert warnings == [
-            f"The page names the charset {label}, but its bytes are valid UTF-8; it was read as UTF-8."
-        ]
+        assert warnings == [f"The page names the charset {label}, but its bytes are valid UTF-8; it was read as UTF-8."]
 
     # Real legacy encodings and pure ASCII must keep existing decoding with NO new warning
     legacy_cases = [
@@ -3464,8 +3455,7 @@ def test_audit_h4_html_rowspan_overlap_and_blank_spans_fast(tmp_path):
     assert parts[0].text.splitlines()[-1] == "Gadget | 20 | 24"
 
     blank_1 = (
-        "<table><tr>" + "<td colspan=100 rowspan=1000>" * 1000 + "</tr>"
-        + "<tr></tr>" * 999 + "</table><p>Total 90</p>"
+        "<table><tr>" + "<td colspan=100 rowspan=1000>" * 1000 + "</tr>" + "<tr></tr>" * 999 + "</table><p>Total 90</p>"
     )
     blank_2 = "<table>" + "<tr><td rowspan=1000 colspan=100>" * 3000 + "</table><p>Total 90</p>"
     for idx, html in enumerate((blank_1, blank_2)):
@@ -4014,8 +4004,7 @@ def test_audit_h6_indented_inner_table_keeps_columns_and_matches_compact(tmp_pat
 
     def outer_row(cell_html: str, qty: int, price: str) -> str:
         return (
-            f"    <tr>\n      <td>\n{cell_html}\n      </td>\n"
-            f"      <td>{qty}</td>\n      <td>{price}</td>\n    </tr>\n"
+            f"    <tr>\n      <td>\n{cell_html}\n      </td>\n      <td>{qty}</td>\n      <td>{price}</td>\n    </tr>\n"
         )
 
     def one_col(*vals: str) -> str:
@@ -4030,10 +4019,7 @@ def test_audit_h6_indented_inner_table_keeps_columns_and_matches_compact(tmp_pat
 
     # Shop e-mail with one-column inner table in product cell
     mail_1 = (
-        head
-        + outer_row(one_col("Blue mug", "SKU 4711"), 2, "19.80")
-        + outer_row(one_col("Tea pot"), 1, "35.00")
-        + end
+        head + outer_row(one_col("Blue mug", "SKU 4711"), 2, "19.80") + outer_row(one_col("Tea pot"), 1, "35.00") + end
     )
     parts_1, warn_1 = parse(make_html(tmp_path / "mail_one.html", mail_1), "html")
     assert_valid_parts(parts_1)
@@ -4043,12 +4029,7 @@ def test_audit_h6_indented_inner_table_keeps_columns_and_matches_compact(tmp_pat
     assert by_val_1["35.00"] == 'under "Order 1001", table 1, row 3, cell 3'
 
     # Shop e-mail with picture+name inner table in product cell
-    mail_2 = (
-        head
-        + outer_row(pic_name("Blue mug"), 2, "19.80")
-        + outer_row(pic_name("Tea pot"), 1, "35.00")
-        + end
-    )
+    mail_2 = head + outer_row(pic_name("Blue mug"), 2, "19.80") + outer_row(pic_name("Tea pot"), 1, "35.00") + end
     parts_2, warn_2 = parse(make_html(tmp_path / "mail_pic.html", mail_2), "html")
     assert_valid_parts(parts_2)
     assert parts_2[0].text == "Order 1001\nProduct | Qty | Price\nBlue mug | 2 | 19.80\nTea pot | 1 | 35.00"
@@ -4062,9 +4043,15 @@ def test_audit_h6_indented_inner_table_keeps_columns_and_matches_compact(tmp_pat
         ("checkbox_first", '<table><tr><td><input type="checkbox" checked></td><td>Express</td></tr></table>'),
         ("picture_first", '<table><tr><td><img src="x.png"></td><td>Express</td></tr></table>'),
         ("vis_hidden_first", '<table><tr><td style="visibility:hidden">x</td><td>Express</td></tr></table>'),
-        ("three_rows_one_col", "<table><tr><td>Line 1</td></tr><tr><td>Line 2</td></tr><tr><td>Line 3</td></tr></table>"),
+        (
+            "three_rows_one_col",
+            "<table><tr><td>Line 1</td></tr><tr><td>Line 2</td></tr><tr><td>Line 3</td></tr></table>",
+        ),
         ("two_text_cells", "<table><tr><td>Net</td><td>10</td></tr><tr><td>Tax</td><td>2</td></tr></table>"),
-        ("struck_cell", '<table><tr><td style="text-decoration:line-through">100</td></tr><tr><td>90</td></tr></table>'),
+        (
+            "struck_cell",
+            '<table><tr><td style="text-decoration:line-through">100</td></tr><tr><td>90</td></tr></table>',
+        ),
     ]
     for name, inner_compact in inner_cases:
         inner_indented = (
