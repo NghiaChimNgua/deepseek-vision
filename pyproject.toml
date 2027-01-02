@@ -1,6 +1,6 @@
 [project]
 name = "deepseek-vision"
-version = "0.2.0"
+version = "0.2.1"
 description = "MCP server that finds, reads and checks documents (PDF, Office, CSV, text and web pages), using DeepSeek as a cheap worker"
 readme = "README.md"
 license = "MIT"
