@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from importlib.metadata import version
 from pathlib import Path
 
 import pytest
@@ -122,7 +123,7 @@ def test_requests_are_honest_and_carry_nothing_of_ours(site, run, monkeypatch):
     monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-secret")
     run()
     for _, headers in site.requests:
-        assert headers["User-Agent"] == "deepseek-vision/0.2"
+        assert headers["User-Agent"] == f"deepseek-vision/{version('deepseek-vision')}"
         assert "Cookie" not in headers and "sk-secret" not in str(headers)
 
 
