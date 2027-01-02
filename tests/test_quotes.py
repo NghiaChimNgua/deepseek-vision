@@ -712,7 +712,15 @@ def test_internal_marks_are_shown_as_hyphens() -> None:
         ("The fee is due ex-\ncept in May.", "The fee is due", ["except after"]),
         ("The Supplier shall not\r\npay USD 500.", "pay USD 500", ["not before"]),
         ("Payment is subject to the fee.", "to the fee", ["subject to before"]),
+        ("The Supplier does-\nn't pay the fee.", "pay the fee", ["not before"]),
+        # "only" and "limited to" in another paragraph
+        ("This fee is not\n\nOnly for VIPs.", "This fee", ["not after"]),
+        ("This fee is not\n\nLimited to Europe.", "This fee", ["not after"]),
+        ("The fee " + "x" * 52 + " is not\n\nOnly for VIPs.", "The fee", ["not after"]),  # at the window's edge
         # these do limit
+        ("The Supplier cannot only deliver parts.", "deliver parts", ["not before"]),
+        ("These items are not-for-sale in Europe.", "in Europe", ["not before"]),
+        ("The Buyer shall not pay more than\n500. Payment is monthly.", "500", ["not before"]),
         ("Delivery is due not later than 5 May.", "later than 5 May", ["not before"]),
         ("It pays not less than 5 and not more than 9.", "9", ["not before"]),
         # a point that ends no sentence
@@ -738,6 +746,8 @@ def test_condition_near_the_quote_gives_a_hint(page: str, quote: str, expected: 
         ("It shall not only pay the fee but also the tax.", "pay the fee"),
         ("Costs, including but not limited to freight, are paid.", "freight"),
         ("A not-for-profit firm pays the fee.", "pays the fee"),
+        ("The fee " + "x" * 52 + " is not only low.", "The fee"),  # "only" is outside the window
+        ("The Buyer can not pay the fee.", "not pay the fee"),
         ("The knot, notable notice and exceptional note of the fee.", "of the fee"),
         ("The Supplier shall not pay, and does not owe, the fee.", "shall not pay"),
         # another sentence
@@ -752,6 +762,9 @@ def test_condition_near_the_quote_gives_a_hint(page: str, quote: str, expected: 
         ("- not refundable\n- the fee\n- not late", "the fee"),
         ("1. do not wait\n2. pay the fee\n3. do not wait", "pay the fee"),
         ("(a) unless waived; (b) the fee; and (c) except tax", "the fee"),
+        ("The fee is due; AND (b) except tax", "The fee is due"),
+        ("The fee is due; OR (b) unless waived", "The fee is due"),
+        ("\u2022Not refundable\n\u2022The fee\n\u2022Except tax", "The fee"),
         ("\u2022 unless waived\r\n\u2022 the fee\r\n\u2022 except tax", "the fee"),
         ("| Freight | not included | 5 |", "Freight"),
         # outside the window
