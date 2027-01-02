@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import codecs
 import csv
 import datetime as dt
 import io
@@ -249,8 +248,24 @@ def _validate_ooxml_zip(path: Path, fmt: str) -> None:
 
             # Stream-check all non-media members for actual inflated size (guards lied headers) and DTD/XXE.
             _media_exts = (
-                ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".tif", ".tiff", ".webp", ".emf", ".wmf",
-                ".ico", ".mp3", ".mp4", ".wav", ".ttf", ".otf", ".woff", ".woff2",
+                ".png",
+                ".jpg",
+                ".jpeg",
+                ".gif",
+                ".bmp",
+                ".tif",
+                ".tiff",
+                ".webp",
+                ".emf",
+                ".wmf",
+                ".ico",
+                ".mp3",
+                ".mp4",
+                ".wav",
+                ".ttf",
+                ".otf",
+                ".woff",
+                ".woff2",
             )
             actual_total = 0
             content_types_bytes = b""
@@ -441,8 +456,7 @@ def _parse_lines(path: Path, fmt: str) -> tuple[list[PartTuple], list[str]]:
         for line_num, line in enumerate(lines, start=1):
             if len(line) > MAX_BLOCK_CHARS:
                 raise DocumentError(
-                    f"Line {line_num} holds more than {MAX_BLOCK_CHARS:,} characters, "
-                    "which is the limit for one block."
+                    f"Line {line_num} holds more than {MAX_BLOCK_CHARS:,} characters, which is the limit for one block."
                 )
             cells = [(0, len(line), f"line {line_num}", {})] if line else []
             yield Block(line, cells, None)
@@ -516,8 +530,7 @@ def _extract_csv_headers(row: list[str]) -> dict[int, str]:
     if not non_empty:
         return {}
     has_text_header = any(
-        len(val) <= 60 and not _CONTROL_RE.search(val) and not _CSV_NUMERIC_RE.fullmatch(val)
-        for _, val in non_empty
+        len(val) <= 60 and not _CONTROL_RE.search(val) and not _CSV_NUMERIC_RE.fullmatch(val) for _, val in non_empty
     )
     if not has_text_header:
         return {}
@@ -616,9 +629,44 @@ _HTML_SKIP_TAGS = frozenset({"head", "script", "style", "noscript", "template", 
 _HTML_HEADING_TAGS: dict[str, int] = {"h1": 1, "h2": 2, "h3": 3, "h4": 4, "h5": 5, "h6": 6}
 _HTML_INLINE_TAGS = frozenset(
     {
-        "a", "abbr", "acronym", "b", "bdi", "bdo", "big", "cite", "code", "data", "del", "dfn", "em", "font", "i",
-        "ins", "kbd", "mark", "nobr", "output", "q", "rp", "rt", "ruby", "s", "samp", "slot", "small", "span",
-        "strike", "strong", "sub", "sup", "time", "tt", "u", "var", "wbr",
+        "a",
+        "abbr",
+        "acronym",
+        "b",
+        "bdi",
+        "bdo",
+        "big",
+        "cite",
+        "code",
+        "data",
+        "del",
+        "dfn",
+        "em",
+        "font",
+        "i",
+        "ins",
+        "kbd",
+        "mark",
+        "nobr",
+        "output",
+        "q",
+        "rp",
+        "rt",
+        "ruby",
+        "s",
+        "samp",
+        "slot",
+        "small",
+        "span",
+        "strike",
+        "strong",
+        "sub",
+        "sup",
+        "time",
+        "tt",
+        "u",
+        "var",
+        "wbr",
     }
 )
 _HTML_STRIKE_TAGS = frozenset({"del", "s", "strike"})
@@ -1153,15 +1201,9 @@ def _html_collect_inline(
                 prev_ch = ""
                 saved_prev = prev_closed_inline
                 from_input = prev_closed_inline == "input"
-                if (
-                    prev_closed_inline is not None
-                    and (
-                        prev_closed_inline in ("sup", "input")
-                        or (
-                            prev_closed_inline not in _HTML_OWN_RULE_INLINE
-                            and tag not in _HTML_OWN_RULE_INLINE
-                        )
-                    )
+                if prev_closed_inline is not None and (
+                    prev_closed_inline in ("sup", "input")
+                    or (prev_closed_inline not in _HTML_OWN_RULE_INLINE and tag not in _HTML_OWN_RULE_INLINE)
                 ):
                     touch_slot = len(pieces)
                     pieces.append("")
@@ -1725,9 +1767,7 @@ def _parse_html(path: Path) -> tuple[list[PartTuple], list[str]]:
     if state["images"]:
         warnings.append(f"Skipped {state['images']} image(s); images are not read (no OCR).")
     if state["huge_spans"]:
-        warnings.append(
-            f"Ignored {state['huge_spans']} table cell span attribute(s) exceeding {MAX_TABLE_COLSPAN:,}."
-        )
+        warnings.append(f"Ignored {state['huge_spans']} table cell span attribute(s) exceeding {MAX_TABLE_COLSPAN:,}.")
     if state["strikethrough"]:
         warnings.append(
             f"Found {state['strikethrough']} struck-through text element(s) (<del>/<s>); their text was included."
@@ -1960,9 +2000,7 @@ def _docx_extract_math_text(math_el: etree._Element, depth: int = 0) -> str:
         return math_el.text or ""
     if local == "r":
         return "".join(
-            child.text or ""
-            for child in math_el
-            if isinstance(child.tag, str) and child.tag.rsplit("}", 1)[-1] == "t"
+            child.text or "" for child in math_el if isinstance(child.tag, str) and child.tag.rsplit("}", 1)[-1] == "t"
         )
     if local == "f":
         num_el = math_el.find(_mtag("num"))
@@ -3740,9 +3778,7 @@ def _pptx_extract_chart_blocks(
 
     epoch = _pptx_chart_epoch(chart)
     had_unreadable_plot = False
-    raw_chart_els = (
-        [ch for ch in plot_area if _xml_local(ch).endswith("Chart")] if plot_area is not None else []
-    )
+    raw_chart_els = [ch for ch in plot_area if _xml_local(ch).endswith("Chart")] if plot_area is not None else []
     try:
         num_plots = len(chart.plots)
     except Exception:
@@ -3778,9 +3814,7 @@ def _pptx_extract_chart_blocks(
                     x_blk = _join_cells(x_items)
                     if x_blk.text:
                         blocks.append(x_blk)
-                items: list[tuple[str, str, dict[str, str]]] = [
-                    (s_name, f"{loc_prefix}, series {s_idx}", {})
-                ]
+                items: list[tuple[str, str, dict[str, str]]] = [(s_name, f"{loc_prefix}, series {s_idx}", {})]
                 values = _pptx_series_num_values(series, "val") or _pptx_series_num_values(series, "yVal")
                 for v_idx, v_txt in enumerate(values, start=1):
                     if v_idx - 1 < len(cats) and cats[v_idx - 1]:
@@ -4053,9 +4087,7 @@ def _parse_pptx(path: Path) -> tuple[list[PartTuple], list[str]]:
             "such as thousands or millions; the full stored values are given."
         )
     if pptx_counters["custom_dlbls"]:
-        warnings.append(
-            f"Skipped {pptx_counters['custom_dlbls']} data label(s) with their own text in charts."
-        )
+        warnings.append(f"Skipped {pptx_counters['custom_dlbls']} data label(s) with their own text in charts.")
     if skipped_graphics:
         warnings.append(f"Skipped {skipped_graphics} SmartArt or graphic frame element(s) in PPTX.")
     if hidden_shapes:
@@ -4065,9 +4097,7 @@ def _parse_pptx(path: Path) -> tuple[list[PartTuple], list[str]]:
             f"Found {pptx_counters['strikethrough']} struck-through text run(s) in PPTX; their text was included."
         )
     if huge_spans:
-        warnings.append(
-            f"Ignored {huge_spans} table cell span attribute(s) exceeding {MAX_TABLE_COLSPAN:,}."
-        )
+        warnings.append(f"Ignored {huge_spans} table cell span attribute(s) exceeding {MAX_TABLE_COLSPAN:,}.")
     return all_parts or [PartTuple("presentation", "", [])], warnings
 
 

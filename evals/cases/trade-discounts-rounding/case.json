@@ -1,0 +1,102 @@
+{
+  "schema_version": 1,
+  "id": "trade-discounts-rounding",
+  "title": "Discounted invoice lines whose rounded net amounts differ from the printed total only by 0.01 rounding",
+  "category": "trade_docs",
+  "provenance": {
+    "kind": "synthetic",
+    "license": "MIT",
+    "note": "Invented discounted invoice CSV; 15%-discounted line products are omitted per trade_docs rules and the 0.01 sum gap is explained by rounding."
+  },
+  "document": "discounted_invoice.csv",
+  "tool": "extract_document",
+  "mode": "trade_docs",
+  "pages": null,
+  "model_answer": {
+    "fields": [
+      {
+        "name": "invoice_total",
+        "value": "340.25",
+        "page": 1,
+        "quote": "Invoice Total |  |  |  |  |  | 340.25"
+      }
+    ],
+    "calculations": [
+      {
+        "name": "line 4",
+        "operation": "product",
+        "operands": [
+          {
+            "value": "4",
+            "page": 1,
+            "quote": "4 | Mounting Rail 2m | 4 | pcs | 25.00 | 0% | 100.00"
+          },
+          {
+            "value": "25.00",
+            "page": 1,
+            "quote": "4 | Mounting Rail 2m | 4 | pcs | 25.00 | 0% | 100.00"
+          }
+        ],
+        "result": {
+          "value": "100.00",
+          "page": 1,
+          "quote": "4 | Mounting Rail 2m | 4 | pcs | 25.00 | 0% | 100.00"
+        }
+      },
+      {
+        "name": "invoice total",
+        "operation": "sum",
+        "operands": [
+          {
+            "value": "84.79",
+            "page": 1,
+            "quote": "1 | 35mm Steel Bracket | 7 | pcs | 14.25 | 15% | 84.79"
+          },
+          {
+            "value": "85.30",
+            "page": 1,
+            "quote": "2 | Anchor Sleeve M8 | 9 | pcs | 11.15 | 15% | 85.30"
+          },
+          {
+            "value": "70.17",
+            "page": 1,
+            "quote": "3 | Washer Pack 50ct | 13 | packs | 6.35 | 15% | 70.17"
+          },
+          {
+            "value": "100.00",
+            "page": 1,
+            "quote": "4 | Mounting Rail 2m | 4 | pcs | 25.00 | 0% | 100.00"
+          }
+        ],
+        "result": {
+          "value": "340.25",
+          "page": 1,
+          "quote": "Invoice Total |  |  |  |  |  | 340.25"
+        }
+      }
+    ],
+    "discrepancies": []
+  },
+  "expect": {
+    "page_count": 1,
+    "calculations": [
+      {
+        "name": "line 4",
+        "computed": "100.00",
+        "status": "match"
+      },
+      {
+        "name": "invoice total",
+        "computed": "340.26",
+        "status": "mismatch"
+      }
+    ],
+    "discrepancies": [
+      {
+        "source": "computed",
+        "description": "invoice total: the document states 340.25, but the sum of the cited values is 340.26. The difference may be rounding of the printed values"
+      }
+    ],
+    "warnings": []
+  }
+}

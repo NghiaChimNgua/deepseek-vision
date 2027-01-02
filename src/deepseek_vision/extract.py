@@ -77,7 +77,9 @@ When deductions are already printed as negatives, use "sum", not "difference".
 
 
 # Added for formats without pages; the prompt for PDFs stays as it was.
-_PARTS_NOTE = ' A "page" here is one numbered part of the document, such as a worksheet, a slide or a run of paragraphs.'
+_PARTS_NOTE = (
+    ' A "page" here is one numbered part of the document, such as a worksheet, a slide or a run of paragraphs.'
+)
 
 # Page text could close its own block and open a false one, so its "<" is shown as "‹" there. Quotes are changed back.
 # Without "<" in the gap, because a long row of "<" would take quadratic time.
@@ -157,7 +159,9 @@ async def extract_document(
     if len(missing) == len(texts):
         return result
 
-    prompt = "\n".join(f'<page number="{page}">\n{_TAG.sub("‹", text)}\n</page>' for page, text in texts.items() if text)
+    prompt = "\n".join(
+        f'<page number="{page}">\n{_TAG.sub("‹", text)}\n</page>' for page, text in texts.items() if text
+    )
     if len(prompt) > MAX_INPUT_CHARS:
         raise DocumentError(
             f"The selected pages hold {len(prompt)} characters; the limit is {MAX_INPUT_CHARS}. "
@@ -366,9 +370,7 @@ _BEFORE = re.compile(
     rf"(?P<currency2>(?:[A-Z]{{0,3}}[{_SIGNS}]|\b{_CODES}) ?)?(?P<sign2>[-+] ?)?\Z"
 )
 # In "10 $240.00" the currency belongs to the next number.
-_TRAILING_CURRENCY = (
-    rf"(?:[A-Z]{{0,3}}[{_SIGNS}](?! ?-? ?\(? ?\d)|{_CODES}(?![^\W_])(?! ?-? ?\d)|(?:đ|đồng)(?!\w))"
-)
+_TRAILING_CURRENCY = rf"(?:[A-Z]{{0,3}}[{_SIGNS}](?! ?-? ?\(? ?\d)|{_CODES}(?![^\W_])(?! ?-? ?\d)|(?:đ|đồng)(?!\w))"
 _AFTER = re.compile(
     rf"(?P<percent> ?%)?(?: ?(?P<currency>{_TRAILING_CURRENCY}))?(?P<close> ?\))?(?: ?(?P<currency2>{_TRAILING_CURRENCY}))?"
 )
@@ -492,9 +494,7 @@ def _read(text: str, run: re.Match) -> Number | None:
     if _DOT_THOUSANDS.fullmatch(run[0]) and not percent:
         return None
 
-    printed = {
-        match[group].strip() for match in (before, after) for group in ("currency", "currency2") if match[group]
-    }
+    printed = {match[group].strip() for match in (before, after) for group in ("currency", "currency2") if match[group]}
     currencies = _currencies(printed)
     if len(currencies) > 1:
         return None

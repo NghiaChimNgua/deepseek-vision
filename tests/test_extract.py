@@ -51,7 +51,11 @@ TOTAL = cite("$1,250.50", "Total due $1,250.50")
 
 
 def calculation(operation="sum", operands=(WIDGETS, FREIGHT), result=TOTAL, **extra):
-    return {"calculations": [{"name": "Total", "operation": operation, "operands": list(operands), "result": result} | extra]}
+    return {
+        "calculations": [
+            {"name": "Total", "operation": operation, "operands": list(operands), "result": result} | extra
+        ]
+    }
 
 
 # --- numbers ---------------------------------------------------------------
@@ -216,7 +220,9 @@ async def test_hallucinated_numbers_are_unverifiable(run, bad, position):
 @pytest.mark.anyio
 async def test_number_cut_from_its_scale_word_is_unverifiable(run):
     page = {1: "Sales 1.2 million\nOther 500\nTotal 501.2"}
-    answer = calculation(operands=[cite("1.2", "Sales 1.2"), cite("500", "Other 500")], result=cite("501.2", "Total 501.2"))
+    answer = calculation(
+        operands=[cite("1.2", "Sales 1.2"), cite("500", "Other 500")], result=cite("501.2", "Total 501.2")
+    )
     assert (await run(answer, pages=page))["calculations"][0]["status"] == "unverifiable"
 
 
@@ -346,7 +352,10 @@ async def test_the_warning_counts_only_the_other_values(run):
 
 @pytest.mark.anyio
 async def test_model_discrepancies_carry_evidence(run):
-    item = {"description": "Dates differ", "evidence": [{"page": 1, "quote": "Invoice 77"}, {"page": 1, "quote": "Nope"}]}
+    item = {
+        "description": "Dates differ",
+        "evidence": [{"page": 1, "quote": "Invoice 77"}, {"page": 1, "quote": "Nope"}],
+    }
     (found,) = (await run({"discrepancies": [item]}))["discrepancies"]
     assert found == {
         "source": "model",

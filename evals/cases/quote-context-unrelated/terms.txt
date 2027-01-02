@@ -1,0 +1,4 @@
+HOSTING TERMS
+
+The platform provides not only automated daily backups but also instant point-in-time recovery.
+Support engineers respond to Severity 1 tickets within 1 hour for paid plans. Unless requested, logs stay 90 days.

@@ -1,0 +1,58 @@
+{
+  "schema_version": 1,
+  "id": "quote-context-unrelated",
+  "title": "verify_quotes with include_context emits no warning for 'not only ... but also' or 'unless' in an unrelated sentence",
+  "category": "quote_context",
+  "provenance": {
+    "kind": "synthetic",
+    "license": "MIT",
+    "note": "Invented managed hosting service terms plain-text document written for this evaluation suite."
+  },
+  "document": "terms.txt",
+  "tool": "verify_quotes",
+  "quotes": [
+    {
+      "quote": "automated daily backups",
+      "page": 1
+    },
+    {
+      "quote": "Support engineers respond to Severity 1 tickets within 1 hour",
+      "page": 1
+    }
+  ],
+  "include_context": true,
+  "expect": {
+    "page_count": 1,
+    "results": [
+      {
+        "status": "verified",
+        "match_count": 1,
+        "context_count": 1,
+        "matches": [
+          {
+            "page": 1,
+            "context_before": "HOSTING TERMS The platform provides not only",
+            "matched_text": "automated daily backups",
+            "source_location": "line 3",
+            "condition_warning": null
+          }
+        ]
+      },
+      {
+        "status": "verified",
+        "match_count": 1,
+        "context_count": 1,
+        "matches": [
+          {
+            "page": 1,
+            "matched_text": "Support engineers respond to Severity 1 tickets within 1 hour",
+            "context_after": "for paid plans. Unless requested, logs stay 90 days.",
+            "source_location": "line 4",
+            "condition_warning": null
+          }
+        ]
+      }
+    ],
+    "warnings": []
+  }
+}

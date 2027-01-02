@@ -92,7 +92,7 @@ def test_the_parent_kills_a_child_that_does_not_stop_itself(tmp_path, monkeypatc
         "print('SECRET')",
         "print('[1]')",
         "print('{}')",
-        "print('{\"result\": [1, {\"SECRET\": 2}]}')",
+        'print(\'{"result": [1, {"SECRET": 2}]}\')',
     ],
 )
 @pytest.mark.parametrize("operation", OPERATIONS)
@@ -198,9 +198,7 @@ def test_extraction_stops_at_the_page_that_passes_the_text_limit(tmp_path, monke
     limit = len(extract_pages(path, "1")[1][1])
     read = []
     original = pdf.pdfium.PdfTextPage.get_text_range
-    monkeypatch.setattr(
-        pdf.pdfium.PdfTextPage, "get_text_range", lambda self: read.append(original(self)) or read[-1]
-    )
+    monkeypatch.setattr(pdf.pdfium.PdfTextPage, "get_text_range", lambda self: read.append(original(self)) or read[-1])
     with pytest.raises(DocumentError, match="characters of text"):
         pdf._extract_pages(path, None, limit)  # in this process, where the patch applies
     assert len(read) == 2  # of 3 pages
@@ -276,7 +274,9 @@ async def test_the_real_server_refuses_a_page_with_too_much_text(tmp_path):
             assert result.is_error and "SECRET" not in result.content[0].text
             return result.content[0].text
 
-        assert "Page 2 holds more than 200,000 characters" in await error("verify_quotes", path="over.pdf", quotes=quotes)
+        assert "Page 2 holds more than 200,000 characters" in await error(
+            "verify_quotes", path="over.pdf", quotes=quotes
+        )
         assert "Page 2 holds more than 200,000 characters" in await error("extract_document", path="over.pdf")
         # Without that page, the call reaches the check of the missing key, before any request.
         assert "DEEPSEEK_API_KEY" in await error("extract_document", path="over.pdf", pages="1")

@@ -130,9 +130,7 @@ def test_resolve_document_valid_relative_absolute_and_internal_symlink(
     assert resolved_link == expected
 
 
-def test_resolve_document_reads_env_at_call_time(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_resolve_document_reads_env_at_call_time(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     root1 = tmp_path / "root1"
     root2 = tmp_path / "root2"
     pdf1 = make_finance_pdf(root1 / "a.pdf")
@@ -200,9 +198,7 @@ def test_the_way_through_an_outside_folder_tells_nothing_about_it(
             resolve_document(f"{outside}/{name}/../../../root/a.pdf")
 
 
-def test_resolve_document_rejects_non_pdf_dir_and_bad_inputs(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_resolve_document_rejects_non_pdf_dir_and_bad_inputs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     root = tmp_path / "root"
     root.mkdir()
     txt = root / "notes.txt"
@@ -453,9 +449,7 @@ def test_extract_pages_restores_line_end_hyphens(tmp_path: Path, monkeypatch: py
     assert extract_pages(path)[1] == {1: expected}
 
     # Some PDFium versions report U+0002 instead of U+FFFE.
-    monkeypatch.setattr(
-        "pypdfium2.PdfTextPage.get_text_range", lambda self: "sign this agree\x02ment on 10-\r\n20 May"
-    )
+    monkeypatch.setattr("pypdfium2.PdfTextPage.get_text_range", lambda self: "sign this agree\x02ment on 10-\r\n20 May")
     assert pdf._extract_pages(path, None)[0][1] == {1: expected}  # in this process, where the patch applies
 
 

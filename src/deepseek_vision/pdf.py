@@ -172,9 +172,7 @@ def parse_pages(spec: str | None, page_count: int) -> list[int]:
         if _SINGLE_PAGE_RE.fullmatch(part) is not None:
             num = int(part)
             if num < 1 or num > page_count:
-                raise DocumentError(
-                    f"Page {num} is out of range (document has {page_count} pages)."
-                )
+                raise DocumentError(f"Page {num} is out of range (document has {page_count} pages).")
             selected.add(num)
             continue
 
@@ -185,9 +183,7 @@ def parse_pages(spec: str | None, page_count: int) -> list[int]:
             if start > end:
                 raise DocumentError(f"Invalid page range {part!r}: start exceeds end.")
             if start < 1 or end > page_count:
-                raise DocumentError(
-                    f"Page range {part!r} is out of range (document has {page_count} pages)."
-                )
+                raise DocumentError(f"Page range {part!r} is out of range (document has {page_count} pages).")
             selected.update(range(start, end + 1))
             continue
 
@@ -502,8 +498,10 @@ def _annotations(document: pdfium.PdfDocument, page: pdfium.PdfPage) -> tuple[bo
             pdfium_c.FPDFAnnot_SetFlags(annotation, flags | pdfium_c.FPDF_ANNOT_FLAG_HIDDEN)
         elif kind not in (pdfium_c.FPDF_ANNOT_LINK, pdfium_c.FPDF_ANNOT_POPUP):
             annotated = True
-            marked = marked or kind in _MARKS or (
-                kind == pdfium_c.FPDF_ANNOT_WIDGET and _is_ticked_or_signed(document, annotation)
+            marked = (
+                marked
+                or kind in _MARKS
+                or (kind == pdfium_c.FPDF_ANNOT_WIDGET and _is_ticked_or_signed(document, annotation))
             )
         pdfium_c.FPDFPage_CloseAnnot(annotation)
     return annotated, marked
@@ -623,9 +621,7 @@ def _page(path: Path, page: int, dpi: int) -> tuple[None, bytes]:
     try:
         total = len(doc)
         if page > total:
-            raise DocumentError(
-                f"Page {page} is out of range (document has {total} pages)."
-            )
+            raise DocumentError(f"Page {page} is out of range (document has {total} pages).")
         pdf_page = doc[page - 1]
         try:
             w_pts, h_pts = pdf_page.get_size()

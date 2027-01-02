@@ -17,6 +17,7 @@ import sys
 import tempfile
 import threading
 import time
+from importlib.metadata import version
 from importlib.util import find_spec
 from pathlib import Path
 from typing import Any
@@ -25,7 +26,7 @@ from urllib.parse import urlsplit
 from .pdf import DocumentError
 
 PRIVATE_HOSTS_ENV_VAR = "DEEPSEEK_VISION_PRIVATE_HOSTS"
-USER_AGENT = "deepseek-vision/0.2"
+USER_AGENT = f"deepseek-vision/{version('deepseek-vision')}"
 
 MAX_DEPTH = 5
 MAX_PAGES = 100

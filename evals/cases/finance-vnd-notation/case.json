@@ -1,0 +1,194 @@
+{
+  "schema_version": 1,
+  "id": "finance-vnd-notation",
+  "title": "Vietnamese currency marks (đ, đồng, VND) with comma-grouped match and documented dot-thousands unverifiable limitation",
+  "category": "finance",
+  "provenance": {
+    "kind": "synthetic",
+    "license": "MIT",
+    "note": "Invented Vietnamese expense summary; dot-thousands amounts (1.500.000 đ) being unverifiable is a documented README limitation. The sums of section C mix đồng or đ with USD, so they are unverifiable only if both marks are read as a currency."
+  },
+  "document": "summary.txt",
+  "tool": "extract_document",
+  "mode": "finance",
+  "pages": null,
+  "model_answer": {
+    "fields": [
+      {
+        "name": "shipping_cost",
+        "value": "1,500,000 đồng",
+        "page": 1,
+        "quote": "Chi phí vận chuyển: 1,500,000 đồng"
+      },
+      {
+        "name": "packing_fee",
+        "value": "750,000 đ",
+        "page": 1,
+        "quote": "Phí đóng gói: 750,000 đ"
+      },
+      {
+        "name": "section_a_total",
+        "value": "2,250,000 VND",
+        "page": 1,
+        "quote": "Tổng cộng mục A: 2,250,000 VND"
+      },
+      {
+        "name": "maintenance_service",
+        "value": "1.500.000 đ",
+        "page": 1,
+        "quote": "Dịch vụ bảo trì: 1.500.000 đ"
+      },
+      {
+        "name": "section_b_total",
+        "value": "2.000.000 đ",
+        "page": 1,
+        "quote": "Tổng cộng mục B: 2.000.000 đ"
+      }
+    ],
+    "calculations": [
+      {
+        "name": "Tổng cộng mục A",
+        "operation": "sum",
+        "operands": [
+          {
+            "value": "1,500,000 đồng",
+            "page": 1,
+            "quote": "Chi phí vận chuyển: 1,500,000 đồng"
+          },
+          {
+            "value": "750,000 đ",
+            "page": 1,
+            "quote": "Phí đóng gói: 750,000 đ"
+          }
+        ],
+        "result": {
+          "value": "2,250,000 VND",
+          "page": 1,
+          "quote": "Tổng cộng mục A: 2,250,000 VND"
+        }
+      },
+      {
+        "name": "Tổng cộng mục B",
+        "operation": "sum",
+        "operands": [
+          {
+            "value": "1.500.000 đ",
+            "page": 1,
+            "quote": "Dịch vụ bảo trì: 1.500.000 đ"
+          },
+          {
+            "value": "500.000 đ",
+            "page": 1,
+            "quote": "Phụ tùng thay thế: 500.000 đ"
+          }
+        ],
+        "result": {
+          "value": "2.000.000 đ",
+          "page": 1,
+          "quote": "Tổng cộng mục B: 2.000.000 đ"
+        }
+      },
+      {
+        "name": "consulting_and_software",
+        "operation": "sum",
+        "operands": [
+          {
+            "value": "900,000",
+            "page": 1,
+            "quote": "Phí tư vấn: 900,000 đồng"
+          },
+          {
+            "value": "100",
+            "page": 1,
+            "quote": "Phí phần mềm: 100 USD"
+          }
+        ],
+        "result": {
+          "value": "900,100",
+          "page": 1,
+          "quote": "Cộng phí tư vấn và phần mềm: 900,100"
+        }
+      },
+      {
+        "name": "inspection_and_translation",
+        "operation": "sum",
+        "operands": [
+          {
+            "value": "400,000",
+            "page": 1,
+            "quote": "Phí kiểm định: 400,000 đ"
+          },
+          {
+            "value": "50",
+            "page": 1,
+            "quote": "Phí dịch thuật: 50 USD"
+          }
+        ],
+        "result": {
+          "value": "400,050",
+          "page": 1,
+          "quote": "Cộng phí kiểm định và dịch thuật: 400,050"
+        }
+      }
+    ],
+    "discrepancies": []
+  },
+  "expect": {
+    "page_count": 1,
+    "fields": [
+      {
+        "name": "shipping_cost",
+        "quote_status": "verified",
+        "value_in_quote": true
+      },
+      {
+        "name": "packing_fee",
+        "quote_status": "verified",
+        "value_in_quote": true
+      },
+      {
+        "name": "section_a_total",
+        "quote_status": "verified",
+        "value_in_quote": true
+      },
+      {
+        "name": "maintenance_service",
+        "quote_status": "verified",
+        "value_in_quote": true
+      },
+      {
+        "name": "section_b_total",
+        "quote_status": "verified",
+        "value_in_quote": true
+      }
+    ],
+    "calculations": [
+      {
+        "name": "Tổng cộng mục A",
+        "operation": "sum",
+        "computed": "2250000",
+        "status": "match"
+      },
+      {
+        "name": "Tổng cộng mục B",
+        "operation": "sum",
+        "computed": null,
+        "status": "unverifiable"
+      },
+      {
+        "name": "consulting_and_software",
+        "operation": "sum",
+        "computed": null,
+        "status": "unverifiable"
+      },
+      {
+        "name": "inspection_and_translation",
+        "operation": "sum",
+        "computed": null,
+        "status": "unverifiable"
+      }
+    ],
+    "discrepancies": [],
+    "warnings": []
+  }
+}

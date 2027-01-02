@@ -420,7 +420,13 @@ def make_hostile_pdf(path: Path, kind: str) -> Path:
         resources, forms = b"/ExtGState<</G<</ca .5/BM/Multiply>>>>", []
         content = b"/G gs " + b"0 0 612 792 re f " * 20_000
     page = b"<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 792]/Contents 4 0 R/Resources<<%s>>>>" % resources
-    objects = [b"<</Type/Catalog/Pages 2 0 R>>", b"<</Type/Pages/Kids[3 0 R]/Count 1>>", page, stream(b"", content), *forms]
+    objects = [
+        b"<</Type/Catalog/Pages 2 0 R>>",
+        b"<</Type/Pages/Kids[3 0 R]/Count 1>>",
+        page,
+        stream(b"", content),
+        *forms,
+    ]
 
     return _write_objects(path, objects)
 
@@ -440,9 +446,9 @@ def make_annotated_pdf(path: Path, *pages: list[tuple[str, str]]) -> Path:
         return f"<<{entries}/Length {len(data)}>>stream\n{data}\nendstream"
 
     page_numbers, fields = [], []
-    for number, annotations in enumerate(pages, 1):
+    for number, page_annotations in enumerate(pages, 1):
         numbers = []
-        for index, (entries, shown) in enumerate(annotations):
+        for index, (entries, shown) in enumerate(page_annotations):
             top = 650 - 30 * (index % 20)
             text = f"/Tx BMC q BT /F1 12 Tf 2 5 Td ({shown}) Tj ET Q EMC" if shown else ""
             form = "/Type/XObject/Subtype/Form/BBox[0 0 200 20]/Resources<</Font<</F1 3 0 R>>>>"

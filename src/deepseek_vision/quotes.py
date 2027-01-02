@@ -5,10 +5,11 @@ from __future__ import annotations
 import re
 import unicodedata
 from array import array
+from bisect import bisect_left, bisect_right
 from collections.abc import Iterator
 from contextlib import contextmanager
 from functools import lru_cache
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 _SOFT_HYPHEN = "\u00ad"
 _EOL_HYPHENS = frozenset({"-", "\u2010", "\u2011"})
@@ -119,9 +120,7 @@ def _fold(cluster: str) -> str:
     if len(cluster) > _MAX_CLUSTER:
         return cluster  # normalizing a long run of marks takes quadratic time
     folded = unicodedata.normalize("NFKC", cluster)
-    if cluster[0] in _SUPERSCRIPT_SIGNS or (
-        not cluster[0].isdecimal() and any(ch.isdecimal() for ch in folded)
-    ):
+    if cluster[0] in _SUPERSCRIPT_SIGNS or (not cluster[0].isdecimal() and any(ch.isdecimal() for ch in folded)):
         return cluster
     return folded
 
@@ -280,9 +279,7 @@ def _drops_sign(page: _Normalized, page_text: str, start: int, end: int) -> bool
         following = text[tail : tail + 2]
         if following[:1] == _EOL_DIGIT_MARK:
             return True  # "500-" at a line end: a trailing minus or a joining hyphen?
-        if following[:1] == "-" and not (
-            _is_word_char(following[1:]) or _SYMBOL_RE.match(following[1:])
-        ):
+        if following[:1] == "-" and not (_is_word_char(following[1:]) or _SYMBOL_RE.match(following[1:])):
             return True
 
     closing = _CLOSE_BRACKET_RE.match(text, end)
@@ -354,12 +351,7 @@ def _has_valid_boundaries(page: _Normalized, page_text: str, start: int, end: in
             if prev == "," and start >= 2 and text[start - 2].isdigit():
                 return False
 
-        if (
-            first in (".", ",")
-            and start + 1 < end
-            and text[start + 1].isdigit()
-            and prev.isdigit()
-        ):
+        if first in (".", ",") and start + 1 < end and text[start + 1].isdigit() and prev.isdigit():
             return False
 
     if end < len(text):
@@ -373,20 +365,13 @@ def _has_valid_boundaries(page: _Normalized, page_text: str, start: int, end: in
             if nxt in (".", ",") and end + 1 < len(text) and text[end + 1].isdigit():
                 return False
 
-        if (
-            last in (".", ",")
-            and end - 2 >= start
-            and text[end - 2].isdigit()
-            and nxt.isdigit()
-        ):
+        if last in (".", ",") and end - 2 >= start and text[end - 2].isdigit() and nxt.isdigit():
             return False
 
     return not _drops_sign(page, page_text, start, end)
 
 
-def _find_matches_on_page(
-    quote: _Normalized, page_num: int, page_text: str
-) -> list[dict[str, int]]:
+def _find_matches_on_page(quote: _Normalized, page_num: int, page_text: str) -> list[dict[str, int]]:
     page = _normalize_page(page_text)
     matches: list[dict[str, int]] = []
     if quote.bare not in page.bare:
@@ -396,18 +381,14 @@ def _find_matches_on_page(
     while found := pattern.search(page.text, pos):
         start, end = found.span()
         if _has_valid_boundaries(page, page_text, start, end):
-            matches.append(
-                {"page": page_num, "start": page.starts[start], "end": page.ends[end - 1]}
-            )
+            matches.append({"page": page_num, "start": page.starts[start], "end": page.ends[end - 1]})
             pos = end
         else:
             pos = start + 1
     return matches
 
 
-def verify_quote(
-    quote: str, pages: dict[int, str], page: int | None = None
-) -> dict[str, object]:
+def verify_quote(quote: str, pages: dict[int, str], page: int | None = None) -> dict[str, object]:
     """Verify a verbatim quote against extracted page texts.
 
     Returns ``{"quote": str, "status": ..., "claimed_page": int | None, "matches": [...]}``
@@ -476,3 +457,134 @@ def verify_quote(
         "claimed_page": None,
         "matches": [],
     }
+
+
+# --- the words around a match -----------------------------------------------
+
+CONTEXT_CHARS = 60  # on each side
+MAX_MATCHED_CHARS = 2000
+
+
+def _split_word(word: str) -> str:
+    """A pattern for the word that also finds it split by a line-end hyphen."""
+    return f"{_EOL_MARK}?".join(word)
+
+
+# "not limited to" and "not only" do not limit what stands next to them, and "not-for-profit" is a name.
+# "cannot" always counts: "cannot only" forbids something.
+_CONDITION_RE = re.compile(
+    rf"(?<![\w{_EOL_MARK}])(?:{_split_word('cannot')}|{_split_word('not')}(?! only\b| limited to\b|-for-profit\b)"
+    rf"|(?P<other>{'|'.join(map(_split_word, ('except', 'unless', 'excluding', 'subject to', 'provided that')))}))"
+    rf"(?![\w{_EOL_MARK}])|(?<=[^\W\d_]|{_EOL_MARK})n't(?!\w)",
+    re.IGNORECASE,
+)
+_LOOKAHEAD = 16  # longer than any text that _CONDITION_RE looks for after a word
+_LIST_MARKER_RE = re.compile(
+    r"[\u2022\u2023\u25aa\u25cf\u25e6\u00b7]|(?:[-*]|#{1,6}|\(?(?:\d{1,2}|[a-z]|[ivx]{2,5})[.)]) ", re.I
+)
+_INLINE_MARKER_RE = re.compile(r"\((?:\d{1,3}|[a-z]|[ivx]{2,5})\) ", re.I)
+_LAST_WORD_RE = re.compile(r"[^\W\d_]+(?:\.[^\W\d_]+)*$")
+_INITIALS_RE = re.compile(r"[^\W\d_](?:\.[^\W\d_])+")  # "e.g", "U.S"
+_ABBREVIATIONS = frozenset("approx art arts cf cl cls dr fig figs mr mrs ms para paras prof ref sec secs vs".split())
+_ABBREVIATIONS_BEFORE_NUMBER = frozenset("ch no nos p pp vol jan feb mar apr jun jul aug sep sept oct nov dec".split())
+
+
+def _sentence_break(page: _Normalized, page_text: str, index: int) -> str:
+    """ "." if a sentence, list item or cell ends at this character, ";" if a clause ends there, otherwise ""."""
+    text = page.text
+    if text[index] == "|":
+        return "."
+    if text[index] != " ":
+        return ""
+    # A cut gap can only hide a blank line, which adds a hint; it never hides a word.
+    gap = page_text[page.starts[index] : min(page.ends[index], page.starts[index] + 1000)]
+    line_breaks = len((gap + "x").splitlines()) - 1
+    if line_breaks > 1 or (line_breaks and _LIST_MARKER_RE.match(text, index + 1)):
+        return "."
+    before, following = text[max(0, index - 20) : index].lower(), text[index + 1 : index + 2]
+    if before.removesuffix(" and").removesuffix(" or").endswith(";"):
+        if _INLINE_MARKER_RE.match(text, index + 1):
+            return "."
+        if before.endswith(";"):
+            return ";"
+    before = before.rstrip("\"')]*_")
+    if before.endswith(("!", "?")):
+        return "."
+    if not before.endswith(".") or following.islower():
+        return ""
+    word = _LAST_WORD_RE.search(before[:-1])
+    if word and (
+        _INITIALS_RE.fullmatch(word[0])
+        or word[0] in _ABBREVIATIONS
+        or (word[0] in _ABBREVIATIONS_BEFORE_NUMBER and following.isdigit())
+    ):
+        return ""
+    return "."
+
+
+def _nearest_breaks(page: _Normalized, page_text: str, indexes: range, default: int) -> tuple[int, int]:
+    """The first sentence end among the indexes, and the first clause or sentence end."""
+    clause = None
+    for index in indexes:
+        kind = _sentence_break(page, page_text, index)
+        if kind and clause is None:
+            clause = index
+        if kind == ".":
+            return index, clause
+    return default, default if clause is None else clause
+
+
+def match_context(page_text: str, start: int, end: int, low: int = 0, high: int | None = None) -> dict[str, Any]:
+    """The words around a match of ``verify_quote``, and a hint if one of them may limit the quote.
+
+    The hint only looks between ``low`` and ``high``, the cell or paragraph of the match, and only at listed words
+    in the same sentence. It does not know what the text means.
+    """
+    page = _normalize_page(page_text)
+    text = page.text
+    first, last = bisect_left(page.starts, start), bisect_right(page.ends, end)
+
+    left, right = max(0, first - CONTEXT_CHARS), min(len(text), last + CONTEXT_CHARS)
+    if left and text[left - 1] != " ":  # do not start inside a word, unless there is nothing else
+        space = text.find(" ", left, first - 1)
+        left = left if space < 0 else space + 1
+    if right < len(text) and text[right] != " ":
+        space = text.rfind(" ", last + 1, right)
+        right = right if space < 0 else space
+
+    scan_from = max(left, bisect_left(page.starts, low))
+    limit = len(text) if high is None else bisect_left(page.starts, high)
+    scan_to = min(right, limit)
+    sentence_from, clause_from = _nearest_breaks(page, page_text, range(first - 1, scan_from - 1, -1), scan_from - 1)
+    sentence_to, clause_to = _nearest_breaks(page, page_text, range(last, scan_to), scan_to)
+    reach = sentence_to
+    if sentence_to == scan_to:  # cut by the window: "not" may go on as "not only" behind it
+        reach = min(limit, scan_to + _LOOKAHEAD)
+        reach, _ = _nearest_breaks(page, page_text, range(scan_to, reach), reach)
+
+    quoted: set[str] = set()
+    near: dict[tuple[str, str], None] = {}  # ordered, without repetition
+    for found in _CONDITION_RE.finditer(text, sentence_from + 1, reach):
+        name = found["other"].replace(_EOL_MARK, "").lower() if found["other"] else "not"
+        if found.start() >= first and found.end() <= last:
+            quoted.add(name)
+        elif found.end() <= sentence_to and (
+            name != "not" or (found.start() > clause_from and found.end() <= clause_to)
+        ):
+            near[name, "before" if found.start() < first else "after"] = None
+    words = ", ".join(f'"{name}" ({side})' for name, side in near if name not in quoted)
+
+    def shown(part: str) -> str:
+        return part.replace(_EOL_MARK, "-").replace(_EOL_DIGIT_MARK, "-").strip()
+
+    context = {
+        "context_before": shown(text[left:first]),
+        "matched_text": page_text[start : min(end, start + MAX_MATCHED_CHARS)],
+        "context_after": shown(text[last:right]),
+        "condition_warning": f"In the same sentence, outside the quote: {words}. Check whether it limits the quote."
+        if words
+        else None,
+    }
+    if end - start > MAX_MATCHED_CHARS:
+        context["matched_text_truncated"] = True
+    return context

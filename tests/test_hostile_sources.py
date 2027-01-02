@@ -858,8 +858,7 @@ async def test_xxe_external_entities_are_never_resolved(env_root: tuple[Path, Pa
     # XXE in HTML
     xxe_html = office_fixtures.make_html(
         root / "xxe.html",
-        f'<!DOCTYPE foo [<!ENTITY xxe SYSTEM "{secret.as_uri()}">]>'
-        "<html><body><p>Before &xxe; After</p></body></html>",
+        f'<!DOCTYPE foo [<!ENTITY xxe SYSTEM "{secret.as_uri()}">]><html><body><p>Before &xxe; After</p></body></html>',
     )
     res_html = await call("read_source", path=xxe_html.name)
     msg_html = text_of(res_html)
@@ -1404,7 +1403,7 @@ async def test_browser_gate_blocks_bounce_redirects_client_nav_popups_and_blob(
                     "150);</script>"
                 ),
                 "/iframe-top": site_fixture.html(
-                    f'<iframe srcdoc="<script>top.location=\'http://localhost:{other.port}/out\';</script>"></iframe>'
+                    f"<iframe srcdoc=\"<script>top.location='http://localhost:{other.port}/out';</script>\"></iframe>"
                 ),
                 "/popup-out": site_fixture.html(
                     f'<h1>Pop</h1><a id="a" href="http://localhost:{other.port}/out" target="_blank">x</a>'

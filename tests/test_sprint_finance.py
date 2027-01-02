@@ -190,9 +190,17 @@ def test_table_cells_are_still_read():
             [("$1.00", "Share: 100%"), ("$10.00", "Shipping: $10.00"), ("$11.00", "Total: $11.00")],
         ),
         # Qty 2 is not $2.00
-        ("Qty 2\nFee $1.00\nTotal $3.00", "sum", [("$2.00", "Qty 2"), ("$1.00", "Fee $1.00"), ("$3.00", "Total $3.00")]),
+        (
+            "Qty 2\nFee $1.00\nTotal $3.00",
+            "sum",
+            [("$2.00", "Qty 2"), ("$1.00", "Fee $1.00"), ("$3.00", "Total $3.00")],
+        ),
         # € is not $
-        ("A €5.00\nB $1.00\nTotal $6.00", "sum", [("$5.00", "A €5.00"), ("$1.00", "B $1.00"), ("$6.00", "Total $6.00")]),
+        (
+            "A €5.00\nB $1.00\nTotal $6.00",
+            "sum",
+            [("$5.00", "A €5.00"), ("$1.00", "B $1.00"), ("$6.00", "Total $6.00")],
+        ),
         # mixed currencies, printed before or after
         (
             "US $1,000.00\nEU €500.00\nTotal $1,500.00",
@@ -345,11 +353,21 @@ async def test_a_negative_first_operand_does_not_change_a_difference(calculate):
     [
         (
             "Gross 100.00\nReturns (20.00)\nDiscount 30.00\nNet 50.00",
-            [("100.00", "Gross 100.00"), ("(20.00)", "Returns (20.00)"), ("30.00", "Discount 30.00"), ("50.00", "Net 50.00")],
+            [
+                ("100.00", "Gross 100.00"),
+                ("(20.00)", "Returns (20.00)"),
+                ("30.00", "Discount 30.00"),
+                ("50.00", "Net 50.00"),
+            ],
         ),
         (
             "Gross 100.00\nReturns (20.00)\nDiscount 30.00\nWrongnet 110.00",
-            [("100.00", "Gross 100.00"), ("(20.00)", "Returns (20.00)"), ("30.00", "Discount 30.00"), ("110.00", "Wrongnet 110.00")],
+            [
+                ("100.00", "Gross 100.00"),
+                ("(20.00)", "Returns (20.00)"),
+                ("30.00", "Discount 30.00"),
+                ("110.00", "Wrongnet 110.00"),
+            ],
         ),
         (
             "Revenue $535,000.00\nCOGS ($285,400.00)\nOpEx $161,100.00\nOperating Income $88,500.00",
@@ -376,12 +394,22 @@ async def test_a_difference_with_mixed_sign_deductions_is_unverifiable(calculate
     [
         (
             "Gross 100.00\nReturns (20.00)\nDiscount (30.00)\nNet 50.00",
-            [("100.00", "Gross 100.00"), ("(20.00)", "Returns (20.00)"), ("(30.00)", "Discount (30.00)"), ("50.00", "Net 50.00")],
+            [
+                ("100.00", "Gross 100.00"),
+                ("(20.00)", "Returns (20.00)"),
+                ("(30.00)", "Discount (30.00)"),
+                ("50.00", "Net 50.00"),
+            ],
             "50.00",
         ),
         (
             "Gross 100.00\nReturns (20.00)\nOther 0.00\nNet 80.00",
-            [("100.00", "Gross 100.00"), ("(20.00)", "Returns (20.00)"), ("0.00", "Other 0.00"), ("80.00", "Net 80.00")],
+            [
+                ("100.00", "Gross 100.00"),
+                ("(20.00)", "Returns (20.00)"),
+                ("0.00", "Other 0.00"),
+                ("80.00", "Net 80.00"),
+            ],
             "80.00",
         ),
     ],

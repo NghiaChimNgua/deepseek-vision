@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import time
 from pathlib import Path
 
@@ -48,10 +49,7 @@ def test_verify_quote_all_statuses() -> None:
     assert res_wrong["claimed_page"] == 1
     assert len(res_wrong["matches"]) == 1
     assert res_wrong["matches"][0]["page"] == 2
-    assert (
-        pages[2][res_wrong["matches"][0]["start"] : res_wrong["matches"][0]["end"]]
-        == "45 days"
-    )
+    assert pages[2][res_wrong["matches"][0]["start"] : res_wrong["matches"][0]["end"]] == "45 days"
 
     # wrong_page even when claimed page has empty text, if found elsewhere
     res_wrong_from_empty = verify_quote("45 days", pages, page=3)
@@ -120,7 +118,7 @@ def test_offsets_into_original_text_with_normalizations() -> None:
 
     # Curly single and double quotes
     p_quotes = "Provider\u2019s \u201cNet 30\u201d \u2018standard\u2019 clause"
-    res_q = verify_quote('Provider\'s "Net 30" \'standard\' clause', {1: p_quotes})
+    res_q = verify_quote("Provider's \"Net 30\" 'standard' clause", {1: p_quotes})
     assert res_q["status"] == "verified"
     m = res_q["matches"][0]
     assert p_quotes[m["start"] : m["end"]] == p_quotes
@@ -580,7 +578,10 @@ def test_accounting_brackets_may_stand_in_other_cells(loss: str) -> None:
 @pytest.mark.parametrize(
     ("loss", "quotes"),
     [
-        ("( | $ | 1,234 | )", ["$ | 1,234 | )", "$ | 1,234", "| $ | 1,234 | )", "| 1,234 | )", "| 1,234", "( | $ | 1,234"]),
+        (
+            "( | $ | 1,234 | )",
+            ["$ | 1,234 | )", "$ | 1,234", "| $ | 1,234 | )", "| 1,234 | )", "| 1,234", "( | $ | 1,234"],
+        ),
         ("($ | 1,234 | )", ["($ | 1,234", "$ | 1,234 | )", "$ | 1,234", "| 1,234 | )", "| 1,234"]),
         ("(USD | 1,234 | )", ["USD | 1,234 | )", "USD | 1,234", "(USD | 1,234"]),
         ("( | 1,234 | )", ["| 1,234 | )", "| 1,234"]),
@@ -632,7 +633,9 @@ def test_hostile_text_does_not_take_quadratic_time(page: str, quote: str) -> Non
 
 
 def test_accents_are_still_folded() -> None:
-    assert verify_quote("H\u1ee3p \u0111\u1ed3ng", {1: "Ho\u031b\u0323p \u0111o\u0302\u0300ng"}, 1)["status"] == "verified"
+    assert (
+        verify_quote("H\u1ee3p \u0111\u1ed3ng", {1: "Ho\u031b\u0323p \u0111o\u0302\u0300ng"}, 1)["status"] == "verified"
+    )
 
 
 def test_every_page_stays_known_until_the_end_of_the_call() -> None:
@@ -643,3 +646,154 @@ def test_every_page_stays_known_until_the_end_of_the_call() -> None:
             assert verify_quote("absent", pages)["status"] == "not_found"
         assert quotes._normalize_page.cache_info().misses == 3000
     assert quotes._normalize_page.cache_info().currsize == 0
+
+
+# ---------------------------------------------------------------------------
+# match_context: the words around a match
+# ---------------------------------------------------------------------------
+
+
+def context_of(page: str, quote: str, **limits: int) -> dict:
+    match = verify_quote(quote, {1: page})["matches"][0]
+    return quotes.match_context(page, match["start"], match["end"], **limits)
+
+
+def hints(page: str, quote: str) -> list[str]:
+    """Such as ["not before"], read back from the warning."""
+    warning = context_of(page, quote)["condition_warning"]
+    return [] if warning is None else [f"{word} {side}" for word, side in re.findall(r'"([^"]+)" \((\w+)\)', warning)]
+
+
+def test_context_is_cut_at_words_and_matched_text_is_the_original() -> None:
+    page = "A" * 30 + " " + "word " * 20 + "the \u201cfee\u201d\r\n  is due " + "later " * 20
+    context = context_of(page, 'the "fee" is due')
+    assert context == {
+        "context_before": ("word " * 12).strip(),
+        "matched_text": "the \u201cfee\u201d\r\n  is due",
+        "context_after": ("later " * 10).strip(),
+        "condition_warning": None,
+    }
+    assert context_of("fee", "fee")["context_before"] == context_of("fee", "fee")["context_after"] == ""
+    assert context_of("x" * 200 + "-fee", "fee")["context_before"] == "x" * 59 + "-"  # no space to cut at
+
+
+def test_a_wide_gap_does_not_hide_the_words_before_it() -> None:
+    page = "The fee is not" + " " * 5000 + "due"
+    assert context_of(page, "due")["context_before"] == "The fee is not"
+    assert hints(page, "due") == ["not before"]
+
+
+def test_long_matched_text_is_cut_and_says_so() -> None:
+    context = context_of("pay" + " " * 5000 + "now", "pay now")
+    assert context["matched_text"] == "pay" + " " * 1997
+    assert context["matched_text_truncated"] is True
+
+
+def test_internal_marks_are_shown_as_hyphens() -> None:
+    context = context_of("a re-\nquired 30-\nday term applies for a further 30-\nday re-\nquired time", "term applies")
+    assert context["context_before"] == "a re-quired 30-day"
+    assert context["context_after"] == "for a further 30-day re-quired time"
+
+
+@pytest.mark.parametrize(
+    ("page", "quote", "expected"),
+    [
+        ("The Supplier shall not pay the fee.", "pay the fee", ["not before"]),
+        ("The Supplier cannot pay the fee.", "pay the fee", ["not before"]),
+        ("The Supplier can not pay the fee.", "pay the fee", ["not before"]),
+        ("The Supplier doesn\u2019t pay the fee.", "pay the fee", ["not before"]),
+        ("The fee is due UNLESS waived.", "The fee is due", ["unless after"]),
+        ("All costs, excluding freight, are paid.", "are paid", ["excluding before"]),
+        ("The fee is due except in May.", "The fee is due", ["except after"]),
+        ("Subject\u00a0to\r\nclause 5, the fee is due.", "the fee is due", ["subject to before"]),
+        ("The fee is due, provided  that it is agreed.", "The fee is due", ["provided that after"]),
+        ("Unless waived, the fee is not due.", "the fee", ["unless before", "not after"]),
+        # cut by a line end, or by the quote itself
+        ("The Supplier can-\r\nnot pay the fee.", "pay the fee", ["not before"]),
+        ("The fee is due un\u00ad\nless waived.", "The fee is due", ["unless after"]),
+        ("The fee is due ex-\ncept in May.", "The fee is due", ["except after"]),
+        ("The Supplier shall not\r\npay USD 500.", "pay USD 500", ["not before"]),
+        ("Payment is subject to the fee.", "to the fee", ["subject to before"]),
+        ("The Supplier does-\nn't pay the fee.", "pay the fee", ["not before"]),
+        # "only" and "limited to" in another paragraph
+        ("This fee is not\n\nOnly for VIPs.", "This fee", ["not after"]),
+        ("This fee is not\n\nLimited to Europe.", "This fee", ["not after"]),
+        ("The fee " + "x" * 52 + " is not\n\nOnly for VIPs.", "The fee", ["not after"]),  # at the window's edge
+        # these do limit
+        ("The Supplier cannot only deliver parts.", "deliver parts", ["not before"]),
+        ("These items are not-for-sale in Europe.", "in Europe", ["not before"]),
+        ("The Buyer shall not pay more than\n500. Payment is monthly.", "500", ["not before"]),
+        ("Delivery is due not later than 5 May.", "later than 5 May", ["not before"]),
+        ("It pays not less than 5 and not more than 9.", "9", ["not before"]),
+        # a point that ends no sentence
+        ("This does not change No. 5 of the list.", "of the list", ["not before"]),
+        ("It is not due under Art. 5 or Sec. Seven of the law.", "of the law", ["not before"]),
+        ("It does not cover fruit, e.g. Apples or pears.", "pears", ["not before"]),
+        ("It is not for U.S. Treasury use.", "use", ["not before"]),
+        ("It is not 1.5 percent.", "percent", ["not before"]),
+        ("It is not due to Acme Ltd. under the law.", "under the law", ["not before"]),
+        ("It is not due before Jan. 5 at noon.", "noon", ["not before"]),
+        # a semicolon ends the sentence only for "not"
+        ("The fee is due; provided that it is agreed.", "The fee is due", ["provided that after"]),
+        ("Freight is not paid; the fee is due; it is not low.", "the fee is due", []),
+    ],
+)
+def test_condition_near_the_quote_gives_a_hint(page: str, quote: str, expected: list[str]) -> None:
+    assert hints(page, quote) == expected
+
+
+@pytest.mark.parametrize(
+    ("page", "quote"),
+    [
+        ("It shall not only pay the fee but also the tax.", "pay the fee"),
+        ("Costs, including but not limited to freight, are paid.", "freight"),
+        ("A not-for-profit firm pays the fee.", "pays the fee"),
+        ("The fee " + "x" * 52 + " is not only low.", "The fee"),  # "only" is outside the window
+        ("The Buyer can not pay the fee.", "not pay the fee"),
+        ("The knot, notable notice and exceptional note of the fee.", "of the fee"),
+        ("The Supplier shall not pay, and does not owe, the fee.", "shall not pay"),
+        # another sentence
+        ("It is not late. The fee is due. Do not pay twice.", "The fee is due"),
+        ("It is not late. The fee is due. Do not pay twice.", "The fee is due."),
+        ("Is it not late? The fee is due! Do not pay twice.", "The fee is due"),
+        ("It is \u201cnot late.\u201d The fee is due.", "The fee is due"),
+        ("It was not paid in 2026. The fee is due.", "The fee is due"),
+        ("The answer is not no. The fee is due.", "The fee is due"),
+        # another paragraph, list item or cell
+        ("Not included\r\n\r\nThe fee", "The fee"),
+        ("- not refundable\n- the fee\n- not late", "the fee"),
+        ("1. do not wait\n2. pay the fee\n3. do not wait", "pay the fee"),
+        ("(a) unless waived; (b) the fee; and (c) except tax", "the fee"),
+        ("The fee is due; AND (b) except tax", "The fee is due"),
+        ("The fee is due; OR (b) unless waived", "The fee is due"),
+        ("\u2022Not refundable\n\u2022The fee\n\u2022Except tax", "The fee"),
+        ("\u2022 unless waived\r\n\u2022 the fee\r\n\u2022 except tax", "the fee"),
+        ("| Freight | not included | 5 |", "Freight"),
+        # outside the window
+        ("It is not " + "so " * 30 + "due", "due"),
+    ],
+)
+def test_no_hint(page: str, quote: str) -> None:
+    assert hints(page, quote) == []
+
+
+def test_hint_stays_within_the_given_limits() -> None:
+    page = "not included | fee | except tax"
+    assert context_of(page, "fee", low=15, high=18)["condition_warning"] is None
+    page = "not included\nfee\nexcept tax"
+    assert context_of(page, "fee")["condition_warning"]
+    context = context_of(page, "fee", low=13, high=16)
+    assert context["condition_warning"] is None
+    assert (context["context_before"], context["context_after"]) == ("not included", "except tax")
+
+
+@pytest.mark.parametrize("filler", ["not ", "; (b) ", "\n", "| ", "n-\n", "\u00ad", "a\u0301", "("])
+def test_context_of_a_hostile_page_is_fast(filler: str) -> None:
+    half = (filler * 100_000)[:99_990]
+    page = f"{half}, fee, {half}"
+    context_of(page, "fee")  # normalizes the page
+    match = verify_quote("fee", {1: page})["matches"][0]
+    started = time.perf_counter()
+    for _ in range(200):
+        quotes.match_context(page, match["start"], match["end"])
+    assert time.perf_counter() - started < 2
